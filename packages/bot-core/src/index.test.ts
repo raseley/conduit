@@ -93,6 +93,24 @@ class FakeFcm extends EventEmitter {
     steamAuthToken: "rotated",
     steamTokenExpiresAt: "2099-01-01T00:00:00.000Z",
   }));
+  renew = vi.fn(
+    async (c: FcmCredentials, opts: { onSteamLogin: (url: string) => Promise<void> }) => {
+      await opts.onSteamLogin("https://login.example/");
+      return { ...c, steamAuthToken: "renewed", steamTokenExpiresAt: "2099-02-01T00:00:00.000Z" };
+    },
+  );
+  register = vi.fn(
+    async (opts: { onSteamLogin: (url: string) => Promise<void> }): Promise<FcmCredentials> => {
+      await opts.onSteamLogin("https://login.example/");
+      return {
+        fcm: { token: "device" },
+        gcm: { androidId: "1" },
+        expoPushToken: "ExponentPushToken[y]",
+        steamAuthToken: "registered",
+        steamTokenExpiresAt: "2099-03-01T00:00:00.000Z",
+      };
+    },
+  );
 }
 
 function makeFcmCreds(): FcmCredentials {
@@ -929,6 +947,88 @@ describe("@conduit/bot-core", () => {
     // affected client reconnected
     expect(fake.disconnect).toHaveBeenCalled();
     expect(fake.connect).toHaveBeenCalled();
+  });
+
+  it("refreshCredentials announces credentialsChanged with what changed", async () => {
+    const { core } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    const changes: unknown[] = [];
+    core.on("credentialsChanged", (c) => changes.push(c));
+
+    await core.refreshCredentials();
+
+    expect(changes).toEqual([{ steamTokenChanged: true, deviceChanged: false }]);
+  });
+
+  it("renewCredentials signs in through the host and saves the new token", async () => {
+    const { store, fcm, core } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    const onSteamLogin = vi.fn(async () => {});
+
+    const out = await core.renewCredentials({ onSteamLogin });
+
+    expect(fcm.renew).toHaveBeenCalledOnce();
+    expect(onSteamLogin).toHaveBeenCalledOnce();
+    expect(out.steamAuthToken).toBe("renewed");
+    expect((await store.getCredentials())?.fcm.steamAuthToken).toBe("renewed");
+  });
+
+  // ── the wizard's credential writes go through bot-core ──────────────────────
+  it("registerCredentials registers the device and saves it with the held bot token", async () => {
+    const { store, fcm, core } = setup();
+    await core.start();
+    const changes: unknown[] = [];
+    core.on("credentialsChanged", (c) => changes.push(c));
+
+    const creds = await core.registerCredentials(
+      { onSteamLogin: async () => {} },
+      { discordBotToken: "bot" },
+    );
+
+    expect(fcm.register).toHaveBeenCalledOnce();
+    expect(await store.getCredentials()).toEqual({
+      fcm: creds,
+      discordBotToken: "bot",
+      steamTokenExpiresAt: "2099-03-01T00:00:00.000Z",
+    });
+    expect(changes).toEqual([{ steamTokenChanged: true, deviceChanged: true }]);
+  });
+
+  it("saveDiscordBotToken updates only the bot token of the stored credentials", async () => {
+    const { store, core } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+
+    await expect(core.saveDiscordBotToken("bot-2")).resolves.toBe(true);
+
+    expect(await store.getCredentials()).toEqual({
+      ...makeStoredCreds(),
+      discordBotToken: "bot-2",
+    });
+  });
+
+  // ── push listener ────────────────────────────────────────────────────────────
+  it("startPushListener arms the fcm listener with stored creds + persistentIds", async () => {
+    const { fcm, core } = setup({ credentials: makeStoredCreds(), persistentIds: ["old-1"] });
+    await core.start();
+
+    await core.startPushListener();
+
+    expect(fcm.startListening).toHaveBeenCalledWith(
+      expect.objectContaining({ steamAuthToken: "steam" }),
+      ["old-1"],
+    );
+  });
+
+  it("reset stops the listener and wipes every record, credentials included", async () => {
+    const { store, fcm, core } = setup({ servers: [SERVER], credentials: makeStoredCreds() });
+    await core.start();
+    await core.startPushListener();
+
+    await core.reset();
+
+    expect(fcm.stopListening).toHaveBeenCalled();
+    expect(await store.getCredentials()).toBeUndefined();
+    expect(core.listServers()).toEqual([]);
   });
 
   // ── stop ─────────────────────────────────────────────────────────────────────

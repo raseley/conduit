@@ -2,13 +2,13 @@
  * {@link Coordinator} — the headless runtime that wires the four workspace
  * packages together.
  *
- * It composes the persistent {@link StateStore}, {@link FcmService},
- * {@link BotCore}, and {@link DiscordAdapter}, and owns the runtime lifecycle:
- *  - on `start()`, if credentials exist, it starts bot-core, arms the fcm push
- *    listener with stored persistent ids, connects every paired server, and
- *    starts the discord adapter with the stored bot token;
- *  - it subscribes to fcm `credentialsRefreshed` so refreshed creds are persisted;
- *  - it schedules the credential-refresh check;
+ * It composes the persistent {@link StateStore}, {@link BotCore} (which owns
+ * the fcm push listener and is the only writer of the stored credentials), and
+ * {@link DiscordAdapter}, and owns the runtime lifecycle:
+ *  - on `start()`, if credentials exist, it starts bot-core, has it arm the push
+ *    listener (`startPushListener`), connects every paired server, and starts
+ *    the discord adapter with the stored bot token;
+ *  - it schedules the credential-refresh check (bot-core saves the result);
  *  - it mirrors the start-on-login preference into the OS login item, at startup
  *    and whenever bot-core reports it changed (the Setup hub toggle);
  *  - it tracks per-source health so the tray can render a {@link StatusSnapshot}.
@@ -24,7 +24,7 @@ import {
   type ServerConnectionStatus,
   type StateStore,
 } from "@conduit/bot-core";
-import { FcmService, redact, type FcmCredentials, type FcmRegisterOptions } from "@conduit/fcm";
+import type { FcmRegisterOptions } from "@conduit/fcm";
 import { DiscordAdapter, type PanelStore, type PostErrorInfo } from "@conduit/discord";
 
 import type { StatusRow, StatusSnapshot } from "./ipc-contract.js";
@@ -51,8 +51,8 @@ type Level = "online" | "idle" | "down";
 
 /** Dependencies injected into {@link Coordinator} (all swappable in tests). */
 export interface CoordinatorDeps {
+  /** Read-only here: bot-core is the only writer of the stored credentials. */
   store: StateStore;
-  fcm: FcmService;
   core: BotCore;
   /** Panel-id persistence bridge (BotCorePanelStore in production). */
   panelStore: PanelStore;
@@ -80,7 +80,6 @@ export type StatusListener = (snapshot: StatusSnapshot) => void;
  */
 export class Coordinator {
   private readonly store: StateStore;
-  private readonly fcm: FcmService;
   private readonly core: BotCore;
   private readonly panelStore: PanelStore;
   private readonly createDiscordAdapter: (token: string) => DiscordAdapter;
@@ -116,7 +115,6 @@ export class Coordinator {
 
   constructor(deps: CoordinatorDeps) {
     this.store = deps.store;
-    this.fcm = deps.fcm;
     this.core = deps.core;
     this.panelStore = deps.panelStore;
     this.createDiscordAdapter = deps.createDiscordAdapter;
@@ -140,9 +138,9 @@ export class Coordinator {
   }
 
   /**
-   * Start the runtime. Loads state, wires fcm credential persistence + health
-   * tracking, and — only if bootstrapped — brings the full coordinator online
-   * (push listener, server connections, discord adapter). Idempotent.
+   * Start the runtime. Loads state, wires health tracking, and — only if
+   * bootstrapped — brings the full coordinator online (push listener, server
+   * connections, discord adapter). Idempotent.
    */
   async start(): Promise<void> {
     if (this.started) return;
@@ -150,7 +148,7 @@ export class Coordinator {
 
     await this.core.start();
     this.wireCoreHealth();
-    this.wireFcmCredentialPersistence();
+    this.wireCredentialChanges();
     this.wireStartOnLogin();
     // Reflect the persisted preference into the OS (state is loaded by now).
     this.reflectStartOnLogin(this.store.getConfig().startOnLogin);
@@ -165,22 +163,22 @@ export class Coordinator {
       return;
     }
 
-    await this.bringOnline(stored.fcm, stored.discordBotToken);
+    await this.bringOnline(stored.discordBotToken);
   }
 
   /**
-   * Bring the runtime online with concrete credentials. Called by `start()` when
-   * already bootstrapped, and by the wizard's `finish` once bootstrap completes.
+   * Bring the runtime online. Called by `start()` when already bootstrapped, and
+   * by the wizard's `finish` once bootstrap completes.
    */
-  async bringOnline(fcmCredentials: FcmCredentials, discordToken: string): Promise<void> {
-    // 1. Arm the push listener with stored persistent ids (replay suppression).
+  async bringOnline(discordToken: string): Promise<void> {
+    // 1. Have bot-core arm the push listener (with the stored credentials and
+    // persistent ids). Already armed by the wizard's pairing step, it is kept.
     try {
-      const persistentIds = await this.store.getPersistentIds();
-      await this.fcm.startListening(fcmCredentials, persistentIds);
+      await this.core.startPushListener();
       this.fcmHealth = "online";
     } catch (err) {
       this.fcmHealth = "down";
-      this.log.error({ err }, "coordinator: fcm.startListening failed");
+      this.log.error({ err }, "coordinator: starting the push listener failed");
     }
 
     // 2. Start the discord adapter BEFORE connecting servers, so it subscribes to
@@ -243,8 +241,9 @@ export class Coordinator {
     // scheduler, and bot-core's clients + fcm listener (old credentials).
     await this.stop();
 
-    // 3. Wipe persisted state + credentials back to vanilla.
-    await this.store.clear();
+    // 3. Wipe persisted state + credentials back to vanilla, through bot-core
+    // (the credentials' only writer, so no credential job writes after it).
+    await this.core.reset();
     // The wiped config no longer asks to start on login; take the OS login item
     // back with it, or a reset app would keep launching itself at sign-in.
     this.reflectStartOnLogin(this.store.getConfig().startOnLogin);
@@ -369,9 +368,9 @@ export class Coordinator {
 
   /**
    * Sign in with Steam again, outside the wizard: `opts.onSteamLogin` opens the
-   * Steam window (main.ts) and hands the token to `fcm.submitSteamToken`.
-   * bot-core persists the new token and reconnects every server with it.
-   * Throws whatever the sign-in or registration threw.
+   * Steam window (main.ts), checks the account, and hands the token to
+   * `fcm.submitSteamToken`. bot-core saves the new token and reconnects every
+   * server with it. Throws whatever the sign-in or registration threw.
    */
   async renewSteamSignIn(opts: FcmRegisterOptions): Promise<void> {
     await this.core.renewCredentials(opts);
@@ -463,28 +462,16 @@ export class Coordinator {
     }
   }
 
-  /** Persist refreshed credentials whenever fcm emits them. */
-  private wireFcmCredentialPersistence(): void {
-    this.fcm.on("credentialsRefreshed", (creds: FcmCredentials) => {
-      // A new token answers any pending "sign in again".
-      if (this.steamRenewal) {
-        this.steamRenewal = undefined;
-        this.emitStatus();
-      }
-      void (async () => {
-        try {
-          const stored = await this.store.getCredentials();
-          if (!stored) return;
-          await this.store.setCredentials({
-            ...stored,
-            fcm: creds,
-            steamTokenExpiresAt: creds.steamTokenExpiresAt,
-          });
-          this.log.info({ creds: redact(creds) }, "coordinator: persisted refreshed credentials");
-        } catch (err) {
-          this.log.error({ err }, "coordinator: persisting refreshed creds failed");
-        }
-      })();
+  /**
+   * Follow bot-core's credential writes (it saves them; the coordinator never
+   * does): a new Steam token answers any pending "sign in again".
+   */
+  private wireCredentialChanges(): void {
+    this.core.on("credentialsChanged", ({ steamTokenChanged }) => {
+      if (!steamTokenChanged || !this.steamRenewal) return;
+      this.steamRenewal = undefined;
+      this.log.info({}, "coordinator: new Steam token saved; sign-in prompt cleared");
+      this.emitStatus();
     });
   }
 

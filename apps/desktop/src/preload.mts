@@ -36,7 +36,6 @@ import {
   IPC_WIZARD_SELECT_SERVER,
   IPC_WIZARD_SETUP_CHANNELS,
   IPC_WIZARD_BEGIN_PAIRING,
-  IPC_WIZARD_CANCEL_PAIRING,
   IPC_WIZARD_CONNECT_STEAM,
   IPC_WIZARD_FINISH,
   IPC_WIZARD_GET_STATE,
@@ -80,7 +79,6 @@ const bridge: ConduitBridge = {
     ipcRenderer.invoke(IPC_WIZARD_SETUP_CHANNELS, create) as Promise<WizardSnapshot>,
   connectSteam: () => ipcRenderer.invoke(IPC_WIZARD_CONNECT_STEAM) as Promise<WizardSnapshot>,
   beginPairing: () => ipcRenderer.invoke(IPC_WIZARD_BEGIN_PAIRING) as Promise<BeginPairingResult>,
-  cancelPairing: () => ipcRenderer.invoke(IPC_WIZARD_CANCEL_PAIRING) as Promise<void>,
   finishWizard: () => ipcRenderer.invoke(IPC_WIZARD_FINISH) as Promise<void>,
   onWizardState: (cb: (snapshot: WizardSnapshot) => void) => {
     const handler = (_e: unknown, snapshot: WizardSnapshot): void => cb(snapshot);

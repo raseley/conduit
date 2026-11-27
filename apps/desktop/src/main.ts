@@ -60,7 +60,6 @@ import {
   IPC_EVENT_STATUS,
   IPC_EVENT_WIZARD_STATE,
   IPC_WIZARD_BEGIN_PAIRING,
-  IPC_WIZARD_CANCEL_PAIRING,
   IPC_WIZARD_CHECK_INTENTS,
   IPC_WIZARD_CONNECT_STEAM,
   IPC_WIZARD_DETECT_SERVER,
@@ -101,6 +100,7 @@ import {
 import {
   SteamSignInError,
   classifySteamConnectError,
+  refuseWrongSteamAccount,
   steamFailureEvent,
   steamRenewalResult,
 } from "./steam-sign-in.js";
@@ -133,15 +133,13 @@ export class DesktopApp {
    * Bot token captured on the wizard's Discord-token step. The token is entered
    * BEFORE Steam in the new flow, but `StoredCredentials` requires the fcm creds
    * obtained during the Steam step — so we hold the token here until Steam
-   * completes, then persist both together.
+   * completes, then bot-core saves both together.
    */
   private pendingDiscordToken?: string;
   /** The bot's user id from the token check (for its overwrite on Conduit's channels). */
   private botUserId?: string;
   /** The servers last detected on the invite step, with the bot's permissions in each. */
   private detectedGuilds: DiscordGuild[] = [];
-  /** Pending fcm.register() promise during the wizard's Steam step. */
-  private registerInFlight?: Promise<void>;
   /** True while a pairing wait is armed (guards against double-arming). */
   private pairingArmed = false;
   /** Detaches the in-flight pairing wait (set while armed, cleared on settle). */
@@ -173,7 +171,6 @@ export class DesktopApp {
 
     this.coordinator = new Coordinator({
       store: this.store,
-      fcm: this.fcm,
       core: this.core,
       panelStore,
       // applicationId/guildId are NOT passed here: the adapter reads them from
@@ -280,8 +277,10 @@ export class DesktopApp {
   /**
    * Sign in with Steam again, outside the wizard: the companion auth
    * token lasts 14 days and Facepunch refuses to refresh an expired one. Opens
-   * the Steam window; the coordinator persists the new token and reconnects.
-   * One run at a time, whether started from the tray or the status window.
+   * the Steam window; a sign-in with another account than the paired servers'
+   * is refused before its token reaches fcm. bot-core saves the new token and
+   * reconnects. One run at a time, whether started from the tray or the status
+   * window.
    */
   private renewSteamSignIn(): Promise<SteamRenewalResult> {
     if (!this.steamRenewal) {
@@ -305,10 +304,19 @@ export class DesktopApp {
             openSteamLoginWindow({
               url,
               parent,
-              onToken: (token) => {
+              onToken: (signIn) => {
                 tokenCaptured = true;
+                const refusal = refuseWrongSteamAccount(
+                  signIn,
+                  this.core.listServers().map((server) => server.playerId),
+                  this.log,
+                );
+                if (refusal) {
+                  reject(refusal);
+                  return;
+                }
                 try {
-                  this.fcm.submitSteamToken(token);
+                  this.fcm.submitSteamToken(signIn.token);
                   resolve();
                 } catch (err) {
                   reject(err as Error);
@@ -392,10 +400,11 @@ export class DesktopApp {
   }
 
   /**
-   * Arm the fcm push listener and wait for the first server pairing. Called
+   * Wait for the first server pairing, through bot-core (which arms the push
+   * listener if the runtime has not, and never disarms it here). Called
    * automatically when the wizard reaches the pair step (and again by the
    * renderer's retry button after an error). Idempotent while a wait is in
-   * flight, so a stray re-trigger never stacks listeners or restarts the socket.
+   * flight, so a stray re-trigger never stacks listeners.
    */
   private armPairing(): void {
     if (this.pairingArmed) return;
@@ -518,39 +527,36 @@ export class DesktopApp {
       // is the Companion registration, not the sign-in.
       let tokenCaptured = false;
       try {
-        // fcm.register opens the Steam window via onSteamLogin; the captured
-        // token is fed back through fcm.submitSteamToken inside that callback.
-        const creds = await this.fcm.register({
-          onSteamLogin: (url) =>
-            new Promise<void>((resolve, reject) => {
-              openSteamLoginWindow({
-                url,
-                parent: this.wizardWindow,
-                onToken: (token) => {
-                  tokenCaptured = true;
-                  try {
-                    this.fcm.submitSteamToken(token);
-                    resolve();
-                  } catch (err) {
-                    reject(err as Error);
-                  }
-                },
-                onCancelled: () => reject(new SteamSignInError({ kind: "cancelled" })),
-                // The failure is token-free; it reaches the log as fcm's AuthError
-                // cause, and the wizard copy through classifySteamConnectError.
-                onFailed: (failure) => reject(new SteamSignInError(failure)),
-              });
-            }),
-        });
-
-        // Persist the freshly-registered credentials (encrypted), folding in
-        // the bot token captured on the earlier Discord-token step.
-        const existing = await this.store.getCredentials();
-        await this.store.setCredentials({
-          fcm: creds,
-          discordBotToken: this.pendingDiscordToken ?? existing?.discordBotToken ?? "",
-          steamTokenExpiresAt: creds.steamTokenExpiresAt,
-        });
+        // bot-core registers through fcm, which opens the Steam window via
+        // onSteamLogin; the captured token is fed back through
+        // fcm.submitSteamToken inside that callback. bot-core then saves the
+        // new credentials (encrypted), folding in the bot token captured on the
+        // earlier Discord-token step.
+        await this.core.registerCredentials(
+          {
+            onSteamLogin: (url) =>
+              new Promise<void>((resolve, reject) => {
+                openSteamLoginWindow({
+                  url,
+                  parent: this.wizardWindow,
+                  onToken: (signIn) => {
+                    tokenCaptured = true;
+                    try {
+                      this.fcm.submitSteamToken(signIn.token);
+                      resolve();
+                    } catch (err) {
+                      reject(err as Error);
+                    }
+                  },
+                  onCancelled: () => reject(new SteamSignInError({ kind: "cancelled" })),
+                  // The failure is token-free; it reaches the log as fcm's AuthError
+                  // cause, and the wizard copy through classifySteamConnectError.
+                  onFailed: (failure) => reject(new SteamSignInError(failure)),
+                });
+              }),
+          },
+          { discordBotToken: this.pendingDiscordToken },
+        );
         this.applyWizardEvent({ type: "steam.done" });
         // Pair is the next (and final) step. Arm the push listener now so the
         // user sees "Listening — pair in-game now…" the moment they land there,
@@ -594,14 +600,12 @@ export class DesktopApp {
         }
 
         // The token is entered before Steam, so credentials may not exist yet.
-        // Hold it in memory; connectSteam persists it alongside the fcm creds. If
-        // creds already exist (re-running the wizard), update them in place too.
+        // Hold it in memory; connectSteam has bot-core save it alongside the fcm
+        // creds. If creds already exist (re-running the wizard), bot-core updates
+        // them in place too.
         this.pendingDiscordToken = trimmed;
         this.botUserId = application.botUserId;
-        const existing = await this.store.getCredentials();
-        if (existing) {
-          await this.store.setCredentials({ ...existing, discordBotToken: trimmed });
-        }
+        await this.core.saveDiscordBotToken(trimmed);
         const config = this.store.getConfig();
         config.discordAppId = application.id;
         await this.store.setConfig(config);
@@ -766,16 +770,10 @@ export class DesktopApp {
       };
     });
 
-    ipcMain.handle(IPC_WIZARD_CANCEL_PAIRING, async () => {
-      this.cancelPairingWait?.();
-      this.applyWizardEvent({ type: "pair.cancel" });
-      await this.fcm.stopListening();
-    });
-
     ipcMain.handle(IPC_WIZARD_FINISH, async () => {
       const stored = await this.store.getCredentials();
       if (stored?.fcm && stored.discordBotToken) {
-        await this.coordinator.bringOnline(stored.fcm, stored.discordBotToken);
+        await this.coordinator.bringOnline(stored.discordBotToken);
       }
       if (this.wizardWindow && !this.wizardWindow.isDestroyed()) {
         this.wizardWindow.close();

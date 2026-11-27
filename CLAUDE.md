@@ -114,7 +114,20 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   auto-revert timers). Imports only `rustplus-client` + `fcm` — **NO Discord, NO
   Electron**. Re-exports the domain types adapters render so `discord` consumes a single
   dependency surface. Persistence is via the injectable `StateStore` interface
-  (in-memory impl ships here for tests). Switch groups (`PairedServer.switchGroups`:
+  (in-memory impl ships here for tests). **bot-core owns the push listener**: the runtime
+  arms it only through `startPushListener()`, the wizard's `beginPairing()` arms it only if
+  it is not armed yet, and once armed only `stop()` or `reset()` disarms it; nothing outside
+  bot-core calls `fcm.startListening`/`stopListening`. **bot-core is the single writer of
+  the stored credentials**: refresh, renewal, the wizard's first registration
+  (`registerCredentials`), the Discord bot token save (`saveDiscordBotToken`) and the
+  reset all go through one **credential queue**. Each job does its human and network steps
+  (the Steam window, Facepunch, Google) first, off the queue, then on the queue re-reads
+  the stored bundle and writes only the fields it produced (a refresh whose starting token
+  was replaced meanwhile is dropped), so the queue is never held while a person signs in.
+  Each write emits `credentialsChanged` (`{ steamTokenChanged, deviceChanged }`, no
+  secrets); game servers reconnect only when the Steam token changed or had been refused,
+  and an armed listener is re-opened when the device changed. fcm's own
+  `credentialsRefreshed` is not persisted by anyone. Switch groups (`PairedServer.switchGroups`:
   `{ id, name, entityIds }`, a switch in at most one) are kept here with typed operations
   (`createSwitchGroup`, `renameSwitchGroup`, `setSwitchGroupMembers`, `deleteSwitchGroup`);
   removing a device takes it out of its group, and an emptied group is deleted.
@@ -154,9 +167,10 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
 unit-test without an Electron binary:
 
 - **`Coordinator`** (`coordinator.ts`) — the headless runtime that composes `StateStore` +
-  `FcmService` + `BotCore` + `DiscordAdapter`, owns the lifecycle (`start()` connects
-  paired servers and starts the adapter), persists refreshed credentials, schedules the
-  credential-refresh check, mirrors the start-on-login preference into the OS (at startup,
+  `BotCore` + `DiscordAdapter`, owns the lifecycle (`start()` has bot-core arm the push
+  listener, connects paired servers and starts the adapter), schedules the
+  credential-refresh check (bot-core saves the result; the coordinator never writes
+  credentials, and clears its Steam row on bot-core's `credentialsChanged`), mirrors the start-on-login preference into the OS (at startup,
   on bot-core's `startOnLoginChanged`, and on reset — through the injected
   `applyStartOnLogin` seam), tracks per-source health for the tray snapshot, and surfaces
   bot-core's `authRenewalNeeded` as a "Steam sign-in" row plus `renewSteamSignIn()`.
@@ -171,8 +185,11 @@ unit-test without an Electron binary:
   and `#conduit-log`, reusing existing ones), with an injectable `fetch`, boundary
   validation and typed errors (a 403 is `DiscordForbiddenError`).
 - **`steam-sign-in.ts`** — the typed Steam sign-in failure (cancelled, refused, flow
-  changed, registration failed, unreachable) and its user-facing copy, for the wizard and
-  for "Sign in with Steam again" from the tray.
+  changed, registration failed, unreachable, wrong account) and its user-facing copy, for
+  the wizard and for "Sign in with Steam again" from the tray; and
+  `refuseWrongSteamAccount`, which refuses a renewal signed in with another Steam account
+  than the paired servers' `playerId` before its token reaches fcm (no servers: no check;
+  no Steam id in the redirect: the check is skipped and logged).
 - **`refresh-scheduler.ts`** (also asks bot-core whether a renewal is needed after each
   check, and wakes at each of bot-core's sign-in reminder milestones as well as hourly),
   **`state-store.ts`** (`PersistentStateStore`: plain JSON files; credentials, player
@@ -200,8 +217,8 @@ Besides `main.ts`, the modules that import `electron` are deliberately thin glue
 - **`windows/steam-window.ts`** — the isolated Steam login `BrowserWindow` (no Conduit
   preload, in-memory session partition). It opens Facepunch's login with the
   `returnUrl=/app?returnUrl=rust-plus://rust-auth-session` chain, sends a Linux User-Agent
-  on the `/app` step only (Facepunch blocks Windows there), and captures the token from the
-  `rust-plus://` redirect. Its pure helpers (`parseAuthRedirect`, `judgeFacepunchResponse`,
+  on the `/app` step only (Facepunch blocks Windows there), and captures the token and the
+  `steamId` (which account signed in) from the `rust-plus://` redirect. Its pure helpers (`parseAuthRedirect`, `judgeFacepunchResponse`,
   `isAppStep`, `loginFailedReason`, `withAppStepHeaders`, `appStepUserAgent`,
   `redirectTargetForLog`) are unit-tested in `steam-window.test.ts`.
 - **`windows/tray.ts`** — the tray icon (the Conduit mark, its ring and bar in the worst

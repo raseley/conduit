@@ -170,8 +170,7 @@ export type WizardEvent =
   | { type: "steam.error"; message: string; offerDiagnostics?: boolean }
   | { type: "pair.start" } // beginPairing armed
   | { type: "pair.received"; serverName: string }
-  | { type: "pair.error"; message: string }
-  | { type: "pair.cancel" }; // pairing wait cancelled → back to active
+  | { type: "pair.error"; message: string };
 
 /** The initial snapshot: the bot step active, the rest pending. */
 export function initialWizardSnapshot(): WizardSnapshot {
@@ -410,12 +409,6 @@ export function wizardReduce(state: WizardSnapshot, event: WizardEvent): WizardS
     case "pair.error":
       steps.pair = "error";
       return { ...state, current: "pair", steps, message: event.message };
-
-    case "pair.cancel":
-      // Nothing to cancel once paired; otherwise step back out of busy.
-      if (steps.pair === "done") return state;
-      steps.pair = "active";
-      return { ...state, current: "pair", steps, message: undefined };
 
     default:
       return state;

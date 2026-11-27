@@ -194,18 +194,6 @@ describe("wizard state machine", () => {
     expect(s.message).toBeUndefined();
   });
 
-  it("pair.cancel steps back to active but keeps a completed pair done", () => {
-    let s = reduceAll([...TO_PAIR, { type: "pair.start" }, { type: "pair.cancel" }]);
-    expect(s.steps.pair).toBe("active");
-    expect(s.current).toBe("pair");
-
-    s = wizardReduce(s, { type: "pair.received", serverName: "X" });
-    s = wizardReduce(s, { type: "pair.cancel" });
-    expect(s.steps.pair).toBe("done");
-    // Already paired: cancel is a no-op and we stay on the finish step.
-    expect(s.current).toBe("finish");
-  });
-
   it("does not mutate the input snapshot", () => {
     const s = reduceAll(TO_INVITE);
     const frozen = JSON.stringify(s);

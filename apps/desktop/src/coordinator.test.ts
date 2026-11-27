@@ -6,17 +6,14 @@ import { InMemoryStateStore, type StoredCredentials } from "@conduit/bot-core";
 import { Coordinator } from "./coordinator.js";
 import type { StatusSnapshot } from "./ipc-contract.js";
 
-/** Minimal fake fcm: an EventEmitter with the methods the coordinator calls. */
-class FakeFcm extends EventEmitter {
-  startListening = vi.fn().mockResolvedValue(undefined);
-  stopListening = vi.fn().mockResolvedValue(undefined);
-}
-
 /** Minimal fake bot-core: an EventEmitter with the surface the coordinator uses. */
 class FakeCore extends EventEmitter {
   servers: { id: string; name: string }[] = [];
   start = vi.fn().mockResolvedValue(undefined);
   stop = vi.fn().mockResolvedValue(undefined);
+  /** Wired to the test's store in `makeCoordinator`, as bot-core wipes it. */
+  reset = vi.fn().mockResolvedValue(undefined);
+  startPushListener = vi.fn().mockResolvedValue(undefined);
   connectServer = vi.fn().mockResolvedValue(undefined);
   refreshCredentials = vi.fn().mockResolvedValue(undefined);
   renewCredentials = vi.fn().mockResolvedValue(undefined);
@@ -47,7 +44,6 @@ function creds(steamExpiry: string): StoredCredentials {
 function makeCoordinator(
   opts: {
     store?: InMemoryStateStore;
-    fcm?: FakeFcm;
     core?: FakeCore;
     now?: number;
     /** Overrides the recording start-on-login seam (e.g. one that throws). */
@@ -55,8 +51,8 @@ function makeCoordinator(
   } = {},
 ) {
   const store = opts.store ?? new InMemoryStateStore();
-  const fcm = opts.fcm ?? new FakeFcm();
   const core = opts.core ?? new FakeCore();
+  core.reset.mockImplementation(() => store.clear());
   const adapter = {
     start: vi.fn().mockResolvedValue(undefined),
     stop: vi.fn().mockResolvedValue(undefined),
@@ -68,7 +64,6 @@ function makeCoordinator(
   const coordinator = new Coordinator({
     applyStartOnLogin: opts.applyStartOnLogin ?? ((enabled) => loginItem.push(enabled)),
     store,
-    fcm: fcm as never,
     core: core as never,
     panelStore: {
       setServerPanelIds: vi.fn(),
@@ -78,7 +73,7 @@ function makeCoordinator(
     createDiscordAdapter: createDiscordAdapter as never,
     now: () => opts.now ?? Date.now(),
   });
-  return { coordinator, store, fcm, core, adapter, createDiscordAdapter, loginItem };
+  return { coordinator, store, core, adapter, createDiscordAdapter, loginItem };
 }
 
 // The Steam sign-in (companion auth token) must be renewed every 14 days:
@@ -143,25 +138,39 @@ describe("Coordinator Steam sign-in renewal", () => {
     expect(coordinator.snapshot().steamSignInNeeded).toBe(true);
   });
 
-  it("an automatic refresh that lands new credentials clears the prompt", async () => {
+  it("bot-core saving a new Steam token clears the prompt", async () => {
     const store = new InMemoryStateStore({ credentials: creds("2099-01-01T00:00:00.000Z") });
-    const { coordinator, core, fcm } = makeCoordinator({ store });
+    const { coordinator, core } = makeCoordinator({ store });
     await coordinator.start();
     core.emit("authRenewalNeeded", { reason: "expiring" });
+    const snaps: StatusSnapshot[] = [];
+    coordinator.onStatus((s) => snaps.push(s));
 
-    fcm.emit("credentialsRefreshed", creds("2099-02-01T00:00:00.000Z").fcm);
+    core.emit("credentialsChanged", { steamTokenChanged: true, deviceChanged: false });
 
     expect(coordinator.snapshot().steamSignInNeeded).toBe(false);
+    expect(snaps.at(-1)?.steamSignInNeeded).toBe(false);
     await coordinator.stop();
+  });
+
+  it("a credential write that keeps the Steam token keeps the prompt", async () => {
+    const { coordinator, core } = makeCoordinator();
+    await coordinator.start();
+    core.emit("authRenewalNeeded", { reason: "rejected" });
+
+    // e.g. the Discord bot token was saved.
+    core.emit("credentialsChanged", { steamTokenChanged: false, deviceChanged: false });
+
+    expect(coordinator.snapshot().steamSignInNeeded).toBe(true);
   });
 });
 
 describe("Coordinator", () => {
   it("stays idle when not bootstrapped (no credentials)", async () => {
-    const { coordinator, fcm, createDiscordAdapter, core } = makeCoordinator();
+    const { coordinator, createDiscordAdapter, core } = makeCoordinator();
     await coordinator.start();
     expect(core.start).toHaveBeenCalled();
-    expect(fcm.startListening).not.toHaveBeenCalled();
+    expect(core.startPushListener).not.toHaveBeenCalled();
     expect(createDiscordAdapter).not.toHaveBeenCalled();
   });
 
@@ -170,14 +179,15 @@ describe("Coordinator", () => {
     await store.setCredentials(creds("2099-01-01T00:00:00.000Z"));
     const core = new FakeCore();
     core.servers = [{ id: "srv-1", name: "Server One" }];
-    const { coordinator, fcm, createDiscordAdapter, adapter } = makeCoordinator({
+    const { coordinator, createDiscordAdapter, adapter } = makeCoordinator({
       store,
       core,
     });
 
     await coordinator.start();
 
-    expect(fcm.startListening).toHaveBeenCalledTimes(1);
+    // bot-core arms the push listener: the coordinator never drives fcm itself.
+    expect(core.startPushListener).toHaveBeenCalledTimes(1);
     expect(core.connectServer).toHaveBeenCalledWith("srv-1");
     expect(createDiscordAdapter).toHaveBeenCalledWith("tok");
     expect(adapter.start).toHaveBeenCalled();
@@ -216,25 +226,31 @@ describe("Coordinator", () => {
     await new Promise((r) => setTimeout(r, 0));
   });
 
-  it("persists refreshed credentials on fcm credentialsRefreshed", async () => {
-    const store = new InMemoryStateStore();
-    await store.setCredentials(creds("2026-06-13T00:00:00.000Z"));
-    const fcm = new FakeFcm();
-    const { coordinator } = makeCoordinator({ store, fcm });
+  it("a failed push-listener start marks the push row down and still brings the rest online", async () => {
+    const store = new InMemoryStateStore({ credentials: creds("2099-01-01T00:00:00.000Z") });
+    const core = new FakeCore();
+    core.servers = [{ id: "srv-1", name: "Server One" }];
+    core.startPushListener.mockRejectedValueOnce(new Error("push service unreachable"));
+    const { coordinator, adapter } = makeCoordinator({ store, core });
+
     await coordinator.start();
 
-    fcm.emit("credentialsRefreshed", {
-      fcm: {},
-      gcm: {},
-      expoPushToken: "x2",
-      steamAuthToken: "s2",
-      steamTokenExpiresAt: "2026-07-01T00:00:00.000Z",
-    });
-    // Allow the async persistence microtask to settle.
-    await new Promise((r) => setTimeout(r, 0));
+    expect(coordinator.snapshot().rows.find((r) => r.id === "fcm")?.level).toBe("down");
+    expect(adapter.start).toHaveBeenCalled();
+    expect(core.connectServer).toHaveBeenCalledWith("srv-1");
+  });
 
-    const stored = await store.getCredentials();
-    expect(stored?.steamTokenExpiresAt).toBe("2026-07-01T00:00:00.000Z");
+  // bot-core is the only writer of the stored credentials.
+  it("never writes the stored credentials itself", async () => {
+    const store = new InMemoryStateStore({ credentials: creds("2026-06-13T00:00:00.000Z") });
+    const set = vi.spyOn(store, "setCredentials");
+    const { coordinator, core } = makeCoordinator({ store });
+    await coordinator.start();
+
+    core.emit("credentialsChanged", { steamTokenChanged: true, deviceChanged: true });
+    await coordinator.resetAll();
+
+    expect(set).not.toHaveBeenCalled();
   });
 
   it("computes overall health as worst-of the rows", async () => {
@@ -362,8 +378,13 @@ describe("Coordinator", () => {
     expect(adapter.deleteAllPanels.mock.invocationCallOrder[0]!).toBeLessThan(
       adapter.stop.mock.invocationCallOrder[0]!,
     );
-    // The runtime is torn down via bot-core (which stops fcm + disconnects clients).
+    // The runtime is torn down via bot-core (which stops fcm + disconnects
+    // clients), and bot-core wipes the state, as the credentials' only writer.
     expect(core.stop).toHaveBeenCalled();
+    expect(core.reset).toHaveBeenCalledTimes(1);
+    expect(core.stop.mock.invocationCallOrder[0]!).toBeLessThan(
+      core.reset.mock.invocationCallOrder[0]!,
+    );
 
     // State wiped back to vanilla.
     expect(store.listServers()).toEqual([]);

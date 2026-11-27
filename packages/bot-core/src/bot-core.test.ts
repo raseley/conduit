@@ -120,6 +120,27 @@ class FakeFcm extends EventEmitter {
       return renewed;
     },
   );
+  register = vi.fn(async (opts: { onSteamLogin: (url: string) => Promise<void> }) => {
+    await opts.onSteamLogin("https://login.example/");
+    return makeFcmCreds({
+      fcm: { token: "new-device" },
+      gcm: { androidId: "new" },
+      expoPushToken: "ExponentPushToken[new]",
+      steamAuthToken: "registered",
+      steamTokenExpiresAt: "2099-03-01T00:00:00.000Z",
+    });
+  });
+}
+
+/** A promise with its resolve/reject exposed, to hold a step open in a test. */
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 /** One-shot timer source that records each armed delay and fires on demand. */
@@ -518,7 +539,7 @@ describe("BotCore connectServer and entity interest", () => {
   });
 
   it("hands clients the refreshed Steam token after a credential refresh", async () => {
-    const { core, fcm, clientFactory } = setup({
+    const { core, clientFactory } = setup({
       servers: [makeServer("a")],
       credentials: makeStoredCreds(),
     });
@@ -526,8 +547,9 @@ describe("BotCore connectServer and entity interest", () => {
     await core.connectServer("a");
     const getAuthToken = clientFactory.mock.calls[0]![0].companion!.getAuthToken;
 
-    fcm.emit("credentialsRefreshed", makeFcmCreds({ steamAuthToken: "renewed" }));
-    await vi.waitFor(() => expect(getAuthToken()).toBe("renewed"));
+    await core.refreshCredentials();
+
+    expect(getAuthToken()).toBe("rotated");
   });
 
   // Regression (live test 2026-11-16): a pairing push replayed during startup
@@ -1108,7 +1130,9 @@ describe("BotCore pairing wait", () => {
     fcm.emit("serverPairing", makePairing());
     await second;
 
-    expect(fcm.startListening).toHaveBeenCalledTimes(2);
+    // The listener stayed armed between the waits: it is armed once.
+    expect(fcm.startListening).toHaveBeenCalledTimes(1);
+    expect(fcm.stopListening).not.toHaveBeenCalled();
   });
 });
 
@@ -1162,8 +1186,10 @@ describe("BotCore credential refresh", () => {
     expect(core.isServerConnected("bb")).toBe(true);
   });
 
-  it("persists credentials the fcm service refreshed on its own", async () => {
+  // bot-core's own jobs are the only writers: fcm's event is not a second one.
+  it("writes nothing on fcm's own credentialsRefreshed event", async () => {
     const { core, fcm, store } = setup({ credentials: makeStoredCreds() });
+    const set = vi.spyOn(store, "setCredentials");
     await core.start();
 
     fcm.emit(
@@ -1172,11 +1198,8 @@ describe("BotCore credential refresh", () => {
     );
     await flushMicrotasks();
 
-    expect(await store.getCredentials()).toMatchObject({
-      discordBotToken: "bot",
-      steamTokenExpiresAt: "2030-01-01T00:00:00.000Z",
-      fcm: { steamAuthToken: "pushed" },
-    });
+    expect(set).not.toHaveBeenCalled();
+    expect(await store.getCredentials()).toEqual(makeStoredCreds());
   });
 
   it("ignores an fcm credential refresh when nothing is stored yet", async () => {
@@ -1187,6 +1210,379 @@ describe("BotCore credential refresh", () => {
     await flushMicrotasks();
 
     expect(await store.getCredentials()).toBeUndefined();
+  });
+});
+
+// ── credential queue (bot-core is the only writer) ──────────────────────────
+
+describe("BotCore credential queue", () => {
+  /** Record every `credentialsChanged` the core emits. */
+  function changesOf(core: BotCore): BotCoreEventMap["credentialsChanged"][0][] {
+    const changes: BotCoreEventMap["credentialsChanged"][0][] = [];
+    core.on("credentialsChanged", (c) => changes.push(c));
+    return changes;
+  }
+
+  it("a refresh in flight across a renewal does not write the older token back", async () => {
+    const { core, fcm, store, clientFactory } = setup({
+      servers: [makeServer("a")],
+      credentials: makeStoredCreds(),
+    });
+    await core.start();
+    await core.connectServer("a");
+    const network = deferred<FcmCredentials>();
+    fcm.refresh.mockImplementationOnce(() => network.promise);
+
+    const refreshing = core.refreshCredentials();
+    await flushMicrotasks();
+    await core.renewCredentials({ onSteamLogin: async () => {} });
+    // Facepunch answers the refresh, started from the token the renewal replaced.
+    network.resolve(makeFcmCreds({ steamAuthToken: "rotated", steamTokenExpiresAt: "2098" }));
+    const result = await refreshing;
+
+    expect(result.steamAuthToken).toBe("renewed");
+    expect(await store.getCredentials()).toEqual({
+      ...makeStoredCreds(),
+      fcm: makeFcmCreds({
+        steamAuthToken: "renewed",
+        steamTokenExpiresAt: "2099-02-01T00:00:00.000Z",
+      }),
+      steamTokenExpiresAt: "2099-02-01T00:00:00.000Z",
+    });
+    expect(clientFactory.mock.calls.at(-1)![0].companion!.getAuthToken()).toBe("renewed");
+  });
+
+  it("a renewal still signing in across a refresh writes its newer token last", async () => {
+    const { core, store } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    const window = deferred();
+
+    const renewing = core.renewCredentials({ onSteamLogin: () => window.promise });
+    await flushMicrotasks();
+    await core.refreshCredentials();
+    expect((await store.getCredentials())?.fcm.steamAuthToken).toBe("rotated");
+    window.resolve();
+    await renewing;
+
+    expect((await store.getCredentials())?.fcm.steamAuthToken).toBe("renewed");
+  });
+
+  it("serialises writes: each job reads the bundle the previous one wrote", async () => {
+    const { core, store } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    const disk = deferred();
+    const set = vi.spyOn(store, "setCredentials");
+    // The renewal's write is slow to reach the disk.
+    set.mockImplementationOnce(async (c) => {
+      await disk.promise;
+      return InMemoryStateStore.prototype.setCredentials.call(store, c);
+    });
+
+    const renewing = core.renewCredentials({ onSteamLogin: async () => {} });
+    await vi.waitFor(() => expect(set).toHaveBeenCalledTimes(1));
+    const saving = core.saveDiscordBotToken("bot-2");
+    await flushMicrotasks();
+    // The token save waits for the renewal's write instead of reading around it.
+    expect(set).toHaveBeenCalledTimes(1);
+    disk.resolve();
+    await Promise.all([renewing, saving]);
+
+    expect(set).toHaveBeenCalledTimes(2);
+    expect(await store.getCredentials()).toMatchObject({
+      discordBotToken: "bot-2",
+      fcm: { steamAuthToken: "renewed" },
+    });
+  });
+
+  it("is not held while the Steam window is open", async () => {
+    const { core, store } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    const window = deferred();
+
+    const renewing = core.renewCredentials({ onSteamLogin: () => window.promise });
+    await flushMicrotasks();
+    // Another job goes through while the person is still signing in.
+    await expect(core.saveDiscordBotToken("bot-2")).resolves.toBe(true);
+    expect((await store.getCredentials())?.discordBotToken).toBe("bot-2");
+
+    window.resolve();
+    await renewing;
+
+    // The renewal re-read the bundle and wrote only its own fields.
+    expect(await store.getCredentials()).toMatchObject({
+      discordBotToken: "bot-2",
+      fcm: { steamAuthToken: "renewed" },
+    });
+  });
+
+  it("a failed write rejects its job and does not stall the queue", async () => {
+    const { core, store } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    vi.spyOn(store, "setCredentials").mockRejectedValueOnce(new Error("disk full"));
+
+    await expect(core.refreshCredentials()).rejects.toThrow("disk full");
+    await expect(core.saveDiscordBotToken("bot-2")).resolves.toBe(true);
+
+    expect((await store.getCredentials())?.discordBotToken).toBe("bot-2");
+  });
+
+  it("a refresh in flight across a reset writes nothing back", async () => {
+    const { core, fcm, store } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    const network = deferred<FcmCredentials>();
+    fcm.refresh.mockImplementationOnce(() => network.promise);
+
+    const refreshing = core.refreshCredentials();
+    await flushMicrotasks();
+    await core.reset();
+    network.resolve(makeFcmCreds({ steamAuthToken: "rotated" }));
+
+    await expect(refreshing).rejects.toBeInstanceOf(StateError);
+    expect(await store.getCredentials()).toBeUndefined();
+  });
+
+  it("credentialsChanged says what a write changed, without secrets", async () => {
+    const { core, fcm } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    const changes = changesOf(core);
+
+    await core.refreshCredentials();
+    await core.saveDiscordBotToken("bot-2");
+    fcm.refresh.mockImplementationOnce(async (c) => ({ ...c, steamTokenExpiresAt: "2099-05" }));
+    await core.refreshCredentials();
+    await core.registerCredentials({ onSteamLogin: async () => {} });
+
+    expect(changes).toEqual([
+      { steamTokenChanged: true, deviceChanged: false },
+      { steamTokenChanged: false, deviceChanged: false },
+      { steamTokenChanged: false, deviceChanged: false },
+      { steamTokenChanged: true, deviceChanged: true },
+    ]);
+  });
+
+  it("reports a first registration as both a new token and a new device", async () => {
+    const { core } = setup();
+    await core.start();
+    const changes = changesOf(core);
+
+    await core.registerCredentials({ onSteamLogin: async () => {} }, { discordBotToken: "bot" });
+
+    expect(changes).toEqual([{ steamTokenChanged: true, deviceChanged: true }]);
+  });
+
+  // Saving credentials used to reconnect every game server, even with the same token.
+  it("a refresh that leaves the Steam token unchanged reconnects no server", async () => {
+    const { core, fcm, store, clientFactory, clientFor } = setup({
+      servers: [makeServer("a")],
+      credentials: makeStoredCreds(),
+    });
+    await core.start();
+    await core.connectServer("a");
+    fcm.refresh.mockImplementationOnce(async (c) => ({ ...c, steamTokenExpiresAt: "2099-05" }));
+
+    await core.refreshCredentials();
+
+    expect((await store.getCredentials())?.steamTokenExpiresAt).toBe("2099-05");
+    expect(clientFor("a").disconnect).not.toHaveBeenCalled();
+    expect(clientFactory).toHaveBeenCalledTimes(1);
+    expect(core.isServerConnected("a")).toBe(true);
+  });
+
+  it("an unchanged token the companion socket had refused still reconnects the servers", async () => {
+    const { core, fcm, clientFactory, clientFor } = setup({
+      servers: [makeServer("a", { ip: undefined, port: undefined })],
+      credentials: makeStoredCreds(),
+    });
+    await core.start();
+    await core.connectServer("a");
+    clientFor("a").emit("authRejected", new AuthError("HTTP 403", { credential: "authToken" }));
+    await flushMicrotasks();
+    fcm.refresh.mockImplementationOnce(async (c) => ({ ...c }));
+
+    await core.refreshCredentials();
+
+    expect(clientFactory).toHaveBeenCalledTimes(2);
+    expect(clientFactory.mock.calls[1]![0].companion!.getAuthToken()).toBe("steam");
+  });
+
+  it("a Discord bot token save reconnects no server, even while the Steam token is refused", async () => {
+    const { core, clientFactory, clientFor } = setup({
+      servers: [makeServer("a", { ip: undefined, port: undefined })],
+      credentials: makeStoredCreds(),
+    });
+    await core.start();
+    await core.connectServer("a");
+    clientFor("a").emit("authRejected", new AuthError("HTTP 403", { credential: "authToken" }));
+    await flushMicrotasks();
+
+    await core.saveDiscordBotToken("bot-2");
+
+    expect(clientFactory).toHaveBeenCalledTimes(1);
+    expect(await core.checkAuthToken(Date.parse("2026-06-01T00:00:00.000Z"))).toBe("rejected");
+  });
+
+  it("saveDiscordBotToken writes nothing and says so when nothing is stored yet", async () => {
+    const { core, store } = setup();
+    await core.start();
+    const changes = changesOf(core);
+
+    await expect(core.saveDiscordBotToken("bot")).resolves.toBe(false);
+    await expect(core.saveDiscordBotToken("")).rejects.toBeInstanceOf(ValidationError);
+
+    expect(await store.getCredentials()).toBeUndefined();
+    expect(changes).toEqual([]);
+  });
+
+  it("registerCredentials stores the new device with the bot token the wizard holds", async () => {
+    const { core, fcm, store } = setup();
+    await core.start();
+    const onSteamLogin = vi.fn(async () => {});
+
+    const creds = await core.registerCredentials({ onSteamLogin }, { discordBotToken: "bot-w" });
+
+    expect(fcm.register).toHaveBeenCalledWith({ onSteamLogin });
+    expect(onSteamLogin).toHaveBeenCalledOnce();
+    expect(await store.getCredentials()).toEqual({
+      fcm: creds,
+      discordBotToken: "bot-w",
+      steamTokenExpiresAt: "2099-03-01T00:00:00.000Z",
+    });
+  });
+
+  it("registerCredentials keeps the stored bot token when the wizard holds none", async () => {
+    const { core, store } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+
+    await core.registerCredentials({ onSteamLogin: async () => {} });
+
+    expect(await store.getCredentials()).toMatchObject({
+      discordBotToken: "bot",
+      fcm: { steamAuthToken: "registered", expoPushToken: "ExponentPushToken[new]" },
+    });
+  });
+
+  it("registerCredentials re-opens an armed listener on the new device", async () => {
+    const { core, fcm } = setup({ credentials: makeStoredCreds(), persistentIds: ["p1"] });
+    await core.start();
+    await core.startPushListener();
+
+    const creds = await core.registerCredentials({ onSteamLogin: async () => {} });
+
+    expect(fcm.startListening).toHaveBeenCalledTimes(2);
+    expect(fcm.startListening).toHaveBeenLastCalledWith(creds, ["p1"]);
+  });
+
+  it("a refresh or renewal leaves the listener alone (same device)", async () => {
+    const { core, fcm } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    await core.startPushListener();
+
+    await core.refreshCredentials();
+    await core.renewCredentials({ onSteamLogin: async () => {} });
+
+    expect(fcm.startListening).toHaveBeenCalledTimes(1);
+    expect(fcm.stopListening).not.toHaveBeenCalled();
+  });
+});
+
+// ── push listener ownership ─────────────────────────────────────────────────
+
+describe("BotCore push listener ownership", () => {
+  it("startPushListener arms the listener once, with the stored credentials and push ids", async () => {
+    const { core, fcm, logger } = setup({ credentials: makeStoredCreds(), persistentIds: ["p1"] });
+    await core.start();
+
+    await core.startPushListener();
+    await core.startPushListener();
+
+    expect(fcm.startListening).toHaveBeenCalledTimes(1);
+    expect(fcm.startListening).toHaveBeenCalledWith(makeFcmCreds(), ["p1"]);
+    expect(logger.logged("info", "push listener armed")).toEqual([
+      { by: "runtime", persistentIds: 1 },
+    ]);
+  });
+
+  it("startPushListener rejects with AuthError when nothing is stored", async () => {
+    const { core, fcm } = setup();
+    await core.start();
+
+    await expect(core.startPushListener()).rejects.toMatchObject({ name: "AuthError" });
+    expect(fcm.startListening).not.toHaveBeenCalled();
+  });
+
+  it("a failed start leaves it unarmed, so the next call tries again", async () => {
+    const { core, fcm } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    fcm.startListening.mockRejectedValueOnce(new Error("push service unreachable"));
+
+    await expect(core.startPushListener()).rejects.toThrow("push service unreachable");
+    await core.startPushListener();
+
+    expect(fcm.startListening).toHaveBeenCalledTimes(2);
+  });
+
+  it("the wizard's pairing does not re-arm a listener the runtime armed", async () => {
+    vi.useFakeTimers();
+    const { core, fcm } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    await core.startPushListener();
+
+    const wait = core.beginPairing();
+    await vi.advanceTimersByTimeAsync(0);
+    fcm.emit("serverPairing", makePairing());
+    await wait;
+
+    expect(fcm.startListening).toHaveBeenCalledTimes(1);
+  });
+
+  it("the wizard's pairing arms the listener when the runtime has not, and the runtime keeps it", async () => {
+    vi.useFakeTimers();
+    const { core, fcm, logger } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+
+    const wait = core.beginPairing();
+    await vi.advanceTimersByTimeAsync(50); // the wait times out
+    await wait;
+    await core.startPushListener();
+
+    expect(fcm.startListening).toHaveBeenCalledTimes(1);
+    expect(fcm.stopListening).not.toHaveBeenCalled();
+    expect(logger.logged("info", "push listener armed")).toEqual([
+      { by: "wizard", persistentIds: 0 },
+    ]);
+  });
+
+  it("overlapping arms share one start", async () => {
+    vi.useFakeTimers();
+    const { core, fcm } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    const opening = deferred();
+    fcm.startListening.mockImplementationOnce(() => opening.promise);
+
+    const runtime = core.startPushListener();
+    const wizard = core.beginPairing();
+    await vi.advanceTimersByTimeAsync(0);
+    opening.resolve();
+    await runtime;
+    await vi.advanceTimersByTimeAsync(50);
+    await wizard;
+
+    expect(fcm.startListening).toHaveBeenCalledTimes(1);
+  });
+
+  it("only stop or reset disarm it", async () => {
+    const { core, fcm } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    await core.startPushListener();
+
+    await core.stop();
+    expect(fcm.stopListening).toHaveBeenCalledTimes(1);
+    await core.startPushListener();
+    expect(fcm.startListening).toHaveBeenCalledTimes(2);
+
+    await core.reset();
+    expect(fcm.stopListening).toHaveBeenCalledTimes(2);
+    await expect(core.startPushListener()).rejects.toMatchObject({ name: "AuthError" });
   });
 });
 
@@ -1775,20 +2171,21 @@ describe("BotCore Steam sign-in renewal", () => {
     expect(await core.checkAuthToken(NOW)).toBe("ok");
   });
 
-  it("a refreshed token from fcm also clears a rejection", async () => {
-    const { core, fcm, clientFactory, clientFor } = setup({
+  it("a refreshed token also clears a rejection", async () => {
+    const { core, clientFactory, clientFor } = setup({
       servers: [makeServer("a")],
       credentials: makeStoredCreds(),
     });
     await core.start();
     await core.connectServer("a");
-    clientFor("a").emit("error", new AuthError("HTTP 403", { credential: "authToken" }));
+    clientFor("a").emit("authRejected", new AuthError("HTTP 403", { credential: "authToken" }));
     await flushMicrotasks();
+    expect(companionTokenOf(clientFactory)()).toBeUndefined();
 
-    fcm.emit("credentialsRefreshed", makeFcmCreds({ steamAuthToken: "fresh" }));
-    await flushMicrotasks();
+    await core.refreshCredentials();
 
-    expect(companionTokenOf(clientFactory)()).toBe("fresh");
+    expect(companionTokenOf(clientFactory)()).toBe("rotated");
+    expect(await core.checkAuthToken(NOW)).toBe("ok");
   });
 });
 

@@ -33,7 +33,24 @@ export type SteamSignInFailure =
   /** Steam sign-in finished, but the Rust+ Companion API registration failed. */
   | { kind: "registration-failed" }
   /** Registration failed before the sign-in window opened (push service, network). */
-  | { kind: "unreachable" };
+  | { kind: "unreachable" }
+  /**
+   * A renewal's sign-in was made with a different Steam account from the one the
+   * paired servers belong to: its token would quietly break every pairing, so it
+   * is refused before it reaches Rust+.
+   */
+  | { kind: "wrong-account" };
+
+/** What the Steam window hands back from a finished sign-in. */
+export interface SteamSignIn {
+  /** The captured Steam auth token. Never logged. */
+  token: string;
+  /**
+   * Which account signed in (its SteamID64), from Facepunch's redirect; absent
+   * when the redirect did not carry a readable one.
+   */
+  steamId?: string;
+}
 
 /** The failures the Steam window itself reports through `onFailed`. */
 export type SteamWindowFailure = Extract<SteamSignInFailure, { kind: "refused" | "flow-changed" }>;
@@ -121,7 +138,47 @@ export function steamFailureCopy(failure: SteamSignInFailure): SteamFailureCopy 
           "Couldn't reach the Rust+ services to start sign-in. Check your internet connection and try again.",
         offerDiagnostics: false,
       };
+    case "wrong-account":
+      return {
+        message:
+          "You signed in with a different Steam account from the one your servers are paired with. " +
+          "Sign in with the account you use in Rust.",
+        offerDiagnostics: false,
+      };
   }
+}
+
+/** The logger {@link refuseWrongSteamAccount} reports through (the host's). */
+export interface SteamAccountCheckLog {
+  info(obj: unknown, msg?: string): void;
+  warn(obj: unknown, msg?: string): void;
+}
+
+/**
+ * Check, before a renewal's token is handed to fcm, that the account that just
+ * signed in is the one the paired servers belong to (their `playerId`, the
+ * SteamID64 each pairing carried). Returns the refusal to reject the sign-in
+ * with, or `undefined` to go ahead. With no servers paired there is nothing to
+ * compare; when the redirect carried no Steam id the check is skipped and the
+ * skip is logged. Never logs an id, only the outcome.
+ */
+export function refuseWrongSteamAccount(
+  signIn: SteamSignIn,
+  pairedPlayerIds: readonly string[],
+  log: SteamAccountCheckLog,
+): SteamSignInError | undefined {
+  const servers = pairedPlayerIds.length;
+  if (servers === 0) return undefined;
+  if (!signIn.steamId) {
+    log.warn({ servers }, "steam sign-in: account check skipped, the redirect carried no Steam id");
+    return undefined;
+  }
+  if (pairedPlayerIds.includes(signIn.steamId)) {
+    log.info({ servers }, "steam sign-in: account matches the paired servers");
+    return undefined;
+  }
+  log.warn({ servers }, "steam sign-in refused: a different account from the paired servers'");
+  return new SteamSignInError({ kind: "wrong-account" });
 }
 
 /**
