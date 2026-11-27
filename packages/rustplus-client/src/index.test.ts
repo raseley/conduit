@@ -85,6 +85,8 @@ function makeClient(port: number, opts = {}): RustPlusClient {
     playerId: "76561190000000000",
     playerToken: "123456789",
     requestTimeoutMs: 2000,
+    // These tests run on real time; the connection check is covered in client.test.ts.
+    heartbeat: false,
     ...opts,
   });
 }
@@ -427,6 +429,7 @@ describe("RustPlusClient — reconnect & re-subscribe", () => {
       port: deadPort,
       playerId: "1",
       playerToken: "1",
+      heartbeat: false,
       reconnect: {
         initialDelayMs: 5,
         maxDelayMs: 10,

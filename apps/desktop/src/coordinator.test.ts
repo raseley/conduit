@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 
 import { InMemoryStateStore, defaultAppConfig, type StoredCredentials } from "@conduit/bot-core";
 
-import { Coordinator } from "./coordinator.js";
+import { Coordinator, type Logger } from "./coordinator.js";
 import type { StatusSnapshot } from "./ipc-contract.js";
 
 /** Minimal fake bot-core: an EventEmitter with the surface the coordinator uses. */
@@ -29,6 +29,7 @@ class FakeCore extends EventEmitter {
   refreshCredentials = vi.fn().mockResolvedValue(undefined);
   renewCredentials = vi.fn().mockResolvedValue(undefined);
   checkAuthToken = vi.fn().mockResolvedValue("ok");
+  resumeFromSleep = vi.fn((_info: { suspendedAt?: number }): void => {});
   listServers = vi.fn(() => this.servers);
   listEntities = vi.fn(() => []);
   /** What `getServerStatus` reports per server (default: offline). */
@@ -127,6 +128,7 @@ function makeCoordinator(
      * Off, the fake core never touches the store.
      */
     resetWipesStore?: boolean;
+    logger?: Logger;
   } = {},
 ) {
   const store = opts.store ?? new InMemoryStateStore();
@@ -151,6 +153,7 @@ function makeCoordinator(
     } as never,
     createDiscordAdapter: createDiscordAdapter as never,
     now: () => opts.now ?? Date.now(),
+    ...(opts.logger ? { logger: opts.logger } : {}),
   });
   return { coordinator, store, core, adapter, createDiscordAdapter, loginItem };
 }
@@ -653,6 +656,47 @@ describe("Coordinator bringOnline runs once", () => {
       await coordinator.stop();
     },
   );
+});
+
+// After a sleep every connection is suspect; the coordinator has them all
+// reconnected at once instead of waiting for each to notice.
+describe("Coordinator wake from sleep", () => {
+  it("hands the wake, with when the sleep began, to bot-core", async () => {
+    const { coordinator, core } = makeCoordinator();
+    await coordinator.start();
+
+    coordinator.onResume({ suspendedAt: 1_700_000_000_000 });
+
+    expect(core.resumeFromSleep).toHaveBeenCalledTimes(1);
+    expect(core.resumeFromSleep).toHaveBeenCalledWith({ suspendedAt: 1_700_000_000_000 });
+  });
+
+  it("passes on a wake whose sleep it never saw start", async () => {
+    const { coordinator, core } = makeCoordinator();
+    await coordinator.start();
+
+    coordinator.onResume({});
+
+    expect(core.resumeFromSleep).toHaveBeenCalledWith({});
+  });
+
+  it("logs a failed reconnect instead of throwing into the power event", async () => {
+    const warnings: string[] = [];
+    const logger: Logger = {
+      debug: () => {},
+      info: () => {},
+      warn: (_obj, msg) => warnings.push(msg ?? ""),
+      error: () => {},
+    };
+    const { coordinator, core } = makeCoordinator({ logger });
+    await coordinator.start();
+    core.resumeFromSleep.mockImplementationOnce(() => {
+      throw new Error("boom");
+    });
+
+    expect(() => coordinator.onResume({})).not.toThrow();
+    expect(warnings).toContain("coordinator: reconnect on resume failed");
+  });
 });
 
 describe("Coordinator", () => {

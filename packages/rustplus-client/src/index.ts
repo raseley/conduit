@@ -3,9 +3,10 @@
  *
  * Manages a single authenticated WebSocket connection to one Rust server:
  * request/response correlation, server-pushed broadcasts as typed events,
- * token-bucket rate limiting, automatic reconnection, and re-subscription of
- * tracked entities. Depends only on `@conduit/rustplus-proto` (+ `ws`). No
- * Discord, Electron, or FCM. This is a publishable library.
+ * token-bucket rate limiting, automatic reconnection, a connection check that
+ * reconnects a line gone silent, and re-subscription of tracked entities.
+ * Depends only on `@conduit/rustplus-proto` (+ `ws`). No Discord, Electron, or
+ * FCM. This is a publishable library.
  *
  * @example
  * ```ts
@@ -29,8 +30,9 @@
  * ```
  */
 
-export { AUTH_RETRY_DELAYS_MS, RustPlusClient } from "./client.js";
+export { AUTH_RETRY_DELAYS_MS, DEFAULT_HEARTBEAT, RustPlusClient } from "./client.js";
 export type {
+  HeartbeatConfig,
   RustPlusClientOptions,
   RustPlusClientEvents,
   ReconnectConfig,

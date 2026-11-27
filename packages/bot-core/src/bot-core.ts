@@ -271,6 +271,13 @@ export interface BotCoreEventMap {
    * save. Carries no secrets, only what changed; see {@link CredentialsChange}.
    */
   credentialsChanged: [CredentialsChange];
+  /**
+   * The PC woke from sleep and every server's client was told to reconnect
+   * (see {@link BotCore.resumeFromSleep}). `suspendedAt` is when the sleep
+   * began, if the host saw it start; `resumedAt` is bot-core's clock at the
+   * wake. Both ms epoch.
+   */
+  systemResumed: [{ suspendedAt?: number; resumedAt: number }];
 }
 
 /** What a credential write changed; see `BotCoreEventMap.credentialsChanged`. */
@@ -717,6 +724,41 @@ export class BotCore extends EventEmitter {
       this.log.warn({ err }, "fcm.stopListening failed");
     }
     if (owned) this.log.info({ by: owned.by }, "push listener stopped");
+  }
+
+  /**
+   * The PC woke from sleep: every connection is suspect (a socket can look open
+   * long after the network under it went away), so reconnect every server's
+   * client now rather than wait for each to notice. A sleep is not an outage
+   * either: each pending grace period restarts from the wake (a `reconnecting`
+   * server gets a fresh {@link BotCoreOptions.offlineGraceMs}), so a timer
+   * armed before the sleep cannot report a server offline the moment the PC
+   * wakes, before its reconnect has had a chance. A server already `offline`
+   * stays offline; its notice went out before the sleep. Emits
+   * `systemResumed` last.
+   */
+  resumeFromSleep(info: { suspendedAt?: number }): void {
+    const resumedAt = this.now();
+    this.log.info(
+      {
+        servers: this.clients.size,
+        ...(info.suspendedAt !== undefined ? { sleptMs: resumedAt - info.suspendedAt } : {}),
+      },
+      "system resumed: reconnecting every server",
+    );
+    for (const managed of this.clients.values()) managed.client.reconnectNow("resume");
+    for (const [serverId, entry] of this.connection) {
+      if (entry.status !== "reconnecting") continue;
+      if (entry.graceTimer !== undefined) this.timers.clearTimer(entry.graceTimer);
+      entry.graceTimer = this.timers.setTimer(
+        () => this.markOffline(serverId),
+        this.offlineGraceMs,
+      );
+    }
+    this.emitEvent("systemResumed", {
+      ...(info.suspendedAt !== undefined ? { suspendedAt: info.suspendedAt } : {}),
+      resumedAt,
+    });
   }
 
   // ── server & entity management ─────────────────────────────────────────────

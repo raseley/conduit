@@ -29,7 +29,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { promises as fs } from "node:fs";
 
-import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, powerMonitor, shell } from "electron";
 
 import { BotCore } from "@conduit/bot-core";
 import { FcmService } from "@conduit/fcm";
@@ -144,6 +144,8 @@ export class DesktopApp {
   private pairingArmed = false;
   /** Detaches the in-flight pairing wait (set while armed, cleared on settle). */
   private cancelPairingWait?: () => void;
+  /** When the PC last went to sleep (`powerMonitor` `suspend`), until it wakes. */
+  private suspendedAt?: number;
 
   private readonly dataDir: string;
   /** Live Discord checks for the wizard (token → application, invite → servers). */
@@ -233,6 +235,24 @@ export class DesktopApp {
       this.statusWindow = createStatusWindow();
     }
     showStatusNearTray(this.statusWindow);
+  }
+
+  /**
+   * Follow the PC's sleep: note when it goes to sleep, and on waking hand that
+   * time to the coordinator, which reconnects everything at once. Called once
+   * the app is ready (`powerMonitor` cannot be used before).
+   */
+  watchSleep(): void {
+    powerMonitor.on("suspend", () => {
+      this.suspendedAt = Date.now();
+      this.log.info?.({}, "power: suspend");
+    });
+    powerMonitor.on("resume", () => {
+      const suspendedAt = this.suspendedAt;
+      this.suspendedAt = undefined;
+      this.log.info?.({ suspendedAt }, "power: resume");
+      this.coordinator.onResume(suspendedAt === undefined ? {} : { suspendedAt });
+    });
   }
 
   /**
@@ -919,6 +939,7 @@ export async function runApp(): Promise<void> {
   const desktop = new DesktopApp(resolveDataDir());
   await desktop.init();
   await desktop.start(isHiddenLaunch(process.argv));
+  desktop.watchSleep();
 
   // Bring the wizard / status window forward when a second copy is launched.
   app.on("second-instance", (_event, argv) => {

@@ -25,7 +25,7 @@ import {
   RustPlusClient,
   RustPlusError,
 } from "./index.js";
-import { AUTH_RETRY_DELAYS_MS, handshakeError, toBase64Url } from "./client.js";
+import { AUTH_RETRY_DELAYS_MS, DEFAULT_HEARTBEAT, handshakeError, toBase64Url } from "./client.js";
 import type { EntityChange, RustPlusClientOptions, TeamChatMessage } from "./index.js";
 
 /** A Steam64 id beyond `Number.MAX_SAFE_INTEGER`, to prove 64-bit precision. */
@@ -62,6 +62,9 @@ class FakeSocket extends EventEmitter {
   /** When false, `close()` never emits `close` (a hung socket). */
   emitCloseOnClose = true;
   closeCalls = 0;
+  terminateCalls = 0;
+  /** Set once {@link open} has run: `terminate()` then behaves as on an open `ws`. */
+  isOpen = false;
 
   constructor(
     readonly url: string,
@@ -71,11 +74,15 @@ class FakeSocket extends EventEmitter {
   }
 
   /**
-   * Like `ws`'s terminate() on a socket still handshaking: aborts it, then
-   * emits 'error' and 'close'.
+   * Like `ws`'s terminate(): on a socket still handshaking it aborts it, then
+   * emits 'error' and 'close'; on an open one it destroys the socket, which
+   * closes with 1006 and no error.
    */
   terminate(): void {
-    this.emit("error", new Error("WebSocket was closed before the connection was established"));
+    this.terminateCalls += 1;
+    if (!this.isOpen) {
+      this.emit("error", new Error("WebSocket was closed before the connection was established"));
+    }
     this.emit("close", 1006, Buffer.from(""));
   }
 
@@ -100,6 +107,7 @@ class FakeSocket extends EventEmitter {
   // ── server-side controls ──
 
   open(): void {
+    this.isOpen = true;
     this.emit("open");
   }
 
@@ -157,6 +165,9 @@ function makeHarness(overrides: Partial<RustPlusClientOptions> = {}): Harness {
     playerToken: PLAYER_TOKEN,
     requestTimeoutMs: 1000,
     reconnect: { initialDelayMs: 100, maxDelayMs: 1000, factor: 2, jitter: 0 },
+    // Off unless a test is about it: its probes would add requests to every
+    // suite that advances time.
+    heartbeat: false,
     webSocketFactory: (url, protocols) => {
       if (harness.factoryError) throw harness.factoryError;
       const s = new FakeSocket(url, protocols);
@@ -2263,5 +2274,551 @@ describe("RustPlusClient — camera capture failure paths", () => {
     const err = await outcome;
     expect(err).toBeInstanceOf(CameraUnavailableError);
     expect((err as CameraUnavailableError).reason).toBe("noFrames");
+  });
+});
+
+// ── connection check (heartbeat) ─────────────────────────────────────────────
+
+// A line can die without a close (sleep, a NAT dropping the mapping, a frozen
+// game server behind the relay). The client probes a quiet server and drops a
+// line that answers nothing, so it is reconnected within about 30 s.
+describe("RustPlusClient — connection check", () => {
+  const HB = { idleMs: 20_000, timeoutMs: 10_000 };
+
+  /** Connected with the check on; requests outlive the 10 s deadline. */
+  function checked(overrides: Partial<RustPlusClientOptions> = {}): Promise<Harness> {
+    return makeConnected({ heartbeat: HB, requestTimeoutMs: 30_000, ...overrides });
+  }
+
+  function broadcast(): rustplus.IAppMessage {
+    return { broadcast: { entityChanged: { entityId: wireId(1), payload: { value: true } } } };
+  }
+
+  /**
+   * Run what a fired deadline queued: its `setImmediate` re-check, then the
+   * at-once reconnect that schedules. Fake timers run a 0 ms timer queued from
+   * inside a timer 1 ms later, so each step is a millisecond in fake time.
+   */
+  function settle(): Promise<unknown> {
+    return vi.advanceTimersByTimeAsync(2);
+  }
+
+  /** Every `getTime` written to `socket`. */
+  function probes(socket: FakeSocket): SentRequest[] {
+    return socket.sent.filter((r) => r.getTime);
+  }
+
+  it("is on by default: 20 s of silence, then 10 s for an answer", async () => {
+    expect(DEFAULT_HEARTBEAT).toEqual({ idleMs: 20_000, timeoutMs: 10_000 });
+    // `undefined` overrides the harness's `false`, leaving the client's default.
+    const h = await makeConnected({ heartbeat: undefined, requestTimeoutMs: 30_000 });
+
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(h.socket().sent).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(probes(h.socket())).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(h.sockets[0]!.terminateCalls).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    expect(h.sockets[0]!.terminateCalls).toBe(1);
+    expect(h.sockets).toHaveLength(2);
+  });
+
+  it("does nothing with heartbeat: false", async () => {
+    const h = await makeConnected({ heartbeat: false, requestTimeoutMs: 30_000 });
+    const pending = rejection(h.client.getInfo());
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(h.socket().sent).toHaveLength(1);
+    expect(h.socket().terminateCalls).toBe(0);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(h.sockets).toHaveLength(1);
+    expect(h.socket().sent).toHaveLength(1);
+    // Only the request's own timeout applies.
+    expect(await pending).toBeInstanceOf(ConnectionError);
+  });
+
+  it("probes an idle server with one getTime, and keeps a line that answers", async () => {
+    const h = await checked();
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.socket().sent).toHaveLength(1);
+    const probe = h.socket().lastRequest;
+    expect(probe.getTime).toBeTruthy();
+    h.socket().deliver(timeResponse(probe.seq));
+
+    // Answered: no kill, and the next probe is 20 s after the answer.
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(h.socket().sent).toHaveLength(1);
+    expect(h.socket().terminateCalls).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(probes(h.socket())).toHaveLength(2);
+  });
+
+  it("works on the companion route too", async () => {
+    const h = await checked({
+      ip: undefined,
+      port: undefined,
+      companion: { serverId: "srv", getAuthToken: () => "T" },
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await settle();
+    expect(probes(h.sockets[0]!)).toHaveLength(1);
+    expect(h.sockets[0]!.terminateCalls).toBe(1);
+  });
+
+  it("any frame restarts the silence: a broadcast puts the probe off", async () => {
+    const h = await checked();
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    h.socket().deliver(broadcast());
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(h.socket().sent).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(probes(h.socket())).toHaveLength(1);
+  });
+
+  it("any frame answers the probe, not only its reply", async () => {
+    const h = await checked();
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(probes(h.socket())).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(5_000);
+    h.socket().deliver(broadcast());
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.socket().terminateCalls).toBe(0);
+    expect(h.sockets).toHaveLength(1);
+  });
+
+  it("sends no probe while a request is awaiting its reply", async () => {
+    const h = await checked();
+    const info = h.client.getInfo();
+    await flush();
+    const seq = h.socket().lastRequest.seq;
+    // A broadcast proves the line alive (disarming the deadline) while the
+    // request is still unanswered.
+    await vi.advanceTimersByTimeAsync(5_000);
+    h.socket().deliver(broadcast());
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.socket().sent).toHaveLength(1);
+    expect(probes(h.socket())).toEqual([]);
+
+    h.socket().deliver(infoResponse(seq));
+    await info;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(probes(h.socket())).toHaveLength(1);
+  });
+
+  it("sends no probe while requests wait in the rate-limit bucket", async () => {
+    // One token, refilled every 100 s.
+    const h = await checked({ rateLimit: { capacity: 1, refillPerSecond: 0.01 } });
+    const first = h.client.getInfo();
+    await flush();
+    h.socket().deliver(infoResponse(h.socket().lastRequest.seq));
+    await first;
+    const queued = h.client.getInfo();
+    await flush();
+    expect(h.socket().sent).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.socket().sent).toHaveLength(1);
+    expect(probes(h.socket())).toEqual([]);
+    h.socket().deliver(broadcast());
+    void queued.catch(() => {});
+  });
+
+  it("arms the deadline when a request is written, never while it waits in the bucket", async () => {
+    const h = await checked({ rateLimit: { capacity: 1, refillPerSecond: 0.01 } });
+    const first = h.client.getInfo();
+    await flush();
+    h.socket().deliver(infoResponse(h.socket().lastRequest.seq));
+    await first;
+    const queued = rejection(h.client.getInfo());
+
+    // Held back by our own limiter for 100 s: not a dead line.
+    await vi.advanceTimersByTimeAsync(99_999);
+    expect(h.socket().sent).toHaveLength(1);
+    expect(h.socket().terminateCalls).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.socket().sent).toHaveLength(2);
+
+    // Written now: dead if nothing comes back in 10 s.
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(h.sockets[0]!.terminateCalls).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    expect(h.sockets[0]!.terminateCalls).toBe(1);
+    expect(await queued).toBeInstanceOf(ConnectionError);
+  });
+
+  it("counts 10 s from the first unanswered write; later writes do not push it back", async () => {
+    const h = await checked();
+    void rejection(h.client.getInfo());
+    await vi.advanceTimersByTimeAsync(5_000);
+    void rejection(h.client.getInfo());
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(h.socket().terminateCalls).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    expect(h.sockets[0]!.terminateCalls).toBe(1);
+  });
+
+  it("re-arms on the next write once a frame has come", async () => {
+    const h = await checked();
+    const info = h.client.getInfo();
+    await flush();
+    await vi.advanceTimersByTimeAsync(5_000);
+    h.socket().deliver(infoResponse(h.socket().lastRequest.seq));
+    await info;
+
+    // The 10 s run from this write, not from the first.
+    await vi.advanceTimersByTimeAsync(3_000);
+    void rejection(h.client.getInfo());
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(h.socket().terminateCalls).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    expect(h.sockets[0]!.terminateCalls).toBe(1);
+  });
+
+  it("fails what was awaiting a reply with a ConnectionError naming the heartbeat", async () => {
+    const h = await checked();
+    const pending = rejection(h.client.getInfo());
+    const drops: { code: number; reason: string }[] = [];
+    h.client.on("disconnected", (d) => drops.push(d));
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    await settle();
+
+    const err = await pending;
+    expect(err).toBeInstanceOf(ConnectionError);
+    expect((err as Error).message).toMatch(/heartbeat timeout/);
+    expect(drops).toEqual([{ code: 1006, reason: "heartbeat timeout" }]);
+  });
+
+  describe("the re-check after setImmediate", () => {
+    /** Hold the next setImmediate callback instead of scheduling it. */
+    function holdImmediate(): { run(): void } {
+      let held: (() => void) | undefined;
+      vi.spyOn(globalThis, "setImmediate").mockImplementationOnce(((cb: () => void) => {
+        held = cb;
+        return { unref: () => {} };
+      }) as never);
+      return {
+        run() {
+          if (!held) throw new RangeError("holdImmediate: nothing was scheduled");
+          held();
+        },
+      };
+    }
+
+    it("drops the line only once the re-check has run", async () => {
+      const h = await checked();
+      const immediate = holdImmediate();
+      void rejection(h.client.getInfo());
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(h.socket().terminateCalls).toBe(0);
+      immediate.run();
+      expect(h.sockets[0]!.terminateCalls).toBe(1);
+    });
+
+    it("counts a frame read before the re-check ran", async () => {
+      const h = await checked();
+      const immediate = holdImmediate();
+      void rejection(h.client.getInfo());
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      h.socket().deliver(broadcast());
+      immediate.run();
+
+      expect(h.socket().terminateCalls).toBe(0);
+      expect(h.sockets).toHaveLength(1);
+      expect(h.client.connected).toBe(true);
+    });
+  });
+
+  describe("repeat kills back off", () => {
+    /** Leave the open socket silent until the check drops it (probe at 20 s, kill at 30 s). */
+    async function silentUntilKilled(h: Harness): Promise<void> {
+      const socket = h.socket();
+      await vi.advanceTimersByTimeAsync(30_000);
+      await settle();
+      expect(socket.terminateCalls).toBe(1);
+    }
+
+    it("reconnects at once after the first kill", async () => {
+      const h = await checked();
+      const scheduled: { attempt: number; delayMs: number }[] = [];
+      h.client.on("reconnecting", (r) => scheduled.push(r));
+
+      await vi.advanceTimersByTimeAsync(29_999);
+      await settle();
+      expect(h.sockets).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await settle();
+
+      expect(scheduled).toEqual([{ attempt: 1, delayMs: 0 }]);
+      expect(h.sockets).toHaveLength(2);
+    });
+
+    it("backs off on repeats: a socket that opens and stays silent does not reset the count", async () => {
+      const h = await checked();
+      const scheduled: number[] = [];
+      h.client.on("reconnecting", (r) => scheduled.push(r.delayMs));
+
+      await silentUntilKilled(h); // first kill: at once
+      expect(h.sockets).toHaveLength(2);
+      h.socket().open();
+      await silentUntilKilled(h); // second: the initial backoff (100 ms here)
+      await vi.advanceTimersByTimeAsync(90);
+      expect(h.sockets).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(h.sockets).toHaveLength(3);
+      h.socket().open();
+      await silentUntilKilled(h); // third: doubled
+      await vi.advanceTimersByTimeAsync(200);
+      expect(h.sockets).toHaveLength(4);
+
+      expect(scheduled).toEqual([0, 100, 200]);
+    });
+
+    it("a received data frame resets the count", async () => {
+      const h = await checked();
+      const scheduled: number[] = [];
+      h.client.on("reconnecting", (r) => scheduled.push(r.delayMs));
+
+      await silentUntilKilled(h);
+      h.socket().open();
+      await silentUntilKilled(h);
+      await vi.advanceTimersByTimeAsync(100);
+      h.socket().open();
+      // This server answers once, then goes quiet again.
+      h.socket().deliver(broadcast());
+      await silentUntilKilled(h);
+
+      expect(scheduled).toEqual([0, 100, 0]);
+    });
+
+    it("reconnectNow from outside is immediate whatever the count", async () => {
+      const h = await checked();
+      await silentUntilKilled(h);
+      h.socket().open();
+      await silentUntilKilled(h);
+      await vi.advanceTimersByTimeAsync(100);
+      h.socket().open();
+      const scheduled: number[] = [];
+      h.client.on("reconnecting", (r) => scheduled.push(r.delayMs));
+
+      h.client.reconnectNow("resume");
+      await flush();
+
+      expect(scheduled).toEqual([0]);
+      expect(h.sockets).toHaveLength(4);
+    });
+  });
+});
+
+// ── reconnectNow ─────────────────────────────────────────────────────────────
+
+describe("RustPlusClient — reconnectNow", () => {
+  /** Connected, tracking entity 7 (so a reconnect re-requests it). */
+  async function tracking(overrides: Partial<RustPlusClientOptions> = {}): Promise<Harness> {
+    const h = await makeConnected(overrides);
+    const info = h.client.getEntityInfo(7);
+    await flush();
+    h.socket().deliver(entityInfoResponse(h.socket().lastRequest.seq));
+    await info;
+    return h;
+  }
+
+  it("connected: terminates the socket, fails what is pending and opens a new one at once", async () => {
+    const h = await tracking();
+    const pending = rejection(h.client.getInfo());
+    await flush();
+    const drops: { code: number; reason: string }[] = [];
+    h.client.on("disconnected", (d) => drops.push(d));
+
+    h.client.reconnectNow("resume");
+
+    expect(h.sockets[0]!.terminateCalls).toBe(1);
+    expect(h.sockets[0]!.closeCalls).toBe(0);
+    expect(drops).toEqual([{ code: 1006, reason: "resume" }]);
+    const err = await pending;
+    expect(err).toBeInstanceOf(ConnectionError);
+    expect((err as Error).message).toMatch(/resume/);
+
+    await flush();
+    expect(h.sockets).toHaveLength(2);
+    // The same open path as a drop: the tracked entity is re-requested.
+    h.socket().open();
+    await flush();
+    expect(h.socket().lastRequest.getEntityInfo).toBeTruthy();
+    expect(h.socket().lastRequest.entityId).toBe(7);
+  });
+
+  it("waiting out a backoff: cancels the wait and dials now", async () => {
+    const h = await tracking({
+      reconnect: { initialDelayMs: 5_000, maxDelayMs: 5_000, factor: 2, jitter: 0 },
+    });
+    h.socket().drop();
+    expect(h.sockets).toHaveLength(1);
+
+    h.client.reconnectNow("resume");
+    expect(h.sockets).toHaveLength(2);
+
+    // The cancelled wait never dials a second socket.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.sockets).toHaveLength(2);
+    h.socket().open();
+    await flush();
+    expect(h.socket().lastRequest.entityId).toBe(7);
+  });
+
+  it("mid-handshake on the first connect: starts over, and connect() settles with the new socket", async () => {
+    const h = makeHarness();
+    const errors = collectErrors(h.client);
+    let settled: "resolved" | "rejected" | undefined;
+    const connecting = h.client.connect().then(
+      () => (settled = "resolved"),
+      () => (settled = "rejected"),
+    );
+
+    h.client.reconnectNow("resume");
+
+    expect(h.sockets[0]!.terminateCalls).toBe(1);
+    expect(h.sockets).toHaveLength(2);
+    // The abandoned socket's abort is not reported as this client's error.
+    expect(errors).toEqual([]);
+    h.socket().open();
+    await connecting;
+    expect(settled).toBe("resolved");
+    expect(h.client.connected).toBe(true);
+  });
+
+  it("mid-handshake on a reconnect: starts over with a fresh socket", async () => {
+    const h = await tracking();
+    h.socket().drop();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(h.sockets).toHaveLength(2);
+
+    h.client.reconnectNow("resume");
+
+    expect(h.sockets[1]!.terminateCalls).toBe(1);
+    expect(h.sockets).toHaveLength(3);
+    h.socket().open();
+    await flush();
+    expect(h.client.connected).toBe(true);
+    expect(h.socket().lastRequest.entityId).toBe(7);
+  });
+
+  it("never connected: does nothing", async () => {
+    const h = makeHarness();
+    h.client.reconnectNow("resume");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.sockets).toHaveLength(0);
+  });
+
+  it("disconnected on purpose: does nothing", async () => {
+    const h = await makeConnected();
+    await h.client.disconnect();
+    h.client.reconnectNow("resume");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.sockets).toHaveLength(1);
+  });
+
+  it("given up after authRejected: does nothing", async () => {
+    const h = makeHarness({
+      ip: undefined,
+      port: undefined,
+      companion: { serverId: "srv", getAuthToken: () => "EXPIRED" },
+    });
+    collectErrors(h.client);
+    let rejected = 0;
+    h.client.on("authRejected", () => (rejected += 1));
+    void rejection(h.client.connect());
+    h.socket().refuseHandshake(403);
+    for (const delay of AUTH_RETRY_DELAYS_MS) {
+      await vi.advanceTimersByTimeAsync(delay);
+      h.socket().refuseHandshake(403);
+    }
+    expect(rejected).toBe(1);
+    const dialled = h.sockets.length;
+
+    h.client.reconnectNow("resume");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.sockets).toHaveLength(dialled);
+  });
+
+  it("given up after the retries ran out: does nothing", async () => {
+    const h = await makeConnected({
+      reconnect: { initialDelayMs: 100, maxDelayMs: 100, factor: 2, jitter: 0, maxRetries: 1 },
+    });
+    collectErrors(h.client);
+    h.socket().drop();
+    await vi.advanceTimersByTimeAsync(100);
+    h.socket().drop(); // the one retry fails: given up
+    expect(h.sockets).toHaveLength(2);
+
+    h.client.reconnectNow("resume");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.sockets).toHaveLength(2);
+  });
+});
+
+// ── frameReceived ────────────────────────────────────────────────────────────
+
+describe("RustPlusClient — frameReceived", () => {
+  const AT = Date.UTC(2026, 10, 27, 9, 30);
+
+  it("fires for a response, before the request settles", async () => {
+    const h = await makeConnected({ now: () => AT });
+    const order: string[] = [];
+    h.client.on("frameReceived", ({ at }) => order.push(`frame@${at}`));
+    const info = h.client.getInfo().then(() => order.push("resolved"));
+    await flush();
+
+    h.socket().deliver(infoResponse(h.socket().lastRequest.seq));
+    await info;
+
+    expect(order).toEqual([`frame@${AT}`, "resolved"]);
+  });
+
+  it("fires for an error answer", async () => {
+    const h = await makeConnected({ now: () => AT });
+    const frames: number[] = [];
+    h.client.on("frameReceived", ({ at }) => frames.push(at));
+    const info = rejection(h.client.getInfo());
+    await flush();
+
+    h.socket().deliver(errorResponse(h.socket().lastRequest.seq, "no_player"));
+
+    expect(await info).toBeInstanceOf(ProtocolError);
+    expect(frames).toEqual([AT]);
+  });
+
+  it("fires for a broadcast, before it is dispatched", async () => {
+    const h = await makeConnected({ now: () => AT });
+    const order: string[] = [];
+    h.client.on("frameReceived", () => order.push("frame"));
+    h.client.on("entityChanged", () => order.push("entityChanged"));
+
+    h.socket().deliver({
+      broadcast: { entityChanged: { entityId: wireId(1), payload: { value: true } } },
+    });
+
+    expect(order).toEqual(["frame", "entityChanged"]);
+  });
+
+  it("defaults its clock to Date.now", async () => {
+    vi.setSystemTime(AT);
+    const h = await makeConnected();
+    const frames: number[] = [];
+    h.client.on("frameReceived", ({ at }) => frames.push(at));
+    h.socket().deliver({ broadcast: {} });
+    expect(frames).toEqual([AT]);
   });
 });
