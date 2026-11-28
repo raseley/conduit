@@ -236,8 +236,8 @@ describe("decoding server frames", () => {
     for (const frame of Object.values(SERVER_FRAMES)) {
       expect(McsTag[frame.type as keyof typeof McsTag]).toBe(frame.tag);
     }
-    // The fixtures' tags and version byte are read from push-receiver's
-    // constants by the capture script, so this is not a self-check.
+    // The fixtures' tags and version byte were read from push-receiver's
+    // constants when the fixtures were captured, so this is not a self-check.
     expect(SERVER_STREAM.version).toBe(MCS_VERSION);
     expect(McsTag).toMatchObject({ HeartbeatPing: 0, HeartbeatAck: 1, LoginRequest: 2 });
   });
