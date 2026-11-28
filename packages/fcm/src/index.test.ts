@@ -11,18 +11,24 @@ import {
   SENSITIVE_KEYS,
   decodePush,
 } from "./index.js";
-import type { PushReceiverDriver, RawPush, PushConnection } from "./driver/pushReceiverDriver.js";
+import type { PushConnection, PushDriver, RawPush } from "./driver/pushDriver.js";
 import type { FcmCredentials } from "./types.js";
+
+/** When the fake driver says each push was read, unless a test says otherwise. */
+const RECEIVED_AT = Date.parse("2026-11-27T12:00:00Z");
+
+/** A raw push as a test writes it: `receivedAt` defaults to {@link RECEIVED_AT}. */
+type TestPush = Omit<RawPush, "receivedAt"> & { receivedAt?: number };
 
 /** A fake driver whose register output and listen callback the test controls. */
 function makeFakeDriver(): {
-  driver: PushReceiverDriver;
-  emit: (push: RawPush) => void;
+  driver: PushDriver;
+  emit: (push: TestPush) => void;
   destroyed: () => boolean;
 } {
   let onPush: ((p: RawPush) => void) | undefined;
   let destroyed = false;
-  const driver: PushReceiverDriver = {
+  const driver: PushDriver = {
     register: vi.fn(async () => ({
       fcm: { fcm: { token: "device-token-abc" }, keys: { privateKey: "pk" } },
       gcm: { androidId: "111", securityToken: "sec-222" },
@@ -33,12 +39,13 @@ function makeFakeDriver(): {
         destroy: () => {
           destroyed = true;
         },
+        reconnectNow: () => {},
       };
     }),
   };
   return {
     driver,
-    emit: (push) => onPush?.(push),
+    emit: (push) => onPush?.({ receivedAt: RECEIVED_AT, ...push }),
     destroyed: () => destroyed,
   };
 }
@@ -204,6 +211,7 @@ describe("FcmService.startListening — decoding & routing", () => {
       id: "srv-uuid",
       playerId: "765",
       playerToken: "PLAYER-SECRET",
+      receivedAt: RECEIVED_AT,
     });
   });
 
@@ -273,6 +281,7 @@ describe("FcmService.startListening — decoding & routing", () => {
       message: "Your base is under attack",
       serverId: "srv-uuid",
       playerId: undefined,
+      receivedAt: RECEIVED_AT,
     });
   });
 
@@ -303,7 +312,38 @@ describe("FcmService.startListening — decoding & routing", () => {
       targetId: "76561198000000000",
       message: "was killed by a bear",
       serverId: "srv-uuid",
+      receivedAt: RECEIVED_AT,
     });
+  });
+
+  it("copies receivedAt and sentAt from the raw push onto every decoded push", async () => {
+    const { driver, emit } = makeFakeDriver();
+    const svc = new FcmService({ driver });
+    const pairings = vi.fn();
+    const alarms = vi.fn();
+    svc.on("serverPairing", pairings);
+    svc.on("alarm", alarms);
+    await svc.startListening(baseCreds);
+
+    emit({
+      persistentId: "timed",
+      notification: { data: { body: serverPairingBody() } },
+      receivedAt: 5_000,
+      sentAt: 4_000,
+      queuedMs: 1_000,
+    });
+    emit({
+      persistentId: "untimed",
+      notification: { data: { body: JSON.stringify({ type: "alarm", title: "Raid!" }) } },
+      receivedAt: 6_000,
+    });
+
+    expect(pairings.mock.calls[0][0]).toMatchObject({ receivedAt: 5_000, sentAt: 4_000 });
+    // queuedMs is the transport's detail; only the two times are carried on.
+    expect(pairings.mock.calls[0][0]).not.toHaveProperty("queuedMs");
+    expect(alarms.mock.calls[0][0]).toMatchObject({ receivedAt: 6_000 });
+    // An unknown send time stays unknown: no key, never a guess.
+    expect(alarms.mock.calls[0][0]).not.toHaveProperty("sentAt");
   });
 
   it("emits a PairingError (not crash) for a malformed payload; listener survives", async () => {

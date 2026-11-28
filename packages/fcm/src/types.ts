@@ -2,18 +2,22 @@
  * Public types for @conduit/fcm.
  *
  * These are the shapes the desktop app persists (encrypted) and that bot-core
- * consumes. They intentionally do NOT leak any `@liamcottle/push-receiver`
- * types — the library is quarantined behind {@link PushReceiverDriver}.
+ * consumes. They carry no protocol types: the push protocol stays behind the
+ * {@link PushDriver} seam (`driver/pushDriver.ts`).
  */
 
-/** Raw FCM/GCM credential blobs as produced by the push library. */
+/**
+ * Raw FCM/GCM credential blobs as registration produces them: decimal strings,
+ * the same shape the earlier push library returned, so stored credentials
+ * carry over unchanged.
+ */
 export interface FcmRawCredentials {
   /** FCM subscription result (`{ token, … }`) plus the local ECDH keys. */
   fcm: unknown;
   /**
    * GCM subscription. Critically holds `androidId` + `securityToken`, the two
    * values the persistent `listen()` connection authenticates with. Treated as
-   * opaque by everything except the driver adapter.
+   * opaque by everything except the push driver.
    */
   gcm: unknown;
 }
@@ -36,8 +40,22 @@ export interface FcmCredentials {
   steamTokenExpiresAt: string;
 }
 
+/**
+ * When a push was sent and received. Every decoded push carries it, copied from
+ * the raw push the connection delivered.
+ */
+export interface PushTiming {
+  /** Conduit's clock when the frame carrying the push was read, ms since the epoch. */
+  receivedAt: number;
+  /**
+   * When the sender sent the push, ms since the epoch: Google's stanza time,
+   * only when present and plausible. Unknown otherwise, never guessed.
+   */
+  sentAt?: number;
+}
+
 /** A decoded server/entity pairing push. */
-export interface PairingNotification {
+export interface PairingNotification extends PushTiming {
   type: "server" | "entity";
   /**
    * Server address for a direct connection. Absent on current servers: since
@@ -63,7 +81,7 @@ export interface PairingNotification {
  * push channel. Derived from the same pairing-push JSON envelope (it carries a
  * `title`/`message` and a server reference instead of connection details).
  */
-export interface AlarmNotification {
+export interface AlarmNotification extends PushTiming {
   title: string;
   message: string;
   /** Companion server id this alarm belongs to (the payload `id`/`serverId`). */
@@ -78,7 +96,7 @@ export interface AlarmNotification {
  * cause, and a server reference. Derived from the same push envelope
  * (`type === "death"`) and decoded defensively, since the payload fields vary.
  */
-export interface DeathNotification {
+export interface DeathNotification extends PushTiming {
   /** Name of the player who died (payload `targetName`), or a generic fallback. */
   name: string;
   /** SteamID of the player who died, when present (payload `targetId`). */

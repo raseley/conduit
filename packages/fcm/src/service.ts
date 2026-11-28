@@ -6,9 +6,9 @@
  *  2. Listening      — persistent push connection, dedupe, decode, typed events.
  *  3. Credential lifecycle — expose creds for encrypted persistence + refresh().
  *
- * Every fragile/network thing is behind an injectable seam (the driver, the
- * two network functions and the `fetch` they use), so this class is fully testable without real I/O and
- * the upstream push library never reaches past the driver.
+ * Every network thing is behind an injectable seam (the push driver, the two
+ * network functions and the `fetch` they use), so this class is fully testable
+ * without real I/O.
  */
 
 import { EventEmitter } from "node:events";
@@ -17,11 +17,15 @@ import { decodePush } from "./decode.js";
 import { AuthError, PairingError } from "./errors.js";
 import { FACEPUNCH_LOGIN_URL, RUSTPLUS_FCM_CONFIG, RUSTPLUS_FCM_SENDER_ID } from "./constants.js";
 import {
-  createPushReceiverDriver,
+  createMcsDriver,
+  readDeviceIds,
   type AndroidFcmConfig,
+  type DriverStatus,
   type PushConnection,
-  type PushReceiverDriver,
-} from "./driver/pushReceiverDriver.js";
+  type PushDriver,
+  type PushStatus,
+  type RawPush,
+} from "./driver/pushDriver.js";
 import { createCompanionRegister, type CompanionRegisterFn } from "./net/companion.js";
 import { createExpoExchange, type ExpoExchangeFn } from "./net/expo.js";
 import type { FetchFn } from "./net/fetch.js";
@@ -32,12 +36,13 @@ import type {
   FcmCredentials,
   FcmRegisterOptions,
   PairingNotification,
+  PushTiming,
 } from "./types.js";
 
 /** Dependencies that may be injected (all default to real implementations). */
 export interface FcmServiceDeps {
-  /** The quarantined push-receiver seam. */
-  driver?: PushReceiverDriver;
+  /** The push driver seam; defaults to fcm's own MCS driver ({@link createMcsDriver}). */
+  driver?: PushDriver;
   /** Expo push-token exchange. */
   expoExchange?: ExpoExchangeFn;
   /** Companion API push registration / refresh. */
@@ -69,20 +74,54 @@ export interface FcmEventMap {
    * {@link FcmService.startListening} so a restart does not replay them.
    */
   pushHandled: [string];
+  /**
+   * The push connection's status changed: connecting, connected (with its
+   * port), or stopped (emitted by {@link FcmService.stopListening} itself).
+   * The one source of push status; {@link FcmService.pushStatus} holds the latest.
+   */
+  pushStatusChanged: [PushStatus];
   /** Non-fatal listener errors (e.g. a malformed payload that was skipped). */
   error: [Error];
 }
 
+/** The device ids a connection logs in with, compared to spot a credentials change. */
+interface DeviceKey {
+  androidId: unknown;
+  securityToken: unknown;
+}
+
+/** The connection of one generation: still opening (`connection` unset), or open. */
+interface ActiveListener {
+  generation: number;
+  device: DeviceKey;
+  /** Settles when the driver's `listen()` has; shared by a same-device start meanwhile. */
+  opening: Promise<void>;
+  connection?: PushConnection;
+}
+
+/** Whether two credential sets name the same device: same androidId and securityToken. */
+function sameDevice(a: DeviceKey, b: DeviceKey): boolean {
+  return a.androidId === b.androidId && a.securityToken === b.securityToken;
+}
+
 export class FcmService extends EventEmitter {
-  private readonly driver: PushReceiverDriver;
+  private readonly driver: PushDriver;
   private readonly expoExchange: ExpoExchangeFn;
   private readonly companionRegister: CompanionRegisterFn;
   private readonly log: Logger;
   private readonly senderId: string;
   private readonly fcmConfig: AndroidFcmConfig;
 
-  /** Live push connection, when listening. */
-  private connection?: PushConnection;
+  /**
+   * Which `startListening` call is current. Bumped by every start that opens
+   * a connection and by every stop, so a start still awaiting the driver can
+   * tell it was overtaken, and status from an older connection is dropped.
+   */
+  private generation = 0;
+  /** The live connection (or the start still opening it), for the current generation. */
+  private listener?: ActiveListener;
+  /** The latest status of the push connection; undefined until one is known. */
+  private status?: PushStatus;
   /** Seen persistent ids, to suppress replays across reconnects. */
   private readonly seenIds = new Set<string>();
   /** Resolver for the Steam token captured out of band during register(). */
@@ -93,7 +132,7 @@ export class FcmService extends EventEmitter {
     // `log` first: the default driver is handed the same logger so the push
     // socket lifecycle + raw-push arrivals are visible without extra wiring.
     this.log = deps.logger ?? noopLogger;
-    this.driver = deps.driver ?? createPushReceiverDriver(undefined, this.log);
+    this.driver = deps.driver ?? createMcsDriver({ log: this.log });
     this.expoExchange = deps.expoExchange ?? createExpoExchange({ fetch: deps.fetch });
     this.companionRegister =
       deps.companionRegister ?? createCompanionRegister({ fetch: deps.fetch });
@@ -185,39 +224,167 @@ export class FcmService extends EventEmitter {
   // ── Listening ─────────────────────────────────────────────────────────────
 
   /**
-   * Open the persistent push connection. Pre-seeds dedupe state
-   * with `persistentIds` so old notifications are not replayed, decodes each
-   * push, and emits the matching typed event. A malformed payload raises a
-   * {@link PairingError} that is caught and emitted as `error` — the listener
-   * survives. Every newly handled push then emits `pushHandled` with its id,
-   * which the host persists and passes back here on the next start.
+   * The push connection's latest status, or undefined until listening has
+   * reported one. Changes are announced by `pushStatusChanged`.
    */
-  async startListening(credentials: FcmCredentials, persistentIds: string[] = []): Promise<void> {
-    if (this.connection) {
-      await this.stopListening();
-    }
-    for (const id of persistentIds) this.seenIds.add(id);
-
-    this.log.info({ persistentIds: persistentIds.length }, "fcm: starting push listener");
-
-    this.connection = await this.driver.listen(
-      { fcm: credentials.fcm, gcm: credentials.gcm },
-      [...this.seenIds],
-      (push) => this.handlePush(push.persistentId, push.notification),
-    );
+  get pushStatus(): PushStatus | undefined {
+    return this.status === undefined ? undefined : { ...this.status };
   }
 
-  /** Tear down the persistent connection. Idempotent. */
-  async stopListening(): Promise<void> {
-    if (this.connection) {
-      this.log.info({}, "fcm: stopping push listener");
-      this.connection.destroy();
-      this.connection = undefined;
+  /**
+   * Arm the persistent push connection. Settles at once: it resolves when the
+   * driver has armed its connection loop, without waiting for Google, and
+   * rejects only when the stored device ids are unusable. How the connection
+   * is doing is reported through `pushStatusChanged`.
+   *
+   * Pre-seeds dedupe state with `persistentIds` so old notifications are not
+   * replayed, decodes each push, and emits the matching typed event. A
+   * malformed payload raises a {@link PairingError} that is caught and emitted
+   * as `error` — the listener survives. Every newly handled push then emits
+   * `pushHandled` with its id, which the host persists and passes back here on
+   * the next start.
+   *
+   * Called again for the same device (same `androidId` and `securityToken`)
+   * while listening, or while a start is still arming, it only merges the
+   * persistent ids: the connection is kept. Called with different device ids,
+   * it closes the old connection and opens a new one.
+   */
+  startListening(credentials: FcmCredentials, persistentIds: string[] = []): Promise<void> {
+    for (const id of persistentIds) this.seenIds.add(id);
+    const device = readDeviceIds(credentials.gcm);
+    const current = this.listener;
+    if (current && sameDevice(current.device, device)) {
+      this.log.debug(
+        { persistentIds: persistentIds.length },
+        "fcm: push listener already running for this device; persistent ids merged",
+      );
+      return current.opening;
     }
+
+    // A new generation: status and a late-arming connection from any earlier
+    // start are dropped from here on.
+    const generation = ++this.generation;
+    if (current) {
+      this.log.info({ generation }, "fcm: push device changed; restarting the push listener");
+      this.closeListener(current);
+    }
+    this.log.info(
+      { persistentIds: persistentIds.length, generation },
+      "fcm: starting push listener",
+    );
+    const listener: ActiveListener = { generation, device, opening: Promise.resolve() };
+    this.listener = listener;
+    listener.opening = this.openListener(listener, credentials);
+    return listener.opening;
+  }
+
+  /**
+   * Tear down the persistent connection, and a start still arming one. Emits
+   * a "stopped" `pushStatusChanged`. Idempotent.
+   */
+  async stopListening(): Promise<void> {
+    const current = this.listener;
+    if (!current) return;
+    // Bumped before anything else, so a start awaiting the driver sees it was
+    // overtaken and closes the connection it gets.
+    this.generation++;
+    this.log.info({}, "fcm: stopping push listener");
+    this.closeListener(current);
+    this.reportStopped();
+  }
+
+  /**
+   * Drop the push connection and connect again at once, skipping any backoff
+   * wait (for example after the PC wakes from sleep). A no-op when not
+   * listening, or while the connection is already being made.
+   */
+  reconnectNow(): void {
+    const connection = this.listener?.connection;
+    if (!connection) {
+      this.log.debug({}, "fcm: no push connection to reconnect");
+      return;
+    }
+    connection.reconnectNow();
+  }
+
+  /** Ask the driver for a connection for `listener`, and keep it if still current. */
+  private async openListener(listener: ActiveListener, credentials: FcmCredentials): Promise<void> {
+    const { generation } = listener;
+    let connection: PushConnection;
+    try {
+      connection = await this.driver.listen(
+        { fcm: credentials.fcm, gcm: credentials.gcm },
+        [...this.seenIds],
+        (push) => this.handlePush(push),
+        (status) => this.onDriverStatus(generation, status),
+      );
+    } catch (err) {
+      if (this.listener === listener) {
+        // Nothing is running: the driver opens nothing when it rejects.
+        this.listener = undefined;
+        this.log.warn(
+          { error: (err as Error).message, generation },
+          "fcm: push listener could not start",
+        );
+        if (this.status !== undefined) this.reportStopped();
+      }
+      throw err;
+    }
+    if (this.listener !== listener) {
+      // A stop, or a start for another device, came while the driver was
+      // arming: this connection is no longer wanted, and never two run.
+      this.log.info({ generation }, "fcm: closing a push connection opened after it was replaced");
+      connection.destroy();
+      return;
+    }
+    listener.connection = connection;
+  }
+
+  private closeListener(listener: ActiveListener): void {
+    if (this.listener === listener) this.listener = undefined;
+    // Still arming: `openListener` closes the connection when it arrives.
+    listener.connection?.destroy();
+  }
+
+  /** Stamp a driver status with its generation and publish it, unless it is stale. */
+  private onDriverStatus(generation: number, status: DriverStatus): void {
+    if (generation !== this.generation) {
+      this.log.debug({ generation, state: status.state }, "fcm: dropping stale push status");
+      return;
+    }
+    this.publishStatus({ ...status, generation });
+  }
+
+  /** Publish "stopped" for the current generation, once. */
+  private reportStopped(): void {
+    if (this.status?.state === "stopped" && this.status.generation === this.generation) return;
+    this.publishStatus({
+      generation: this.generation,
+      state: "stopped",
+      consecutiveFailures: 0,
+      consecutiveRejections: 0,
+    });
+  }
+
+  private publishStatus(status: PushStatus): void {
+    this.status = status;
+    this.log.info(
+      {
+        generation: status.generation,
+        state: status.state,
+        port: status.port,
+        consecutiveFailures: status.consecutiveFailures,
+        consecutiveRejections: status.consecutiveRejections,
+        lastFailure: status.lastFailure,
+      },
+      "fcm: push status changed",
+    );
+    this.emit("pushStatusChanged", { ...status });
   }
 
   /** Decode + route a single push, deduping by persistentId. */
-  private handlePush(persistentId: string | undefined, notification: unknown) {
+  private handlePush(push: RawPush) {
+    const { persistentId, notification } = push;
     if (persistentId) {
       if (this.seenIds.has(persistentId)) {
         this.log.debug({ persistentId }, "fcm: dropping replayed push");
@@ -225,6 +392,11 @@ export class FcmService extends EventEmitter {
       }
       this.seenIds.add(persistentId);
     }
+
+    // Copied onto every decoded push, so consumers can tell a fresh push from
+    // one Google held while Conduit was away.
+    const timing: PushTiming = { receivedAt: push.receivedAt };
+    if (push.sentAt !== undefined) timing.sentAt = push.sentAt;
 
     try {
       const decoded = decodePush(notification);
@@ -241,16 +413,16 @@ export class FcmService extends EventEmitter {
       );
       switch (decoded.kind) {
         case "serverPairing":
-          this.emit("serverPairing", decoded.pairing);
+          this.emit("serverPairing", { ...decoded.pairing, ...timing });
           break;
         case "entityPairing":
-          this.emit("entityPairing", decoded.pairing);
+          this.emit("entityPairing", { ...decoded.pairing, ...timing });
           break;
         case "alarm":
-          this.emit("alarm", decoded.alarm);
+          this.emit("alarm", { ...decoded.alarm, ...timing });
           break;
         case "death":
-          this.emit("death", decoded.death);
+          this.emit("death", { ...decoded.death, ...timing });
           break;
       }
     } catch (err) {

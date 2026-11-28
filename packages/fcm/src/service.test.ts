@@ -1,0 +1,325 @@
+import { describe, it, expect } from "vitest";
+
+import type { DriverStatus, PushDriver, PushStatus, RawPush } from "./driver/pushDriver.js";
+import { ConnectionError } from "./errors.js";
+import { FcmService } from "./service.js";
+import type { FcmCredentials, FcmRawCredentials } from "./types.js";
+
+/** One `listen()` call the fake driver received, which the test settles. */
+interface ListenCall {
+  credentials: FcmRawCredentials;
+  persistentIds: string[];
+  onPush: (push: RawPush) => void;
+  onStatus: (status: DriverStatus) => void;
+  /** Settle the call with a connection (or reject it). */
+  resolve(): void;
+  reject(err: Error): void;
+  destroyed: number;
+  reconnects: number;
+}
+
+/**
+ * A fake driver whose `listen()` calls stay pending until the test settles
+ * them, so the races between starts and stops can be played out in order.
+ */
+function makeDriver(options: { autoResolve?: boolean } = {}) {
+  const calls: ListenCall[] = [];
+  const driver: PushDriver = {
+    register: async () => {
+      throw new Error("not used");
+    },
+    listen: (credentials, persistentIds, onPush, onStatus) =>
+      new Promise((resolve, reject) => {
+        const call: ListenCall = {
+          credentials,
+          persistentIds,
+          onPush,
+          onStatus,
+          destroyed: 0,
+          reconnects: 0,
+          resolve: () =>
+            resolve({
+              destroy: () => {
+                call.destroyed++;
+              },
+              reconnectNow: () => {
+                call.reconnects++;
+              },
+            }),
+          reject,
+        };
+        calls.push(call);
+        if (options.autoResolve !== false) call.resolve();
+      }),
+  };
+  return { driver, calls };
+}
+
+function creds(androidId = "111", securityToken = "222"): FcmCredentials {
+  return {
+    fcm: { token: "device-token" },
+    gcm: { androidId, securityToken },
+    expoPushToken: "ExponentPushToken[xyz]",
+    steamAuthToken: "STEAM",
+    steamTokenExpiresAt: "2026-12-01T00:00:00.000Z",
+  };
+}
+
+const connecting: DriverStatus = {
+  state: "connecting",
+  consecutiveFailures: 0,
+  consecutiveRejections: 0,
+};
+const connected: DriverStatus = {
+  state: "connected",
+  consecutiveFailures: 0,
+  consecutiveRejections: 0,
+  connectedAt: 1_000,
+  port: 5228,
+};
+
+function pairingPush(persistentId: string): RawPush {
+  return {
+    persistentId,
+    receivedAt: 1_000,
+    notification: {
+      data: {
+        body: JSON.stringify({
+          type: "server",
+          name: "My Server",
+          id: "srv",
+          playerId: "765",
+          playerToken: "TOKEN",
+        }),
+      },
+    },
+  };
+}
+
+function recordStatuses(svc: FcmService): PushStatus[] {
+  const seen: PushStatus[] = [];
+  svc.on("pushStatusChanged", (s: PushStatus) => seen.push(s));
+  return seen;
+}
+
+describe("FcmService push status", () => {
+  it("has no status before listening, and stamps the driver's with the generation", async () => {
+    const { driver, calls } = makeDriver();
+    const svc = new FcmService({ driver });
+    const seen = recordStatuses(svc);
+    expect(svc.pushStatus).toBeUndefined();
+
+    await svc.startListening(creds());
+    calls[0]!.onStatus(connecting);
+    calls[0]!.onStatus(connected);
+
+    expect(seen).toEqual([
+      { ...connecting, generation: 1 },
+      { ...connected, generation: 1 },
+    ]);
+    expect(svc.pushStatus).toEqual({ ...connected, generation: 1 });
+  });
+
+  it("stopListening emits a stopped status itself, once", async () => {
+    const { driver, calls } = makeDriver();
+    const svc = new FcmService({ driver });
+    const seen = recordStatuses(svc);
+    await svc.startListening(creds());
+    calls[0]!.onStatus(connected);
+
+    await svc.stopListening();
+    await svc.stopListening();
+
+    expect(calls[0]!.destroyed).toBe(1);
+    expect(seen.map((s) => s.state)).toEqual(["connected", "stopped"]);
+    expect(svc.pushStatus).toMatchObject({ state: "stopped", generation: 2 });
+  });
+
+  it("a status the driver sends for an earlier generation is dropped", async () => {
+    const { driver, calls } = makeDriver();
+    const svc = new FcmService({ driver });
+    const seen = recordStatuses(svc);
+    await svc.startListening(creds("111", "222"));
+    await svc.startListening(creds("333", "444"));
+
+    // A late report from the replaced connection must not overwrite the new one's.
+    calls[0]!.onStatus(connected);
+    calls[1]!.onStatus(connecting);
+    calls[0]!.onStatus(connected);
+
+    expect(seen).toEqual([{ ...connecting, generation: 2 }]);
+    expect(svc.pushStatus).toEqual({ ...connecting, generation: 2 });
+  });
+
+  it("a status sent after stopListening is dropped", async () => {
+    const { driver, calls } = makeDriver();
+    const svc = new FcmService({ driver });
+    await svc.startListening(creds());
+    await svc.stopListening();
+
+    calls[0]!.onStatus(connected);
+
+    expect(svc.pushStatus?.state).toBe("stopped");
+  });
+
+  it("a start the driver rejects after a running listener was replaced reports stopped", async () => {
+    const { driver, calls } = makeDriver({ autoResolve: false });
+    const svc = new FcmService({ driver });
+    const first = svc.startListening(creds("111", "222"));
+    calls[0]!.resolve();
+    await first;
+    calls[0]!.onStatus(connected);
+
+    const second = svc.startListening(creds("bad", "ids"));
+    calls[1]!.reject(new ConnectionError("bad ids", { failure: "credentials" }));
+
+    await expect(second).rejects.toBeInstanceOf(ConnectionError);
+    expect(calls[0]!.destroyed).toBe(1);
+    expect(svc.pushStatus).toMatchObject({ state: "stopped" });
+  });
+});
+
+describe("FcmService.startListening lifecycle", () => {
+  it("is a no-op for the same device while listening, merging the persistent ids", async () => {
+    const { driver, calls } = makeDriver();
+    const svc = new FcmService({ driver });
+    const routed: string[] = [];
+    svc.on("serverPairing", () => routed.push("pairing"));
+    await svc.startListening(creds(), ["a"]);
+
+    // Same androidId and securityToken; the Steam token may differ.
+    await svc.startListening({ ...creds(), steamAuthToken: "NEWER" }, ["b"]);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.destroyed).toBe(0);
+    // The merged id is treated as handled, like one passed at the first start.
+    calls[0]!.onPush(pairingPush("b"));
+    calls[0]!.onPush(pairingPush("c"));
+    expect(routed).toEqual(["pairing"]);
+  });
+
+  it("restarts when the device's androidId or securityToken differ", async () => {
+    const { driver, calls } = makeDriver();
+    const svc = new FcmService({ driver });
+    await svc.startListening(creds("111", "222"), ["a"]);
+
+    await svc.startListening(creds("111", "999"));
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.destroyed).toBe(1);
+    expect(calls[1]!.credentials.gcm).toEqual({ androidId: "111", securityToken: "999" });
+    // The handled ids carry over to the new connection's login.
+    expect(calls[1]!.persistentIds).toEqual(["a"]);
+
+    await svc.startListening(creds("555", "999"));
+    expect(calls).toHaveLength(3);
+    expect(calls[1]!.destroyed).toBe(1);
+  });
+
+  it("a stop while a start is still arming closes the connection it gets", async () => {
+    const { driver, calls } = makeDriver({ autoResolve: false });
+    const svc = new FcmService({ driver });
+    const seen = recordStatuses(svc);
+
+    const starting = svc.startListening(creds());
+    await svc.stopListening();
+    calls[0]!.resolve();
+    await starting;
+
+    expect(calls[0]!.destroyed).toBe(1);
+    expect(seen.map((s) => s.state)).toEqual(["stopped"]);
+    // Nothing is listening: a reconnect has nothing to act on.
+    svc.reconnectNow();
+    expect(calls[0]!.reconnects).toBe(0);
+  });
+
+  it("two concurrent starts for the same device open one connection", async () => {
+    const { driver, calls } = makeDriver({ autoResolve: false });
+    const svc = new FcmService({ driver });
+
+    const first = svc.startListening(creds(), ["a"]);
+    const second = svc.startListening(creds(), ["b"]);
+    expect(calls).toHaveLength(1);
+
+    let secondSettled = false;
+    void second.then(() => {
+      secondSettled = true;
+    });
+    await Promise.resolve();
+    // The second start shares the first's outcome; it does not settle early.
+    expect(secondSettled).toBe(false);
+
+    calls[0]!.resolve();
+    await Promise.all([first, second]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.destroyed).toBe(0);
+  });
+
+  it("two concurrent starts for different devices leave only the later connection", async () => {
+    const { driver, calls } = makeDriver({ autoResolve: false });
+    const svc = new FcmService({ driver });
+
+    const first = svc.startListening(creds("111", "222"));
+    const second = svc.startListening(creds("333", "444"));
+    expect(calls).toHaveLength(2);
+
+    // The later one arms first, then the overtaken one arrives.
+    calls[1]!.resolve();
+    await second;
+    calls[0]!.resolve();
+    await first;
+
+    expect(calls[0]!.destroyed).toBe(1);
+    expect(calls[1]!.destroyed).toBe(0);
+    svc.reconnectNow();
+    expect(calls[1]!.reconnects).toBe(1);
+  });
+
+  it("a rejected start leaves nothing running, and the next start tries again", async () => {
+    const { driver, calls } = makeDriver({ autoResolve: false });
+    const svc = new FcmService({ driver });
+    const seen = recordStatuses(svc);
+
+    const failing = svc.startListening(creds());
+    calls[0]!.reject(new ConnectionError("bad ids", { failure: "credentials" }));
+    await expect(failing).rejects.toMatchObject({ failure: "credentials" });
+    // Never listened, so there was no status to replace with "stopped".
+    expect(seen).toEqual([]);
+
+    const retry = svc.startListening(creds());
+    expect(calls).toHaveLength(2);
+    calls[1]!.resolve();
+    await retry;
+  });
+
+  it("starts again after a stop", async () => {
+    const { driver, calls } = makeDriver();
+    const svc = new FcmService({ driver });
+    await svc.startListening(creds());
+    await svc.stopListening();
+
+    await svc.startListening(creds());
+
+    expect(calls).toHaveLength(2);
+    calls[1]!.onStatus(connecting);
+    expect(svc.pushStatus).toEqual({ ...connecting, generation: 3 });
+  });
+});
+
+describe("FcmService.reconnectNow", () => {
+  it("passes through to the live connection", async () => {
+    const { driver, calls } = makeDriver();
+    const svc = new FcmService({ driver });
+    await svc.startListening(creds());
+
+    svc.reconnectNow();
+
+    expect(calls[0]!.reconnects).toBe(1);
+  });
+
+  it("is a no-op when not listening", () => {
+    const { driver } = makeDriver();
+    const svc = new FcmService({ driver });
+    expect(() => svc.reconnectNow()).not.toThrow();
+  });
+});

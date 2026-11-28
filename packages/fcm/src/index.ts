@@ -1,13 +1,13 @@
 /**
  * @conduit/fcm — public entry point.
  *
- * Everything to do with Google push delivery and Rust+ pairing.
- * The one fragile dependency (`@liamcottle/push-receiver`) is quarantined
- * behind {@link PushReceiverDriver} in `driver/pushReceiverDriver.ts`; all other
- * code here depends only on that interface. Depends only on the push library
- * (+ HTTPS to Google via `node:https`, and to Expo and Facepunch via an
- * injectable `fetch`) and emits typed events. No Discord,
- * Electron, or Rust+ client.
+ * Everything to do with Google push delivery and Rust+ pairing, on fcm's own
+ * code: no third-party push library. The push protocol (registration and the
+ * MCS connection, `push/`) sits behind the {@link PushDriver} seam in
+ * `driver/pushDriver.ts`; the service depends only on that interface. Uses
+ * `node:https` and `node:tls` to reach Google, and an injectable `fetch` for
+ * Expo and Facepunch, and emits typed events. No Discord, Electron, or Rust+
+ * client.
  */
 
 export { FcmService } from "./service.js";
@@ -20,15 +20,19 @@ export type {
   PairingNotification,
   AlarmNotification,
   DeathNotification,
+  PushTiming,
 } from "./types.js";
 
-// The quarantine seam + its real adapter, for the desktop app to wire up.
+// The push driver seam + its real implementation.
 export {
-  createPushReceiverDriver,
-  type PushReceiverDriver,
+  createMcsDriver,
+  type McsDriverOptions,
+  type PushDriver,
+  type DriverStatus,
   type PushConnection,
+  type PushStatus,
   type RawPush,
-} from "./driver/pushReceiverDriver.js";
+} from "./driver/pushDriver.js";
 
 // Network seams (injectable; exported so callers can swap mocks in tests).
 export { createExpoExchange, exchangeExpoPushToken, type ExpoExchangeFn } from "./net/expo.js";
