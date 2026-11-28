@@ -24,6 +24,7 @@ import {
   REGISTER3_RETRY_DELAY_MS,
   REGISTER3_URL,
   registerDevice,
+  REGISTRATION_MAX_RETRY_AFTER_MS,
   REGISTRATION_REQUEST_TIMEOUT_MS,
   type RegisterDeviceOptions,
 } from "./register.js";
@@ -451,25 +452,53 @@ describe("registerDevice", () => {
     expect(at[1]! - at[0]!).toBe(30_000);
   });
 
-  it("a Retry-After over an hour is clamped to an hour", async () => {
+  it("a Retry-After of exactly the registration cap is waited out", async () => {
     const google = fakeGoogle({
-      register3: [reply(429, "", { "retry-after": "86400" }), OK.register3()],
+      register3: [
+        reply(429, "", { "retry-after": String(REGISTRATION_MAX_RETRY_AFTER_MS / 1000) }),
+        OK.register3(),
+      ],
     });
     const { logger, lines } = recordingLogger();
     const { value } = await run(options(google.httpsRequest, { logger }));
     expect(value).toEqual(REGISTRATION.result);
     const tries = google.of("register3");
-    expect(tries[1]!.at - tries[0]!.at).toBe(MAX_RETRY_AFTER_MS);
+    expect(tries[1]!.at - tries[0]!.at).toBe(REGISTRATION_MAX_RETRY_AFTER_MS);
     expect(lines).toContainEqual(
       expect.objectContaining({
-        obj: { step: "register3", attempt: 1, delayMs: MAX_RETRY_AFTER_MS, status: 429 },
+        obj: {
+          step: "register3",
+          attempt: 1,
+          delayMs: REGISTRATION_MAX_RETRY_AFTER_MS,
+          status: 429,
+        },
       }),
     );
   });
 
+  // The wizard waits on registration and cannot cancel it: a long ask, such as
+  // an hour (check-in's own cap, which a day is clamped to), must not hold it.
+  it.each([
+    ["Firebase installation", "installation", 429, "31", 31_000],
+    ["check-in", "checkin", 503, "3600", MAX_RETRY_AFTER_MS],
+    ["register3", "register3", 429, "86400", MAX_RETRY_AFTER_MS],
+  ] as const)(
+    "a %s Retry-After over the registration cap fails at once as refused",
+    async (step, call, status, header, retryAfterMs) => {
+      const google = fakeGoogle({ [call]: [reply(status, "", { "retry-after": header })] });
+      const { error } = await run(options(google.httpsRequest));
+      expect(error).toBeInstanceOf(ConnectionError);
+      expect(error).toMatchObject({ failure: "refused", retryAfterMs });
+      expect((error as Error).message).toBe(
+        `Google refused the ${step} (HTTP ${status}) and asked to wait longer than registration waits`,
+      );
+      expect(google.of(call)).toHaveLength(1);
+    },
+  );
+
   it("an abort during a Retry-After wait stops it at once", async () => {
     const controller = new AbortController();
-    const google = fakeGoogle({ installation: [reply(429, "", { "retry-after": "600" })] });
+    const google = fakeGoogle({ installation: [reply(429, "", { "retry-after": "20" })] });
     const outcome = registerDevice(
       options(google.httpsRequest, { signal: controller.signal }),
     ).then(

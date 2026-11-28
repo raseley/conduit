@@ -22,9 +22,10 @@
  * Unlike push-receiver, which retried every failed request forever, each request
  * here has a 15 s deadline; a request with no response, or answered HTTP 429 or
  * 503, gets 3 attempts (1 s, then 2 s apart, or longer if Google's
- * `Retry-After` asks), and every other failure is reported at once as a typed
- * {@link ConnectionError}: the setup wizard is waiting on the answer. Response
- * bodies are never logged: they carry the tokens.
+ * `Retry-After` asks, up to 30 s; a longer ask fails at once), and every other
+ * failure is reported at once as a typed {@link ConnectionError}: the setup
+ * wizard is waiting on the answer, and nothing cancels it. Response bodies are
+ * never logged: they carry the tokens.
  */
 
 import { randomBytes as nodeRandomBytes } from "node:crypto";
@@ -87,6 +88,15 @@ export const REGISTRATION_REQUEST_TIMEOUT_MS = 15_000;
 export const NETWORK_RETRY_DELAYS_MS: readonly number[] = Object.freeze([1_000, 2_000]);
 
 /**
+ * The longest `Retry-After` registration waits out. A 429 or 503 asking for
+ * longer fails at once as refused, carrying the ask as `retryAfterMs`: the
+ * setup wizard is waiting and cannot cancel, so honouring check-in's 1 h cap
+ * here would leave it spinning for hours (up to 2 waits per request, and
+ * `register3` alone may run 6 times).
+ */
+export const REGISTRATION_MAX_RETRY_AFTER_MS = 30_000;
+
+/**
  * How many times a `register3` answered with `Error=<CODE>` is tried again, and
  * how long apart: push-receiver's numbers (6 tries in all, 1 s apart). Google
  * answers `PHONE_REGISTRATION_ERROR` now and then for a device it has only
@@ -103,13 +113,15 @@ const FID_BYTES = 17;
  *
  * A request that gets no response, or an HTTP 429 or 503, is tried again, 3
  * attempts in all: 1 s then 2 s apart, or after the reply's `Retry-After` when
- * that is longer (capped at an hour). Each retry is logged at info.
+ * that is longer. Each retry is logged at info.
  *
  * Throws {@link ConnectionError}:
  * - `failure: "network"`: a request got no response in 3 attempts;
  * - `failure: "refused"`: Google answered but not usefully (any other non-2xx,
  *   a 429 or 503 on all 3 attempts, which then carries the last reply's
- *   `retryAfterMs` if it had one, a reply without the expected token, or
+ *   `retryAfterMs` if it had one, a 429 or 503 whose `Retry-After` is over
+ *   {@link REGISTRATION_MAX_RETRY_AFTER_MS}, which fails at once carrying it,
+ *   a reply without the expected token, or
  *   `register3` answering `Error=<CODE>` on all 6 tries, which also sets
  *   `code`);
  * - `failure: "credentials"`: the check-in was rejected (HTTP 400 or 401);
@@ -379,8 +391,8 @@ const OVERLOAD_STATUSES: ReadonlySet<number> = new Set([429, 503]);
  * Run `attempt` up to three times while it fails for want of a response
  * (`failure: "network"`) or is refused with HTTP 429 or 503, waiting
  * {@link NETWORK_RETRY_DELAYS_MS} between (after a 429 or 503, at least its
- * `Retry-After`, which the parser has already capped at an hour). Any other
- * failure, including an abort, is thrown at once.
+ * `Retry-After`; one over {@link REGISTRATION_MAX_RETRY_AFTER_MS} is thrown at
+ * once instead). Any other failure, including an abort, is thrown at once.
  *
  * Why 429 and 503 are retried: Google answers transient overload with them.
  * push-receiver retried every non-2xx forever, which hung the setup wizard;
@@ -410,6 +422,12 @@ async function withRetry<T>(
       const overloaded =
         err.failure === "refused" && status !== undefined && OVERLOAD_STATUSES.has(status);
       if (err.failure !== "network" && !overloaded) throw err;
+      if (overloaded && (err.retryAfterMs ?? 0) > REGISTRATION_MAX_RETRY_AFTER_MS) {
+        throw new ConnectionError(
+          `Google refused the ${step} (HTTP ${status}) and asked to wait longer than registration waits`,
+          { failure: "refused", retryAfterMs: err.retryAfterMs, cause: err },
+        );
+      }
       const backoff = NETWORK_RETRY_DELAYS_MS[n - 1];
       if (backoff === undefined) {
         if (overloaded) {

@@ -39,7 +39,8 @@ produces (encrypted), and hosts the Steam login browser. fcm itself depends
    making the same three calls push-receiver made, with the same headers and
    encodings, a 15 s deadline per request and bounded retries (3 attempts for a
    request that gets no response or an HTTP 429 or 503, waiting at least that
-   reply's `Retry-After`, capped at 1 h; any other refusal fails at once). The
+   reply's `Retry-After`, up to 30 s; a longer ask, or any other refusal, fails
+   at once). The
    Expo and Companion calls have a 15 s deadline too.
 2. **Listening** — opens the persistent MCS push connection, dedupes replayed
    notifications across reconnects, decodes each push, and emits the matching
