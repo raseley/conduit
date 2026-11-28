@@ -367,8 +367,19 @@ export class FcmService extends EventEmitter {
   }
 
   private publishStatus(status: PushStatus): void {
+    const previous = this.status;
     this.status = status;
-    this.log.info(
+    // At `info` only when something a reader acts on changes; a status that
+    // differs only in its failure count goes to `debug`, so a long outage
+    // (a new status every retry) does not flood the log.
+    const notable =
+      previous === undefined ||
+      previous.generation !== status.generation ||
+      previous.state !== status.state ||
+      previous.port !== status.port ||
+      previous.lastFailure !== status.lastFailure ||
+      previous.consecutiveRejections !== status.consecutiveRejections;
+    this.log[notable ? "info" : "debug"](
       {
         generation: status.generation,
         state: status.state,

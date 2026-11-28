@@ -177,6 +177,39 @@ describe("FcmService push status", () => {
     expect(calls[0]!.destroyed).toBe(1);
     expect(svc.pushStatus).toMatchObject({ state: "stopped" });
   });
+
+  it("logs a status at info only when more than its failure count changed", async () => {
+    const { driver, calls } = makeDriver();
+    const lines: { level: string; msg?: string }[] = [];
+    const log = {
+      debug: (_: unknown, msg?: string) => lines.push({ level: "debug", msg }),
+      info: (_: unknown, msg?: string) => lines.push({ level: "info", msg }),
+      warn: (_: unknown, msg?: string) => lines.push({ level: "warn", msg }),
+      error: (_: unknown, msg?: string) => lines.push({ level: "error", msg }),
+    };
+    const svc = new FcmService({ driver, logger: log });
+    const seen = recordStatuses(svc);
+    await svc.startListening(creds());
+    const failing = (n: number): DriverStatus => ({
+      ...connecting,
+      consecutiveFailures: n,
+      lastFailure: "network",
+    });
+    calls[0]!.onStatus(connecting);
+    // A long outage: a new status on every retry, differing only in the count.
+    for (let n = 1; n <= 100; n++) calls[0]!.onStatus(failing(n));
+    calls[0]!.onStatus(connected);
+
+    const statusLines = lines.filter((l) => l.msg === "fcm: push status changed");
+    expect(statusLines.map((l) => l.level)).toEqual([
+      "info", // connecting
+      "info", // the first network failure
+      ...Array<string>(99).fill("debug"),
+      "info", // connected
+    ]);
+    // Every status is still published.
+    expect(seen).toHaveLength(102);
+  });
 });
 
 describe("FcmService.startListening lifecycle", () => {

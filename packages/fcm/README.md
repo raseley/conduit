@@ -75,11 +75,15 @@ give the detail and the reasons for each value.
   about 6 minutes.
 - **Persistent ids**: each push carries an id. The first login sends the ids the
   host has already handled, so Google does not deliver them again; later logins
-  send the ids received since the last login. The service also drops any id it
-  has seen, and reports each new one as `pushHandled` for the host to persist.
+  send the ids received since the last login (a session that collects 500
+  reconnects on purpose, so the list stays short). The service also drops any id
+  it has seen, and reports each new one as `pushHandled` for the host to persist.
+  A push that does not decode is skipped, its id still acknowledged when it can
+  be read, so one bad push cannot hold back the ones behind it.
 - **Reconnects**: immediate after a dropped connection that had held; otherwise
   fast (1 s to 30 s) when Google never answered and slow (5 s to 10 minutes) when
-  it answered but refused, forever, with a ±30% spread.
+  it answered but refused, forever, with a ±30% spread. A check-in `Retry-After`
+  is a minimum wait, which even `reconnectNow()` keeps.
 
 ### Known weak spots
 
@@ -265,7 +269,7 @@ Failures surface as subclasses of `FcmError` (catch any with
 - `ConnectionError` (`connection`): registration or the push transport failed;
   `failure` gives the kind, and `code` a `register3` error code.
 - `ProtocolError` (`protocol`): a malformed frame or message from Google; the
-  connection is rebuilt.
+  connection is rebuilt (a push that does not decode is skipped instead).
 
 ## Testing
 

@@ -26,6 +26,7 @@ import { LEGACY_IDENTITY, type PushIdentity } from "./identity.js";
 import {
   checkDeviceCredentials,
   DEFAULT_MCS_TIMING,
+  MAX_SESSION_PERSISTENT_IDS,
   MCS_HOST,
   McsClient,
   plausibleSentAt,
@@ -341,6 +342,16 @@ describe("one attempt", () => {
     expect(h.lastStatus()).toMatchObject({ lastFailure: "refused" });
   });
 
+  it("treats a LoginResponse error with code 0 as a successful login, as Chromium does", async () => {
+    const h = makeHarness();
+    await h.online(loginResponse({ error: { code: 0 } }));
+    expect(h.lastStatus()).toMatchObject({
+      state: "connected",
+      consecutiveFailures: 0,
+      consecutiveRejections: 0,
+    });
+  });
+
   it("treats a LoginResponse error as rejected credentials", async () => {
     const h = makeHarness();
     h.client.start();
@@ -618,6 +629,26 @@ describe("backoff", () => {
     expect(retries[10]?.level).toBe("debug");
   });
 
+  it("writes no info line per attempt past the fifth retry at the fast cap", async () => {
+    const h = makeHarness();
+    h.setCheckin(networkError);
+    // Ten attempts reach the fifth retry at the cap; then a long outage.
+    await waits(h, 10);
+    const infoBefore = h.logs.filter((l) => l.level === "info").length;
+    await waits(h, 50);
+    expect(h.logs.filter((l) => l.level === "info").length).toBe(infoBefore);
+    expect(h.logsMatching(/attempt$/).at(-1)?.level).toBe("debug");
+    // A good login ends the outage: the lines are back at info.
+    h.setCheckin(async () => okCheckin());
+    await h.tick(30 * SECOND);
+    h.lastSocket().open();
+    h.lastSocket().send(loginResponse());
+    await h.tick(10 * SECOND);
+    h.lastSocket().emit("close");
+    await h.tick();
+    expect(h.logsMatching(/attempt$/).at(-1)?.level).toBe("info");
+  });
+
   it("retries rejected credentials forever on the slow speed, counting rejections", async () => {
     const h = makeHarness();
     h.setCheckin(status(401));
@@ -645,6 +676,26 @@ describe("backoff", () => {
       consecutiveRejections: 0,
       consecutiveFailures: 1,
       lastFailure: "credentials",
+    });
+  });
+
+  it("clears the failure count and last failure once a login has held for 10 s", async () => {
+    const h = makeHarness();
+    h.setCheckin(status(500));
+    h.client.start();
+    await h.tick();
+    h.setCheckin(async () => okCheckin());
+    await h.tick(5 * SECOND);
+    await h.online();
+    await h.tick(10 * SECOND - 1);
+    expect(h.lastStatus()).toMatchObject({ consecutiveFailures: 1, lastFailure: "refused" });
+    await h.tick(1);
+    expect(h.lastStatus()).toEqual({
+      state: "connected",
+      consecutiveFailures: 0,
+      consecutiveRejections: 0,
+      connectedAt: expect.any(Number),
+      port: 5228,
     });
   });
 });
@@ -822,12 +873,12 @@ describe("frames", () => {
     });
   });
 
-  it("rebuilds on a frame over the size cap, and on a malformed message", async () => {
+  it("rebuilds on a frame over the size cap, and on a malformed control message", async () => {
     for (const bad of [
       // Tag 8 with a size of 64 KiB + 1.
       Uint8Array.of(8, 0x81, 0x80, 0x04),
-      // A DataMessageStanza whose app_data entry has no value.
-      rawFrame(McsTag.DataMessageStanza, Uint8Array.of(0x3a, 0x03, 0x0a, 0x01, 0x6b)),
+      // A HeartbeatAck whose stream_id has the wrong wire type.
+      rawFrame(McsTag.HeartbeatAck, Uint8Array.of(0x0a, 0x00)),
     ]) {
       const h = makeHarness();
       const socket = await h.online();
@@ -838,6 +889,33 @@ describe("frames", () => {
       await h.tick();
       expect(h.checkins).toHaveLength(2);
     }
+  });
+
+  it("skips a push that does not decode, keeps the session, and acknowledges its id", async () => {
+    const h = makeHarness();
+    const socket = await h.online();
+    await h.tick(MINUTE);
+    // An app_data entry with a key and no value, then persistent_id "bad-1".
+    const badStanza = concatBytes([
+      Uint8Array.of(0x3a, 0x03, 0x0a, 0x01, 0x6b),
+      Uint8Array.of(0x4a, 0x05),
+      new TextEncoder().encode("bad-1"),
+    ]);
+    socket.send(rawFrame(McsTag.DataMessageStanza, badStanza), dataMessage({ persistentId: "p1" }));
+    expect(socket.destroyed).toBe(false);
+    expect(h.client.state).toBe("online");
+    expect(h.pushes.map((p) => p.persistentId)).toEqual(["p1"]);
+    expect(h.logsMatching(/could not be decoded/)[0]).toMatchObject({
+      level: "warn",
+      obj: { tag: McsTag.DataMessageStanza, persistentId: "bad-1" },
+    });
+    await h.tick();
+    expect(h.checkins).toHaveLength(1);
+    // Both ids are acknowledged at the next login, so Google stops resending the bad one.
+    h.client.reconnectNow();
+    await h.tick();
+    h.lastSocket().open();
+    expect(loginPersistentIds(h.lastSocket().frames()[0]!.payload)).toEqual(["bad-1", "p1"]);
   });
 
   it("delivers the good frames of a chunk before a bad one", async () => {
@@ -907,6 +985,25 @@ describe("persistent ids", () => {
     await h.tick(10 * SECOND);
     h.lastSocket().open();
     expect(loginPersistentIds(h.lastSocket().frames()[0]!.payload)).toEqual([]);
+  });
+
+  it(`reconnects on purpose once a session holds ${MAX_SESSION_PERSISTENT_IDS} ids, to acknowledge them`, async () => {
+    const h = makeHarness();
+    const socket = await h.online();
+    await h.tick(MINUTE);
+    const ids = Array.from({ length: MAX_SESSION_PERSISTENT_IDS }, (_, i) => `p${i}`);
+    socket.send(...ids.slice(0, -1).map((persistentId) => dataMessage({ persistentId })));
+    expect(socket.destroyed).toBe(false);
+    socket.send(dataMessage({ persistentId: ids.at(-1)! }));
+    expect(h.pushes).toHaveLength(MAX_SESSION_PERSISTENT_IDS);
+    expect(socket.destroyed).toBe(true);
+    // Not a failure: straight to a fresh attempt.
+    expect(h.client.state).toBe("checking-in");
+    await h.tick();
+    h.lastSocket().open();
+    expect(loginPersistentIds(h.lastSocket().frames()[0]!.payload)).toEqual(ids);
+    h.lastSocket().send(loginResponse());
+    expect(h.lastStatus()).toMatchObject({ state: "connected", consecutiveFailures: 0 });
   });
 
   it("keeps the list when a login fails before its response", async () => {
@@ -1072,6 +1169,29 @@ describe("reconnectNow()", () => {
     expect(h.checkins).toHaveLength(2);
     // The failure that follows continues the backoff where it was.
     await h.tick(9_999);
+    expect(h.checkins).toHaveLength(2);
+    await h.tick(1);
+    expect(h.checkins).toHaveLength(3);
+  });
+
+  it("in backoff, still waits out Google's Retry-After, but no longer than it", async () => {
+    const h = makeHarness();
+    // Retry-After 2 min on a 429, then a second one with a short Retry-After
+    // under a longer backoff wait.
+    const replies = [status(429, { "retry-after": "120" }), status(503, { "retry-after": "1" })];
+    h.setCheckin(() => (replies.shift() ?? status(500))());
+    h.client.start();
+    await h.tick();
+    await h.tick(MINUTE);
+    h.client.reconnectNow();
+    await h.tick(MINUTE - 1);
+    expect(h.checkins).toHaveLength(1);
+    await h.tick(1);
+    expect(h.checkins).toHaveLength(2);
+    // Backoff is 10 s now, Retry-After 1 s: reconnectNow() waits out only the 1 s.
+    await h.tick(500);
+    h.client.reconnectNow();
+    await h.tick(499);
     expect(h.checkins).toHaveLength(2);
     await h.tick(1);
     expect(h.checkins).toHaveLength(3);

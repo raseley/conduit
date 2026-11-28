@@ -95,7 +95,7 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   `pushStatusChanged` event (`pushStatus` getter; `stopListening` emits "stopped" itself;
   a generation number drops status from a replaced connection). A same-device
   `startListening` while listening only merges persistent ids; `reconnectNow()` skips
-  any backoff wait. Decoded pushes carry `receivedAt` and, when plausible, `sentAt`.
+  any backoff wait (never a check-in `Retry-After`). Decoded pushes carry `receivedAt` and, when plausible, `sentAt`.
   Network calls (`net/expo.ts`, `net/companion.ts`) are injectable seams. Emits typed
   events, including `pushHandled` (the id to persist so a restart does not replay it).
   Current pairing pushes carry **no `ip`/`port`**; a payload that fails to decode is

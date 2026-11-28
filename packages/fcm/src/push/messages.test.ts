@@ -20,6 +20,7 @@ import {
   loginDeviceId,
   MCS_VERSION,
   McsTag,
+  salvagePersistentId,
 } from "./messages.js";
 import { Writer } from "./wire.js";
 
@@ -282,5 +283,23 @@ describe("decoders fail closed", () => {
     expect(decodeStreamErrorStanza(new Uint8Array([...known, ...unknown]))).toEqual({
       type: "kept",
     });
+  });
+});
+
+describe("salvagePersistentId", () => {
+  it("reads the id of a stanza the decoder rejects", () => {
+    const badValue = new Writer()
+      .message(7, (entry) => entry.string(1, "body").bytes(2, fromHex("c328")))
+      .string(9, "made-up-id")
+      .finish();
+    expect(() => decodeDataMessageStanza(badValue)).toThrow(ProtocolError);
+    expect(salvagePersistentId(badValue)).toBe("made-up-id");
+  });
+
+  it("is undefined, without throwing, when the id is absent or unreachable", () => {
+    expect(salvagePersistentId(new Writer().string(3, "from").finish())).toBeUndefined();
+    // Truncated before the id, and an id that is not UTF-8.
+    expect(salvagePersistentId(fromHex("3a05"))).toBeUndefined();
+    expect(salvagePersistentId(new Writer().bytes(9, fromHex("c328")).finish())).toBeUndefined();
   });
 });

@@ -31,8 +31,9 @@ export interface PushConnection {
   /** Tear the connection down. Idempotent; no callback runs after it returns. */
   destroy(): void;
   /**
-   * Drop the connection and connect again at once, skipping any backoff wait.
-   * A no-op when destroyed or while an attempt is already under way.
+   * Drop the connection and connect again at once, skipping any backoff wait
+   * (but not a `Retry-After` Google asked for). A no-op when destroyed or while
+   * an attempt is already under way.
    */
   reconnectNow(): void;
 }

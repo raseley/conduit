@@ -41,6 +41,7 @@ import {
   encodeLoginRequest,
   MCS_VERSION,
   McsTag,
+  salvagePersistentId,
   type DataMessageStanza,
   type DeviceCredentials,
 } from "./messages.js";
@@ -188,6 +189,16 @@ const BACKOFF_JITTER = 0.3;
  * weekend without internet does not flood the log with one line every 30 s.
  */
 const FAST_CAP_INFO_RETRIES = 5;
+
+/**
+ * The most persistent ids one session collects before the client reconnects on
+ * purpose to acknowledge them. Ids are acknowledged only at the next login
+ * (Chromium also acks within a session with `StreamAck`, which this client
+ * leaves out), so a healthy connection that stays up for weeks on a busy
+ * server would otherwise send an ever longer `LoginRequest`, whose size limit
+ * at Google is undocumented. 500 matches the persisted list's cap in bot-core.
+ */
+export const MAX_SESSION_PERSISTENT_IDS = 500;
 
 /** A `sent` time further ahead of Conduit's clock than this is implausible, and dropped. */
 const MAX_SENT_AHEAD_MS = 24 * 60 * 60 * 1000;
@@ -359,6 +370,11 @@ export class McsClient implements PushConnection {
   private backoffStep = 0;
   /** Retries scheduled at the fast cap since the counter last reset. */
   private fastCapRetries = 0;
+  /**
+   * When the wait Google asked for with `Retry-After` ends (ms epoch), while a
+   * backoff honours one; `reconnectNow()` never retries before it.
+   */
+  private retryAfterUntil: number | undefined;
 
   private session: Session | undefined;
   private checkinAbort: AbortController | undefined;
@@ -368,6 +384,7 @@ export class McsClient implements PushConnection {
   private backoffTimer: unknown;
   private connectTimer: unknown;
   private loginTimer: unknown;
+  private stableTimer: unknown;
   private pingTimer: unknown;
   private ackTimer: unknown;
 
@@ -406,7 +423,8 @@ export class McsClient implements PushConnection {
   /**
    * Drop the connection and connect again at once, skipping backoff: online,
    * the socket is closed and a fresh attempt starts; in `backoff`, the wait is
-   * cancelled. While an attempt is already under way (checking in, connecting
+   * cancelled, except that a `Retry-After` from Google is still waited out
+   * (the wait is cut to where it ends). While an attempt is already under way (checking in, connecting
    * or logging in) that attempt is kept, so there is never a second socket;
    * a no-op before the first attempt and after `destroy()`.
    */
@@ -416,10 +434,23 @@ export class McsClient implements PushConnection {
         this.log.info({ port: this.session?.port }, "fcm: reconnecting the push connection now");
         this.endSession("reconnect requested", { immediate: true });
         return;
-      case "backoff":
+      case "backoff": {
+        const now = this.now();
+        const until = this.retryAfterUntil;
+        if (until !== undefined && until > now) {
+          // Google's `Retry-After` is honoured as a minimum wait, even here: a
+          // wake from sleep during it must not check in again at once.
+          this.log.info(
+            { waitMs: until - now },
+            "fcm: Google asked the push connection to wait; retrying when that wait ends",
+          );
+          this.scheduleRetry(until - now);
+          return;
+        }
         this.log.info({}, "fcm: retrying the push connection now, skipping the backoff wait");
         this.beginAttempt();
         return;
+      }
       case "checking-in":
       case "connecting":
       case "logging-in":
@@ -457,7 +488,11 @@ export class McsClient implements PushConnection {
     const epoch = ++this.epoch;
     this.attempt++;
     this.currentState = "checking-in";
-    this.log.info({ attempt: this.attempt }, "fcm: push connection attempt");
+    // Quiet at the fast cap after the first few, like the retry line.
+    this.log[this.fastCapQuiet() ? "debug" : "info"](
+      { attempt: this.attempt },
+      "fcm: push connection attempt",
+    );
     this.report();
     if (this.isStale(epoch)) return;
 
@@ -679,16 +714,25 @@ export class McsClient implements PushConnection {
   private onLoginResponse(session: Session, payload: Uint8Array): void {
     const response = decodeLoginResponse(payload);
     this.clearTimer("loginTimer");
-    if (response.error) {
+    if (response.error !== undefined && (response.error.code ?? 0) !== 0) {
       // Google rejected the device: a credential failure, retried on the slow
       // speed like any other answer from Google, never given up on (stopping
       // would silently end alarms on an unattended PC after a brief glitch).
+      // Only a non-zero code is a rejection, as in Chromium's MCS client
+      // (`has_error() && error().code() != 0`): an error with code 0 (or none)
+      // is a successful login, and push-receiver never read the error at all.
       this.failAttempt("credentials", "Google rejected the login", {
         port: session.port,
         code: response.error.code,
         type: response.error.type,
       });
       return;
+    }
+    if (response.error !== undefined) {
+      this.log.debug(
+        { code: response.error.code ?? null, type: response.error.type },
+        "fcm: login response carries an error with code 0; treating it as a success",
+      );
     }
 
     const serverMs = response.heartbeatIntervalMs;
@@ -715,6 +759,7 @@ export class McsClient implements PushConnection {
       "fcm: push connection online",
     );
     this.armHeartbeat(session);
+    this.armStableTimer(session);
     this.report();
   }
 
@@ -736,9 +781,19 @@ export class McsClient implements PushConnection {
       case McsTag.HeartbeatAck:
         decodeHeartbeatAck(frame.payload);
         return;
-      case McsTag.DataMessageStanza:
-        this.onDataMessage(decodeDataMessageStanza(frame.payload), receivedAt);
+      case McsTag.DataMessageStanza: {
+        let stanza: DataMessageStanza;
+        try {
+          stanza = decodeDataMessageStanza(frame.payload);
+        } catch (err) {
+          this.onBadDataMessage(frame, err);
+          this.rollOverIfFull();
+          return;
+        }
+        this.onDataMessage(stanza, receivedAt);
+        this.rollOverIfFull();
         return;
+      }
       case McsTag.Close:
         decodeClose(frame.payload);
         this.log.info({ port: session.port }, "fcm: Google closed the push stream");
@@ -764,6 +819,46 @@ export class McsClient implements PushConnection {
           this.log.info({ tag: frame.tag }, "fcm: ignoring an unknown push frame type");
         }
     }
+  }
+
+  /**
+   * A complete `DataMessageStanza` that does not decode is skipped, and the
+   * session kept. The framer has already cut it out cleanly, so the stream is
+   * still in step. Rebuilding would not help: Google sends every stanza not yet
+   * acknowledged again right after the next login, so one bad stanza would end
+   * every session and hold back every push queued behind it. Its persistent
+   * id, when it can still be read, is acknowledged at the next login like any
+   * other, so Google stops sending it.
+   */
+  private onBadDataMessage(frame: Frame, err: unknown): void {
+    const persistentId = salvagePersistentId(frame.payload);
+    if (persistentId !== undefined && !this.seenIds.has(persistentId)) {
+      this.seenIds.add(persistentId);
+      this.persistentIds.push(persistentId);
+    }
+    this.log.warn(
+      {
+        tag: frame.tag,
+        bytes: frame.payload.byteLength,
+        persistentId: persistentId ?? null,
+        error: describe(err),
+      },
+      "fcm: skipping a push that could not be decoded",
+    );
+  }
+
+  /**
+   * Reconnect on purpose once a session has collected
+   * {@link MAX_SESSION_PERSISTENT_IDS} ids, so the next login acknowledges
+   * them and the list starts afresh. Not a failure: no backoff, no counter.
+   */
+  private rollOverIfFull(): void {
+    if (this.persistentIds.length < MAX_SESSION_PERSISTENT_IDS) return;
+    this.log.info(
+      { persistentIds: this.persistentIds.length, port: this.session?.port },
+      "fcm: reconnecting the push connection to acknowledge the pushes received",
+    );
+    this.endSession("persistent id list full", { immediate: true });
   }
 
   private onDataMessage(stanza: DataMessageStanza, receivedAt: number): void {
@@ -819,6 +914,29 @@ export class McsClient implements PushConnection {
       if (this.isStale(epoch) || this.session !== session) return;
       this.sendPing(epoch, session);
     }, session.heartbeatMs);
+  }
+
+  /**
+   * Once a login has held for {@link McsTiming.stableLoginMs}, the run of
+   * failures before it is over: the status's failure count and last failure
+   * are cleared and reported. The backoff steps are still judged when the
+   * connection ends (the flap guard in {@link endSession}).
+   */
+  private armStableTimer(session: Session): void {
+    this.clearTimer("stableTimer");
+    const epoch = this.epoch;
+    this.stableTimer = this.timers.setTimer(() => {
+      this.stableTimer = undefined;
+      if (this.isStale(epoch) || this.session !== session) return;
+      if (this.consecutiveFailures === 0 && this.lastFailure === undefined) return;
+      this.log.info(
+        { port: session.port, consecutiveFailures: this.consecutiveFailures },
+        "fcm: push connection has held; clearing the failure count",
+      );
+      this.consecutiveFailures = 0;
+      this.lastFailure = undefined;
+      this.report();
+    }, this.timing.stableLoginMs);
   }
 
   private sendPing(epoch: number, session: Session): void {
@@ -952,22 +1070,18 @@ export class McsClient implements PushConnection {
     let delayMs = Math.max(0, Math.round(base * (1 + spread)));
     const { retryAfterMs, ...logDetail } = detail;
     // Google's `Retry-After` is a minimum wait, clamped to an hour.
+    this.retryAfterUntil = undefined;
     if (retryAfterMs !== undefined) {
-      delayMs = Math.max(delayMs, Math.min(retryAfterMs, MAX_RETRY_AFTER_MS));
+      const minimumMs = Math.min(retryAfterMs, MAX_RETRY_AFTER_MS);
+      delayMs = Math.max(delayMs, minimumMs);
+      this.retryAfterUntil = this.now() + minimumMs;
     }
 
     this.currentState = "backoff";
-    const epoch = this.epoch;
-    this.backoffTimer = this.timers.setTimer(() => {
-      this.backoffTimer = undefined;
-      if (this.isStale(epoch)) return;
-      this.beginAttempt();
-    }, delayMs);
+    this.scheduleRetry(delayMs);
 
-    const atFastCap = speed === "fast" && base >= cap;
-    if (atFastCap) this.fastCapRetries++;
-    const level = atFastCap && this.fastCapRetries > FAST_CAP_INFO_RETRIES ? "debug" : "info";
-    this.log[level](
+    if (speed === "fast" && base >= cap) this.fastCapRetries++;
+    this.log[this.fastCapQuiet() ? "debug" : "info"](
       {
         ...logDetail,
         failure,
@@ -986,6 +1100,26 @@ export class McsClient implements PushConnection {
 
   // ── Plumbing ───────────────────────────────────────────────────────────────
 
+  /** (Re)schedule the next attempt from `backoff`, replacing any wait already set. */
+  private scheduleRetry(delayMs: number): void {
+    this.clearTimer("backoffTimer");
+    const epoch = this.epoch;
+    this.backoffTimer = this.timers.setTimer(() => {
+      this.backoffTimer = undefined;
+      if (this.isStale(epoch)) return;
+      this.beginAttempt();
+    }, delayMs);
+  }
+
+  /**
+   * Past the first {@link FAST_CAP_INFO_RETRIES} retries at the fast cap, the
+   * per-attempt lines (the attempt and its retry) go to `debug`, so a weekend
+   * without internet does not write two lines every 30 s.
+   */
+  private fastCapQuiet(): boolean {
+    return this.fastCapRetries > FAST_CAP_INFO_RETRIES;
+  }
+
   private write(session: Session, bytes: Uint8Array): void {
     try {
       session.socket.write(bytes);
@@ -999,6 +1133,7 @@ export class McsClient implements PushConnection {
   private closeSocket(): void {
     this.clearTimer("connectTimer");
     this.clearTimer("loginTimer");
+    this.clearTimer("stableTimer");
     this.clearTimer("pingTimer");
     this.clearTimer("ackTimer");
     const session = this.session;
@@ -1016,7 +1151,14 @@ export class McsClient implements PushConnection {
   }
 
   private clearTimer(
-    name: "startTimer" | "backoffTimer" | "connectTimer" | "loginTimer" | "pingTimer" | "ackTimer",
+    name:
+      | "startTimer"
+      | "backoffTimer"
+      | "connectTimer"
+      | "loginTimer"
+      | "stableTimer"
+      | "pingTimer"
+      | "ackTimer",
   ): void {
     const handle = this[name];
     if (handle !== undefined) {
