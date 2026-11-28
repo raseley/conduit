@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { COMPANION_REGISTER_URL, EXPO_PUSH_TOKEN_URL } from "../constants.js";
+import { COMPANION_REGISTER_URL, EXPO_PUSH_TOKEN_URL, STEAM_TOKEN_TTL_MS } from "../constants.js";
 import { AuthError, ConnectionError } from "../errors.js";
 import { createCompanionRegister } from "./companion.js";
 import { createExpoExchange } from "./expo.js";
@@ -56,6 +56,20 @@ function stalledBody(signal: AbortSignal): Response {
     start(controller) {
       controller.enqueue(new TextEncoder().encode('{"data":'));
       signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+    },
+  });
+  return new Response(body, { status: 200 });
+}
+
+/**
+ * A 200 whose body stream errors part way, as undici's does when the server
+ * closes the connection mid-reply (`TypeError: terminated`).
+ */
+function droppedBody(): Response {
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"AuthToken":'));
+      controller.error(new TypeError("terminated"));
     },
   });
   return new Response(body, { status: 200 });
@@ -118,6 +132,17 @@ describe.each(calls)("%s", (_name, url, call) => {
     expect((err as Error).message).toContain(`within ${NET_REQUEST_TIMEOUT_MS} ms`);
   });
 
+  it("a reply whose body is cut off without the deadline firing is a ConnectionError", async () => {
+    const deadline = fakeDeadline();
+    const { fetch } = answeringFetch(droppedBody);
+    const err = await call({ fetch, timeoutSignal: deadline.timeoutSignal }).catch(
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(ConnectionError);
+    expect((err as Error).message).toMatch(/reply was cut off$/);
+    expect((err as Error).cause).toMatchObject({ message: "terminated" });
+  });
+
   it("any other fetch failure is a ConnectionError", async () => {
     const fetch: FetchFn = async () => {
       throw new TypeError("fetch failed");
@@ -137,6 +162,18 @@ describe("createExpoExchange", () => {
       "ExponentPushToken[made-up]",
     );
   });
+
+  it.each([
+    ["a null body", "null"],
+    ["a numeric token", '{"data":{"expoPushToken":42}}'],
+    ["an empty token", '{"data":{"expoPushToken":""}}'],
+    ["a non-object data", '{"data":"ExponentPushToken[made-up]"}'],
+  ])("refuses %s with a ConnectionError", async (_case, text) => {
+    const { fetch } = answeringFetch(() => new Response(text, { status: 200 }));
+    await expect(createExpoExchange({ fetch })("device-token")).rejects.toBeInstanceOf(
+      ConnectionError,
+    );
+  });
 });
 
 describe("createCompanionRegister", () => {
@@ -154,6 +191,39 @@ describe("createCompanionRegister", () => {
     const { fetch } = answeringFetch(() => new Response("", { status: 200 }));
     const result = await createCompanionRegister({ fetch })(companionInput);
     expect(result.steamAuthToken).toBe(companionInput.steamAuthToken);
+  });
+
+  it.each([
+    ["a null body", "null"],
+    ["a non-JSON body", "OK"],
+    ["an array body", "[]"],
+    ["a null token", '{"AuthToken":null}'],
+  ])("keeps the existing token on %s", async (_case, text) => {
+    const { fetch } = answeringFetch(() => new Response(text, { status: 200 }));
+    const result = await createCompanionRegister({ fetch })(companionInput);
+    expect(result.steamAuthToken).toBe(companionInput.steamAuthToken);
+  });
+
+  it.each([
+    ["a numeric token", '{"AuthToken":42}'],
+    ["an object token", '{"authToken":{"value":"x"}}'],
+    ["an empty token", '{"AuthToken":""}'],
+  ])("refuses %s with a ConnectionError", async (_case, text) => {
+    const { fetch } = answeringFetch(() => new Response(text, { status: 200 }));
+    await expect(createCompanionRegister({ fetch })(companionInput)).rejects.toBeInstanceOf(
+      ConnectionError,
+    );
+  });
+
+  it("ignores a numeric expiry and falls back to about two weeks from now", async () => {
+    const { fetch } = answeringFetch(() =>
+      Response.json({ AuthToken: "made-up-fresh", ExpiresAt: 123 }),
+    );
+    const before = Date.now();
+    const result = await createCompanionRegister({ fetch })(companionInput);
+    expect(Date.parse(result.steamTokenExpiresAt)).toBeGreaterThanOrEqual(
+      before + STEAM_TOKEN_TTL_MS,
+    );
   });
 
   it("a 401 is still an AuthError", async () => {

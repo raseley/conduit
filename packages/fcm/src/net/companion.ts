@@ -9,7 +9,14 @@
 
 import { COMPANION_PUSH_KIND, COMPANION_REGISTER_URL, STEAM_TOKEN_TTL_MS } from "../constants.js";
 import { AuthError, ConnectionError } from "../errors.js";
-import { isTimeout, NET_REQUEST_TIMEOUT_MS, resolveNetDeps, type NetDeps } from "./fetch.js";
+import {
+  isJsonObject,
+  isTimeout,
+  NET_REQUEST_TIMEOUT_MS,
+  readJsonBody,
+  resolveNetDeps,
+  type NetDeps,
+} from "./fetch.js";
 
 /** Inputs to a Companion push-register call. */
 export interface CompanionRegisterInput {
@@ -75,33 +82,35 @@ export function createCompanionRegister(deps: NetDeps = {}): CompanionRegisterFn
       throw new ConnectionError(`Companion API registration returned HTTP ${res.status}`);
     }
 
-    const body = (await res.json().catch((cause: unknown) => {
-      // A reply cut off by the deadline is a failure, not the empty reply the
-      // API sometimes sends: the existing token must not be taken as renewed.
-      if (isTimeout(cause, signal)) {
-        throw new ConnectionError(
-          `Companion API registration reply did not arrive within ${NET_REQUEST_TIMEOUT_MS} ms`,
-          { cause },
-        );
+    const reply = await readJsonBody(res, signal, "Companion API registration");
+    // The API sometimes just 200s with no body (or a non-object one): then the
+    // existing token remains valid. It may echo a refreshed token in either of
+    // two casings; one that is there but not a non-empty string is refused
+    // rather than saved as the Steam token.
+    const body = isJsonObject(reply) ? reply : {};
+    const tokenRaw = body.AuthToken ?? body.authToken;
+    let refreshed = steamAuthToken;
+    if (tokenRaw !== undefined && tokenRaw !== null) {
+      if (!isNonEmptyString(tokenRaw)) {
+        throw new ConnectionError("Companion API registration reply held a malformed auth token");
       }
-      return {};
-    })) as Record<string, unknown>;
-    // The API echoes a refreshed token; tolerate a couple of casings. If it omits
-    // one (it sometimes just 200s), the existing token remains valid.
-    const refreshed =
-      (body.AuthToken as string | undefined) ??
-      (body.authToken as string | undefined) ??
-      steamAuthToken;
+      refreshed = tokenRaw;
+    }
 
-    const expiresRaw =
-      (body.ExpiresAt as string | undefined) ?? (body.expiresAt as string | undefined);
+    // Only a string is read as the expiry (`Date.parse` would coerce a number
+    // and read it as a year); anything else falls back to now + ~2 weeks.
+    const expiresRaw = body.ExpiresAt ?? body.expiresAt;
     const steamTokenExpiresAt =
-      expiresRaw && !Number.isNaN(Date.parse(expiresRaw))
+      isNonEmptyString(expiresRaw) && !Number.isNaN(Date.parse(expiresRaw))
         ? new Date(expiresRaw).toISOString()
         : new Date(Date.now() + STEAM_TOKEN_TTL_MS).toISOString();
 
     return { steamAuthToken: refreshed, steamTokenExpiresAt };
   };
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value !== "";
 }
 
 /** Default implementation over Node's global `fetch`. */

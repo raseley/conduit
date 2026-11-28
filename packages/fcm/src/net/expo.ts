@@ -8,7 +8,14 @@
 
 import { EXPO_APP_ID, EXPO_EXPERIENCE_ID, EXPO_PUSH_TOKEN_URL } from "../constants.js";
 import { ConnectionError } from "../errors.js";
-import { isTimeout, NET_REQUEST_TIMEOUT_MS, resolveNetDeps, type NetDeps } from "./fetch.js";
+import {
+  isJsonObject,
+  isTimeout,
+  NET_REQUEST_TIMEOUT_MS,
+  readJsonBody,
+  resolveNetDeps,
+  type NetDeps,
+} from "./fetch.js";
 
 /** The single network seam for the Expo exchange; default uses global fetch. */
 export type ExpoExchangeFn = (deviceToken: string) => Promise<string>;
@@ -52,19 +59,10 @@ export function createExpoExchange(deps: NetDeps = {}): ExpoExchangeFn {
       throw new ConnectionError(`Expo push-token exchange returned HTTP ${res.status}`);
     }
 
-    const body = (await res.json().catch((cause: unknown) => {
-      if (isTimeout(cause, signal)) {
-        throw new ConnectionError(
-          `Expo push-token exchange reply did not arrive within ${NET_REQUEST_TIMEOUT_MS} ms`,
-          { cause },
-        );
-      }
-      return {};
-    })) as {
-      data?: { expoPushToken?: string };
-    };
-    const token = body?.data?.expoPushToken;
-    if (!token) {
+    const body = await readJsonBody(res, signal, "Expo push-token exchange");
+    const data = isJsonObject(body) ? body.data : undefined;
+    const token = isJsonObject(data) ? data.expoPushToken : undefined;
+    if (typeof token !== "string" || token === "") {
       throw new ConnectionError("Expo push-token exchange response missing expoPushToken");
     }
     return token;

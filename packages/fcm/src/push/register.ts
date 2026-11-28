@@ -103,7 +103,11 @@ const FID_BYTES = 17;
  *   without the expected token, or `register3` answering `Error=<CODE>` on all
  *   6 tries, which also sets `code`);
  * - `failure: "credentials"`: the check-in was rejected (HTTP 400 or 401);
- * - no failure kind: the caller's signal aborted it.
+ * - no failure kind: the caller's signal aborted it, or a programming or
+ *   configuration fault (the HTTPS seam's own kind-less rejection of a request
+ *   it cannot send, or a random source that gave the wrong number of bytes).
+ *   Tell an abort apart by the caller's `signal.aborted`, not by the missing
+ *   kind.
  */
 export async function registerDevice(options: RegisterDeviceOptions): Promise<RegisteredDevice> {
   const ctx: Context = {

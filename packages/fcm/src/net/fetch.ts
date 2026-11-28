@@ -8,6 +8,8 @@
  * calls do not come through here: see `push/http.ts`.)
  */
 
+import { ConnectionError } from "../errors.js";
+
 /** Injectable `fetch` (defaults to Node's global `fetch`). */
 export type FetchFn = typeof fetch;
 
@@ -41,4 +43,34 @@ export function resolveNetDeps(deps: NetDeps = {}): ResolvedNetDeps {
 /** True when `err` is the deadline firing (fetch rejects with the signal's reason). */
 export function isTimeout(err: unknown, signal: AbortSignal): boolean {
   return signal.aborted || (err instanceof Error && err.name === "TimeoutError");
+}
+
+/**
+ * Read a reply's JSON body. A body that arrived whole but is empty or not JSON
+ * is `undefined` (the Companion API sometimes answers a bare 200). A body that
+ * did not arrive whole (the deadline fired, or the connection dropped part way)
+ * is a {@link ConnectionError}: a cut-off reply must never pass for an empty one.
+ */
+export async function readJsonBody(
+  res: Response,
+  signal: AbortSignal,
+  what: string,
+): Promise<unknown> {
+  try {
+    return (await res.json()) as unknown;
+  } catch (cause) {
+    if (cause instanceof SyntaxError) return undefined;
+    if (isTimeout(cause, signal)) {
+      throw new ConnectionError(
+        `${what} reply did not arrive within ${NET_REQUEST_TIMEOUT_MS} ms`,
+        { cause },
+      );
+    }
+    throw new ConnectionError(`${what} reply was cut off`, { cause });
+  }
+}
+
+/** True for a plain JSON object (not `null`, an array or a primitive). */
+export function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
