@@ -48,11 +48,16 @@ function makeCoordinator(
     now?: number;
     /** Overrides the recording start-on-login seam (e.g. one that throws). */
     applyStartOnLogin?: (enabled: boolean) => void;
+    /**
+     * Wire the fake core's `reset` to wipe the store, as bot-core does (default).
+     * Off, the fake core never touches the store.
+     */
+    resetWipesStore?: boolean;
   } = {},
 ) {
   const store = opts.store ?? new InMemoryStateStore();
   const core = opts.core ?? new FakeCore();
-  core.reset.mockImplementation(() => store.clear());
+  if (opts.resetWipesStore !== false) core.reset.mockImplementation(() => store.clear());
   const adapter = {
     start: vi.fn().mockResolvedValue(undefined),
     stop: vi.fn().mockResolvedValue(undefined),
@@ -153,6 +158,48 @@ describe("Coordinator Steam sign-in renewal", () => {
     await coordinator.stop();
   });
 
+  // Facepunch can answer a refresh with the same token and a later expiry.
+  it("a successful refresh that keeps the same token still clears the prompt", async () => {
+    const now = Date.parse("2026-06-13T00:00:00.000Z");
+    const store = new InMemoryStateStore({ credentials: creds("2026-06-13T01:00:00.000Z") });
+    const core = new FakeCore();
+    let answer!: () => void;
+    core.refreshCredentials.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => (answer = resolve));
+      core.emit("credentialsChanged", { steamTokenChanged: false, deviceChanged: false });
+    });
+    const { coordinator } = makeCoordinator({ store, core, now });
+    await coordinator.start();
+    await vi.waitFor(() => expect(core.refreshCredentials).toHaveBeenCalled());
+    core.emit("authRenewalNeeded", { reason: "expiring" });
+    expect(coordinator.snapshot().steamSignInNeeded).toBe(true);
+
+    answer();
+
+    await vi.waitFor(() => expect(coordinator.snapshot().steamSignInNeeded).toBe(false));
+    await coordinator.stop();
+  });
+
+  it("a failed refresh keeps the prompt", async () => {
+    const now = Date.parse("2026-06-13T00:00:00.000Z");
+    const store = new InMemoryStateStore({ credentials: creds("2026-06-13T01:00:00.000Z") });
+    const core = new FakeCore();
+    let fail!: () => void;
+    core.refreshCredentials.mockImplementationOnce(
+      () => new Promise<void>((_resolve, reject) => (fail = () => reject(new Error("refused")))),
+    );
+    const { coordinator } = makeCoordinator({ store, core, now });
+    await coordinator.start();
+    await vi.waitFor(() => expect(core.refreshCredentials).toHaveBeenCalled());
+    core.emit("authRenewalNeeded", { reason: "expiring" });
+
+    fail();
+
+    await vi.waitFor(() => expect(core.checkAuthToken).toHaveBeenCalled());
+    expect(coordinator.snapshot().steamSignInNeeded).toBe(true);
+    await coordinator.stop();
+  });
+
   it("a credential write that keeps the Steam token keeps the prompt", async () => {
     const { coordinator, core } = makeCoordinator();
     await coordinator.start();
@@ -242,15 +289,24 @@ describe("Coordinator", () => {
 
   // bot-core is the only writer of the stored credentials.
   it("never writes the stored credentials itself", async () => {
-    const store = new InMemoryStateStore({ credentials: creds("2026-06-13T00:00:00.000Z") });
+    const now = Date.parse("2026-06-13T00:00:00.000Z");
+    // Due for a refresh, so the scheduler's first check runs one.
+    const store = new InMemoryStateStore({ credentials: creds("2026-06-13T01:00:00.000Z") });
+    // The fake core never touches the store, so every write recorded here would
+    // be the coordinator's own.
     const set = vi.spyOn(store, "setCredentials");
-    const { coordinator, core } = makeCoordinator({ store });
-    await coordinator.start();
+    const clear = vi.spyOn(store, "clear");
+    const { coordinator, core } = makeCoordinator({ store, now, resetWipesStore: false });
 
+    await coordinator.start();
+    await vi.waitFor(() => expect(core.refreshCredentials).toHaveBeenCalled());
     core.emit("credentialsChanged", { steamTokenChanged: true, deviceChanged: true });
+    await coordinator.renewSteamSignIn({ onSteamLogin: async () => {} });
     await coordinator.resetAll();
 
     expect(set).not.toHaveBeenCalled();
+    expect(clear).not.toHaveBeenCalled();
+    expect(core.reset).toHaveBeenCalledTimes(1);
   });
 
   it("computes overall health as worst-of the rows", async () => {

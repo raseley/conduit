@@ -468,11 +468,16 @@ export class Coordinator {
    */
   private wireCredentialChanges(): void {
     this.core.on("credentialsChanged", ({ steamTokenChanged }) => {
-      if (!steamTokenChanged || !this.steamRenewal) return;
-      this.steamRenewal = undefined;
-      this.log.info({}, "coordinator: new Steam token saved; sign-in prompt cleared");
-      this.emitStatus();
+      if (steamTokenChanged) this.clearSteamRenewal("new Steam token saved");
     });
+  }
+
+  /** Drop the "Steam sign-in" row, if shown, and refresh the tray. */
+  private clearSteamRenewal(why: string): void {
+    if (!this.steamRenewal) return;
+    this.steamRenewal = undefined;
+    this.log.info({ why }, "coordinator: steam sign-in prompt cleared");
+    this.emitStatus();
   }
 
   private refreshDeps(): RefreshSchedulerDeps {
@@ -480,6 +485,9 @@ export class Coordinator {
       getExpiry: async () => (await this.store.getCredentials())?.steamTokenExpiresAt,
       refresh: async () => {
         await this.core.refreshCredentials();
+        // A refresh that went through answers "sign in again", even when
+        // Facepunch kept the same token and only moved its expiry.
+        this.clearSteamRenewal("credential refresh succeeded");
       },
       // After the automatic refresh (which Facepunch refuses once the token has
       // expired): tell the operator if they must sign in again.

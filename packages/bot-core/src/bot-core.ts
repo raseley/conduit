@@ -483,14 +483,21 @@ export class BotCore extends EventEmitter {
   private started = false;
 
   /**
-   * Who armed the push listener, while it is armed: the runtime
-   * ({@link startPushListener}) or the wizard's pairing step ({@link beginPairing}).
-   * bot-core is the listener's only owner; once armed, only {@link stop} or
-   * {@link reset} disarms it.
+   * The push listener while it is armed: who armed it, the runtime
+   * ({@link startPushListener}) or the wizard's pairing step ({@link beginPairing}),
+   * and whether its connection is open. bot-core is the listener's only owner;
+   * once armed, only {@link stop} or {@link reset} disarms it. `open` is false
+   * only after a re-open on a new device failed: it is still meant to be armed,
+   * and the next arm opens it again.
    */
-  private pushListener: PushListenerOwner | undefined;
-  /** The arming in flight, shared by overlapping calls. */
+  private pushListener: { by: PushListenerOwner; open: boolean } | undefined;
+  /**
+   * The open or re-open in flight (an arm, or a restart on a new device), shared
+   * by overlapping calls; a stop waits for it.
+   */
   private pushListenerArming: Promise<void> | undefined;
+  /** The stop in flight; an arm that arrives meanwhile waits for it. */
+  private pushListenerStopping: Promise<void> | undefined;
 
   /**
    * Tail of the credential queue. bot-core is the only writer of the stored
@@ -498,6 +505,17 @@ export class BotCore extends EventEmitter {
    * stored bundle afresh when its turn comes (see {@link writeCredentials}).
    */
   private credentialQueue: Promise<void> = Promise.resolve();
+  /**
+   * Credential jobs in flight, from their start to their end, their Steam
+   * window and network steps included (see {@link runCredentialJob}).
+   */
+  private credentialJobs = 0;
+  /**
+   * Bumped by every {@link reset}. A credential job records it when it starts,
+   * and its write is refused if a reset has happened since: what the job
+   * produced belongs to the state the reset wiped.
+   */
+  private resetEpoch = 0;
 
   constructor(store: StateStore, fcm: FcmService, opts: BotCoreOptions = {}) {
     super();
@@ -564,10 +582,12 @@ export class BotCore extends EventEmitter {
    * Wipe every persisted record, credentials included, back to a fresh install,
    * after stopping the push listener (the desktop host's "Reset configuration").
    * The wipe runs on the credential queue: a credential write already queued
-   * lands first, and a refresh or renewal still in flight finds nothing stored
-   * afterwards and writes nothing back.
+   * lands first, and a credential job still in flight (a refresh, a renewal, the
+   * wizard's registration or a bot token save) is refused its write with a
+   * `StateError`, so nothing from before the reset is written back.
    */
   async reset(): Promise<void> {
+    this.resetEpoch += 1;
     await this.stopPushListener();
     await this.enqueueCredentialJob(() => this.store.clear());
     this.companionAuthToken = undefined;
@@ -591,29 +611,43 @@ export class BotCore extends EventEmitter {
   }
 
   private async armPushListener(by: PushListenerOwner): Promise<void> {
-    if (this.pushListenerArming) {
-      await this.pushListenerArming.catch(() => {});
-      return this.armPushListener(by);
+    // Wait, then check and claim the slot with no await in between, so two
+    // callers that waited on the same open never both open.
+    for (let busy = this.pushListenerBusy(); busy; busy = this.pushListenerBusy()) {
+      await busy.catch(() => {});
     }
-    if (this.pushListener) {
-      if (by === "runtime" && this.pushListener === "wizard") {
-        this.pushListener = "runtime";
+    const owned = this.pushListener;
+    if (owned) {
+      if (by === "runtime" && owned.by === "wizard") {
+        owned.by = "runtime";
         this.log.info({}, "push listener: the runtime takes over the one the wizard armed");
       }
-      return;
+      if (owned.open) return;
+      // Its re-open on a new device failed: it is still armed, so open it again.
+      return this.inPushListenerSlot(() => this.reopenPushListener(owned, true));
     }
-    const arming = this.openPushListener(by).finally(() => {
+    return this.inPushListenerSlot(() => this.openPushListener(by));
+  }
+
+  /** The stop, or else the open or re-open, of the push listener in flight, if any. */
+  private pushListenerBusy(): Promise<void> | undefined {
+    return this.pushListenerStopping ?? this.pushListenerArming;
+  }
+
+  /** Run an open or re-open as the one in flight, so overlapping calls and stops wait for it. */
+  private inPushListenerSlot(open: () => Promise<void>): Promise<void> {
+    const run = open().finally(() => {
       this.pushListenerArming = undefined;
     });
-    this.pushListenerArming = arming;
-    return arming;
+    this.pushListenerArming = run;
+    return run;
   }
 
   private async openPushListener(by: PushListenerOwner): Promise<void> {
     const credentials = await this.requireFcmCredentials();
     const persistentIds = await this.store.getPersistentIds();
     await this.fcm.startListening(credentials, persistentIds);
-    this.pushListener = by;
+    this.pushListener = { by, open: true };
     this.log.info({ by, persistentIds: persistentIds.length }, "push listener armed");
   }
 
@@ -623,29 +657,61 @@ export class BotCore extends EventEmitter {
    * longer sends to. A no-op while the listener is not armed.
    */
   private async restartPushListener(): Promise<void> {
-    if (this.pushListenerArming) await this.pushListenerArming.catch(() => {});
-    if (!this.pushListener) return;
-    const stored = await this.store.getCredentials();
-    if (!stored) return;
+    for (let busy = this.pushListenerBusy(); busy; busy = this.pushListenerBusy()) {
+      await busy.catch(() => {});
+    }
+    const owned = this.pushListener;
+    if (!owned) return;
+    await this.inPushListenerSlot(() => this.reopenPushListener(owned, false));
+  }
+
+  /**
+   * Open `owned`'s connection again on the stored credentials. A failure keeps
+   * the ownership (the listener is still meant to be armed) but marks it closed,
+   * so the next {@link startPushListener} or {@link beginPairing} opens it; it
+   * rejects only when an arm asked (`rethrow`), so that caller hears why.
+   */
+  private async reopenPushListener(
+    owned: { by: PushListenerOwner; open: boolean },
+    rethrow: boolean,
+  ): Promise<void> {
     try {
-      await this.fcm.startListening(stored.fcm, await this.store.getPersistentIds());
-      this.log.info({ by: this.pushListener }, "push listener restarted on the new device");
+      const credentials = await this.requireFcmCredentials();
+      await this.fcm.startListening(credentials, await this.store.getPersistentIds());
+      owned.open = true;
+      this.log.info({ by: owned.by }, "push listener re-opened on the stored device");
     } catch (err) {
-      // fcm closed the old connection before opening the new one.
-      this.pushListener = undefined;
-      this.log.error({ err }, "push listener restart on the new device failed");
+      // fcm closes the old connection before it opens the new one.
+      owned.open = false;
+      this.log.error(
+        { err, by: owned.by },
+        "push listener re-open failed; the next arm opens it again",
+      );
+      if (rethrow) throw err;
     }
   }
 
-  private async stopPushListener(): Promise<void> {
+  private stopPushListener(): Promise<void> {
+    if (!this.pushListenerStopping) {
+      this.pushListenerStopping = this.closePushListener().finally(() => {
+        this.pushListenerStopping = undefined;
+      });
+    }
+    return this.pushListenerStopping;
+  }
+
+  private async closePushListener(): Promise<void> {
+    // An open in flight would leave its new connection behind: let it land first.
     if (this.pushListenerArming) await this.pushListenerArming.catch(() => {});
+    // Disarmed before the connection closes, so nothing reads as armed meanwhile.
+    const owned = this.pushListener;
+    this.pushListener = undefined;
     try {
       await this.fcm.stopListening();
     } catch (err) {
       this.log.warn({ err }, "fcm.stopListening failed");
     }
-    if (this.pushListener) this.log.info({ by: this.pushListener }, "push listener stopped");
-    this.pushListener = undefined;
+    if (owned) this.log.info({ by: owned.by }, "push listener stopped");
   }
 
   // ── server & entity management ─────────────────────────────────────────────
@@ -1412,12 +1478,21 @@ export class BotCore extends EventEmitter {
   // ── credentials (bot-core is their only writer) ────────────────────────────
   //
   // Every job that changes the stored credentials (refresh, renewal, the
-  // wizard's first registration, the Discord bot token save) does its human and
+  // wizard's first registration, the Discord bot token save) runs through
+  // runCredentialJob, which counts it from start to end. It does its human and
   // network steps first, then writes through the credential queue: one write at
   // a time, each re-reading the stored bundle when its turn comes and changing
   // only the fields it produced. So a refresh in flight across a renewal cannot
   // write the older token back, and the queue is never held while a person
-  // signs in with Steam.
+  // signs in with Steam. A reset since the job started refuses its write.
+
+  /**
+   * Whether a credential job (refresh, renewal, the wizard's registration, a
+   * bot token save) is in flight, its Steam window and network steps included.
+   */
+  get credentialJobRunning(): boolean {
+    return this.credentialJobs > 0;
+  }
 
   /**
    * Refresh a near-expiry Steam token via fcm and save it. Game servers are
@@ -1429,23 +1504,25 @@ export class BotCore extends EventEmitter {
    * mechanism.
    */
   async refreshCredentials(): Promise<FcmCredentials> {
-    const before = await this.requireStoredCredentials();
-    const fresh = await this.fcm.refresh(before.fcm);
-    const outcome: { superseded?: StoredCredentials } = {};
-    const write = await this.writeCredentials("refresh", (stored) => {
-      if (!stored) throw new StateError("The stored credentials were cleared during the refresh");
-      if (stored.fcm.steamAuthToken !== before.fcm.steamAuthToken) {
-        outcome.superseded = stored;
-        return undefined;
+    return this.runCredentialJob("refresh", async (epoch) => {
+      const before = await this.requireStoredCredentials();
+      const fresh = await this.fcm.refresh(before.fcm);
+      const outcome: { superseded?: StoredCredentials } = {};
+      const write = await this.writeCredentials("refresh", epoch, (stored) => {
+        if (!stored) throw new StateError("The stored credentials were cleared during the refresh");
+        if (stored.fcm.steamAuthToken !== before.fcm.steamAuthToken) {
+          outcome.superseded = stored;
+          return undefined;
+        }
+        return withSteamToken(stored, fresh);
+      });
+      if (outcome.superseded) {
+        this.log.info({}, "credential refresh dropped: a newer Steam token was saved meanwhile");
+        return outcome.superseded.fcm;
       }
-      return withSteamToken(stored, fresh);
+      await this.afterCredentialWrite(write);
+      return write?.fcm ?? fresh;
     });
-    if (outcome.superseded) {
-      this.log.info({}, "credential refresh dropped: a newer Steam token was saved meanwhile");
-      return outcome.superseded.fcm;
-    }
-    await this.afterCredentialWrite(write);
-    return write?.fcm ?? fresh;
   }
 
   /**
@@ -1456,16 +1533,18 @@ export class BotCore extends EventEmitter {
    * an expired one. The sign-in runs before the credential queue is joined.
    */
   async renewCredentials(opts: FcmRegisterOptions): Promise<FcmCredentials> {
-    const before = await this.requireStoredCredentials();
-    const fresh = await this.fcm.renew(before.fcm, opts);
-    const write = await this.writeCredentials("renew", (stored) => {
-      if (!stored) {
-        throw new StateError("The stored credentials were cleared during the Steam sign-in");
-      }
-      return withSteamToken(stored, fresh);
+    return this.runCredentialJob("renew", async (epoch) => {
+      const before = await this.requireStoredCredentials();
+      const fresh = await this.fcm.renew(before.fcm, opts);
+      const write = await this.writeCredentials("renew", epoch, (stored) => {
+        if (!stored) {
+          throw new StateError("The stored credentials were cleared during the Steam sign-in");
+        }
+        return withSteamToken(stored, fresh);
+      });
+      await this.afterCredentialWrite(write);
+      return write?.fcm ?? fresh;
     });
-    await this.afterCredentialWrite(write);
-    return write?.fcm ?? fresh;
   }
 
   /**
@@ -1480,14 +1559,16 @@ export class BotCore extends EventEmitter {
     opts: FcmRegisterOptions,
     extra: { discordBotToken?: string } = {},
   ): Promise<FcmCredentials> {
-    const fresh = await this.fcm.register(opts);
-    const write = await this.writeCredentials("register", (stored) => ({
-      fcm: fresh,
-      discordBotToken: extra.discordBotToken ?? stored?.discordBotToken ?? "",
-      steamTokenExpiresAt: fresh.steamTokenExpiresAt,
-    }));
-    await this.afterCredentialWrite(write);
-    return fresh;
+    return this.runCredentialJob("register", async (epoch) => {
+      const fresh = await this.fcm.register(opts);
+      const write = await this.writeCredentials("register", epoch, (stored) => ({
+        fcm: fresh,
+        discordBotToken: extra.discordBotToken ?? stored?.discordBotToken ?? "",
+        steamTokenExpiresAt: fresh.steamTokenExpiresAt,
+      }));
+      await this.afterCredentialWrite(write);
+      return fresh;
+    });
   }
 
   /**
@@ -1497,10 +1578,13 @@ export class BotCore extends EventEmitter {
    */
   async saveDiscordBotToken(token: string): Promise<boolean> {
     if (!token) throw new ValidationError("saveDiscordBotToken: the bot token must not be empty");
-    const write = await this.writeCredentials("discordBotToken", (stored) =>
-      stored ? { ...stored, discordBotToken: token } : undefined,
-    );
-    return write !== undefined;
+    return this.runCredentialJob("discordBotToken", async (epoch) => {
+      const write = await this.writeCredentials("discordBotToken", epoch, (stored) =>
+        stored ? { ...stored, discordBotToken: token } : undefined,
+      );
+      await this.afterCredentialWrite(write);
+      return write !== undefined;
+    });
   }
 
   /**
@@ -1568,6 +1652,24 @@ export class BotCore extends EventEmitter {
     return true;
   }
 
+  /**
+   * Run one credential job, counted in {@link credentialJobRunning} from its
+   * start to its end, its Steam window and network steps included. `job`
+   * receives the reset epoch at its start, for {@link writeCredentials}.
+   */
+  private async runCredentialJob<T>(
+    job: CredentialJob,
+    run: (epoch: number) => Promise<T>,
+  ): Promise<T> {
+    this.credentialJobs += 1;
+    this.log.debug({ job, running: this.credentialJobs }, "credentials: job started");
+    try {
+      return await run(this.resetEpoch);
+    } finally {
+      this.credentialJobs -= 1;
+    }
+  }
+
   /** Run `job` alone on the credential queue, after every job queued before it. */
   private enqueueCredentialJob<T>(job: () => Promise<T>): Promise<T> {
     const run = this.credentialQueue.then(job);
@@ -1584,14 +1686,22 @@ export class BotCore extends EventEmitter {
    * and returns the bundle to store, or `undefined` to write nothing. A job that
    * signs in (every one but the bot token save) adopts its Steam token at once,
    * on the queue, so the token clients are offered always matches the last write.
-   * Emits `credentialsChanged`. The caller finishes with {@link afterCredentialWrite},
+   * Throws a `StateError`, writing nothing, if a {@link reset} has happened since
+   * the job started (`epoch`). The caller finishes with {@link afterCredentialWrite},
    * off the queue.
    */
   private writeCredentials(
     job: CredentialJob,
+    epoch: number,
     produce: (stored: StoredCredentials | undefined) => StoredCredentials | undefined,
   ): Promise<CredentialWrite | undefined> {
     return this.enqueueCredentialJob(async () => {
+      if (epoch !== this.resetEpoch) {
+        this.log.info({ job }, "credentials: job refused, Conduit was reset while it ran");
+        throw new StateError(
+          `Conduit was reset during the ${job} credential job; nothing was saved`,
+        );
+      }
       const stored = await this.store.getCredentials();
       const next = produce(stored);
       if (!next) {
@@ -1607,19 +1717,29 @@ export class BotCore extends EventEmitter {
         job !== "discordBotToken" && (change.steamTokenChanged || this.authTokenRejected);
       if (reconnect) this.acceptAuthToken(next.fcm.steamAuthToken);
       this.log.info({ job, ...change, reconnect }, "credentials saved");
-      this.emitEvent("credentialsChanged", change);
       return { ...change, reconnect, fcm: next.fcm };
     });
   }
 
   /**
    * Act on a credential write, off the queue: re-open the push listener on a
-   * new device, and reconnect the game servers when the Steam token changed.
+   * new device, reconnect the game servers when the Steam token changed, then
+   * emit `credentialsChanged`. A listener that throws is logged: the write has
+   * landed and its job succeeded.
    */
   private async afterCredentialWrite(write: CredentialWrite | undefined): Promise<void> {
     if (!write) return;
     if (write.deviceChanged) await this.restartPushListener();
     if (write.reconnect) await this.reconnectAllServers();
+    const change: CredentialsChange = {
+      steamTokenChanged: write.steamTokenChanged,
+      deviceChanged: write.deviceChanged,
+    };
+    try {
+      this.emitEvent("credentialsChanged", change);
+    } catch (err) {
+      this.log.warn({ err }, "a credentialsChanged listener threw");
+    }
   }
 
   /** Replace every server's client, so each reconnects with the adopted Steam token. */

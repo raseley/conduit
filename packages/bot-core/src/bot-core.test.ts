@@ -200,7 +200,11 @@ class CapturingLogger implements Logger {
   logged(level: "info" | "debug", msg: string): unknown[] {
     return this.lines.filter((l) => l.level === level && l.msg === msg).map((l) => l.obj);
   }
-  error = (): void => {};
+  /** Every error line's message. */
+  readonly errors: (string | undefined)[] = [];
+  error = (_obj: unknown, msg?: string): void => {
+    this.errors.push(msg);
+  };
   warn = (obj: unknown, msg?: string): void => {
     this.warnings.push({ obj, msg });
   };
@@ -1583,6 +1587,233 @@ describe("BotCore push listener ownership", () => {
     await core.reset();
     expect(fcm.stopListening).toHaveBeenCalledTimes(2);
     await expect(core.startPushListener()).rejects.toMatchObject({ name: "AuthError" });
+  });
+});
+
+// ── credential jobs in flight, and resets ───────────────────────────────────
+
+describe("BotCore credential jobs in flight", () => {
+  it("counts a job as running from its start to its end, its Steam window included", async () => {
+    const { core } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    const window = deferred();
+    expect(core.credentialJobRunning).toBe(false);
+
+    const renewing = core.renewCredentials({ onSteamLogin: () => window.promise });
+    expect(core.credentialJobRunning).toBe(true);
+    await flushMicrotasks();
+    expect(core.credentialJobRunning).toBe(true);
+    window.resolve();
+    await renewing;
+
+    expect(core.credentialJobRunning).toBe(false);
+  });
+
+  it("counts the wizard's registration while its Steam window is open, and a failed one ends", async () => {
+    const { core } = setup();
+    await core.start();
+    const window = deferred();
+
+    const registering = core.registerCredentials({ onSteamLogin: () => window.promise });
+    await flushMicrotasks();
+    expect(core.credentialJobRunning).toBe(true);
+    window.reject(new Error("window closed"));
+
+    await expect(registering).rejects.toThrow("window closed");
+    expect(core.credentialJobRunning).toBe(false);
+  });
+
+  it("counts overlapping jobs until the last one ends", async () => {
+    const { core } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    const window = deferred();
+
+    const renewing = core.renewCredentials({ onSteamLogin: () => window.promise });
+    await core.saveDiscordBotToken("bot-2");
+    expect(core.credentialJobRunning).toBe(true);
+    window.resolve();
+    await renewing;
+
+    expect(core.credentialJobRunning).toBe(false);
+  });
+
+  it("a wizard registration in flight across a reset writes nothing after it", async () => {
+    const { core, store } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    const window = deferred();
+
+    const registering = core.registerCredentials({ onSteamLogin: () => window.promise });
+    await flushMicrotasks();
+    await core.reset();
+    window.resolve();
+
+    await expect(registering).rejects.toBeInstanceOf(StateError);
+    expect(await store.getCredentials()).toBeUndefined();
+    // A registration started after the reset saves as usual.
+    await core.registerCredentials({ onSteamLogin: async () => {} }, { discordBotToken: "bot" });
+    expect((await store.getCredentials())?.fcm.steamAuthToken).toBe("registered");
+  });
+
+  it("a refresh in flight across a registration is dropped", async () => {
+    const { core, fcm, store } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    const network = deferred<FcmCredentials>();
+    fcm.refresh.mockImplementationOnce(() => network.promise);
+
+    const refreshing = core.refreshCredentials();
+    await flushMicrotasks();
+    const registered = await core.registerCredentials({ onSteamLogin: async () => {} });
+    network.resolve(makeFcmCreds({ steamAuthToken: "rotated" }));
+
+    await expect(refreshing).resolves.toEqual(registered);
+    expect((await store.getCredentials())?.fcm).toEqual(registered);
+  });
+
+  it("emits credentialsChanged after the reconnect, and a throwing listener does not fail the job", async () => {
+    const { core, clientFactory, logger } = setup({
+      servers: [makeServer("a")],
+      credentials: makeStoredCreds(),
+    });
+    await core.start();
+    await core.connectServer("a");
+    const clientsAtEvent: number[] = [];
+    core.on("credentialsChanged", () => {
+      clientsAtEvent.push(clientFactory.mock.calls.length);
+      throw new Error("listener bug");
+    });
+
+    await expect(core.refreshCredentials()).resolves.toMatchObject({ steamAuthToken: "rotated" });
+
+    expect(clientsAtEvent).toEqual([2]);
+    expect(core.isServerConnected("a")).toBe(true);
+    expect(logger.warned("credentialsChanged listener threw")).toBe(true);
+  });
+});
+
+// ── push listener: stops, restarts and arms that overlap ────────────────────
+
+describe("BotCore push listener overlaps", () => {
+  it("a stop during an arm in flight waits for it, then closes the new connection", async () => {
+    const { core, fcm } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    const opening = deferred();
+    fcm.startListening.mockImplementationOnce(() => opening.promise);
+
+    const arming = core.startPushListener();
+    await vi.waitFor(() => expect(fcm.startListening).toHaveBeenCalledTimes(1));
+    const stopping = core.stop();
+    await flushMicrotasks();
+    expect(fcm.stopListening).not.toHaveBeenCalled();
+    opening.resolve();
+    await arming;
+    await stopping;
+
+    expect(fcm.stopListening).toHaveBeenCalledTimes(1);
+    // Disarmed: the next arm opens a connection again.
+    await core.startPushListener();
+    expect(fcm.startListening).toHaveBeenCalledTimes(2);
+  });
+
+  it("a reset during an arm in flight waits for it, then closes the new connection", async () => {
+    const { core, fcm, store } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    const opening = deferred();
+    fcm.startListening.mockImplementationOnce(() => opening.promise);
+
+    const arming = core.startPushListener();
+    await vi.waitFor(() => expect(fcm.startListening).toHaveBeenCalledTimes(1));
+    const resetting = core.reset();
+    await flushMicrotasks();
+    expect(fcm.stopListening).not.toHaveBeenCalled();
+    opening.resolve();
+    await arming;
+    await resetting;
+
+    expect(fcm.stopListening).toHaveBeenCalledTimes(1);
+    expect(await store.getCredentials()).toBeUndefined();
+    await expect(core.startPushListener()).rejects.toMatchObject({ name: "AuthError" });
+  });
+
+  it("an arm that arrives while a stop is closing waits for it, then opens afresh", async () => {
+    const { core, fcm } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    await core.startPushListener();
+    const closing = deferred();
+    fcm.stopListening.mockImplementationOnce(() => closing.promise);
+
+    const stopping = core.stop();
+    await flushMicrotasks();
+    expect(fcm.stopListening).toHaveBeenCalledTimes(1);
+    let armed = false;
+    const arming = core.startPushListener().then(() => {
+      armed = true;
+    });
+    await flushMicrotasks();
+    // Not "armed" on a connection that is being destroyed.
+    expect(armed).toBe(false);
+    expect(fcm.startListening).toHaveBeenCalledTimes(1);
+    closing.resolve();
+    await stopping;
+    await arming;
+
+    expect(fcm.startListening).toHaveBeenCalledTimes(2);
+  });
+
+  it("a stop during a re-open on a new device waits for it, then closes it", async () => {
+    const { core, fcm } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    await core.startPushListener();
+    const reopening = deferred();
+    fcm.startListening.mockImplementationOnce(() => reopening.promise);
+
+    const registering = core.registerCredentials({ onSteamLogin: async () => {} });
+    await vi.waitFor(() => expect(fcm.startListening).toHaveBeenCalledTimes(2));
+    const stopping = core.stop();
+    await flushMicrotasks();
+    expect(fcm.stopListening).not.toHaveBeenCalled();
+    reopening.resolve();
+    await stopping;
+    await registering;
+
+    expect(fcm.stopListening).toHaveBeenCalledTimes(1);
+    await core.startPushListener();
+    expect(fcm.startListening).toHaveBeenCalledTimes(3);
+  });
+
+  it("a failed re-open keeps the listener owned, and the next arm opens it again", async () => {
+    const { core, fcm, logger } = setup({ credentials: makeStoredCreds(), persistentIds: ["p1"] });
+    await core.start();
+    await core.startPushListener();
+    fcm.startListening.mockRejectedValueOnce(new Error("push service unreachable"));
+
+    // The registration itself succeeded; only the listener's re-open failed.
+    const creds = await core.registerCredentials({ onSteamLogin: async () => {} });
+    expect(logger.errors).toEqual(["push listener re-open failed; the next arm opens it again"]);
+    expect(fcm.stopListening).not.toHaveBeenCalled();
+
+    await core.startPushListener();
+    expect(fcm.startListening).toHaveBeenCalledTimes(3);
+    expect(fcm.startListening).toHaveBeenLastCalledWith(creds, ["p1"]);
+    // Still the runtime's, and open: a further arm changes nothing.
+    expect(logger.logged("info", "push listener re-opened on the stored device")).toEqual([
+      { by: "runtime" },
+    ]);
+    await core.startPushListener();
+    expect(fcm.startListening).toHaveBeenCalledTimes(3);
+  });
+
+  it("an arm after a failed re-open that fails again reports why", async () => {
+    const { core, fcm } = setup({ credentials: makeStoredCreds() });
+    await core.start();
+    await core.startPushListener();
+    fcm.startListening
+      .mockRejectedValueOnce(new Error("push service unreachable"))
+      .mockRejectedValueOnce(new Error("still unreachable"));
+    await core.registerCredentials({ onSteamLogin: async () => {} });
+
+    await expect(core.startPushListener()).rejects.toThrow("still unreachable");
+    await core.startPushListener();
+    expect(fcm.startListening).toHaveBeenCalledTimes(4);
   });
 });
 

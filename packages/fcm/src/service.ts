@@ -538,8 +538,10 @@ export class FcmService extends EventEmitter {
 
   /**
    * Refresh the ~2-week Steam token. Re-registers the existing Expo
-   * token with the Companion API and returns new {@link FcmCredentials}. Emits
-   * `credentialsRefreshed` so the desktop app can persist + reconnect.
+   * token with the Companion API and returns new {@link FcmCredentials}; the
+   * caller (bot-core, the credentials' only writer) persists them and reconnects.
+   * Also emits `credentialsRefreshed`, for information only: nothing persists
+   * from the event.
    */
   async refresh(credentials: FcmCredentials): Promise<FcmCredentials> {
     this.log.info({}, "fcm: refreshing Steam token");
@@ -567,7 +569,8 @@ export class FcmService extends EventEmitter {
    * exactly as in {@link register}: the host's `onSteamLogin` opens the login
    * page and hands the captured token to {@link submitSteamToken}.
    *
-   * Emits `credentialsRefreshed`, like {@link refresh}.
+   * Returns the new credentials for the caller (bot-core) to persist, and emits
+   * `credentialsRefreshed`, like {@link refresh}.
    */
   async renew(credentials: FcmCredentials, opts: FcmRegisterOptions): Promise<FcmCredentials> {
     this.log.info({}, "fcm: renewing the Steam sign-in");
