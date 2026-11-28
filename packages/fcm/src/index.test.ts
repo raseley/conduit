@@ -120,6 +120,46 @@ describe("FcmService.register", () => {
     expect(creds.gcm).toBeDefined();
   });
 
+  it("sends the Expo and Companion calls through the injected fetch, each with a deadline", async () => {
+    const { driver } = makeFakeDriver();
+    const calls: { url: string; signal: unknown }[] = [];
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      calls.push({ url: String(input), signal: init?.signal });
+      return String(input).includes("exp.host")
+        ? Response.json({ data: { expoPushToken: "ExponentPushToken[via-fetch]" } })
+        : Response.json({ AuthToken: "STEAM-VIA-FETCH" });
+    };
+    const svc = new FcmService({ driver, fetch });
+
+    const creds = await svc.register({
+      onSteamLogin: async () => svc.submitSteamToken("STEAM-CAPTURED"),
+    });
+
+    expect(calls.map((c) => new URL(c.url).host)).toEqual([
+      "exp.host",
+      "companion-rust.facepunch.com",
+    ]);
+    for (const call of calls) expect(call.signal).toBeInstanceOf(AbortSignal);
+    expect(creds).toMatchObject({
+      expoPushToken: "ExponentPushToken[via-fetch]",
+      steamAuthToken: "STEAM-VIA-FETCH",
+    });
+  });
+
+  it("a Companion call that times out fails register() with a ConnectionError", async () => {
+    const { driver } = makeFakeDriver();
+    const fetch: typeof globalThis.fetch = async (input) => {
+      if (String(input).includes("exp.host")) {
+        return Response.json({ data: { expoPushToken: "ExponentPushToken[x]" } });
+      }
+      throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    };
+    const svc = new FcmService({ driver, fetch });
+    await expect(
+      svc.register({ onSteamLogin: async () => svc.submitSteamToken("STEAM-CAPTURED") }),
+    ).rejects.toBeInstanceOf(ConnectionError);
+  });
+
   it("supports submitSteamToken being called after onSteamLogin resolves", async () => {
     const { driver } = makeFakeDriver();
     const svc = new FcmService({

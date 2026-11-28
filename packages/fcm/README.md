@@ -27,14 +27,18 @@ rustplus-proto  ←  rustplus-client  ←  bot-core  ←  discord
 `bot-core` consumes the typed events fcm emits and fans them into its domain
 events; `apps/desktop` wires the real driver, persists the credentials fcm
 produces (encrypted), and hosts the Steam login browser. fcm itself depends
-**only** on the push library plus Node's global `fetch` — **no Discord, no
-Electron, no Rust+ client**.
+**only** on the push library, `node:https` (for Google) and an injectable
+`fetch` (for Expo and Facepunch) — **no Discord, no Electron, no Rust+ client**.
 
 ## What it does
 
 1. **Registration** — FCM/GCM device registration → Expo push-token exchange →
    Steam login (UI hosted by the caller) → Companion API push registration.
-   Returns the full credential bundle for the caller to persist encrypted.
+   Returns the full credential bundle for the caller to persist encrypted. The
+   device registration with Google is fcm's own code (`src/push/register.ts`),
+   making the same three calls push-receiver made, with the same headers and
+   encodings, a 15 s deadline per request and bounded retries. The Expo and
+   Companion calls have a 15 s deadline too.
 2. **Listening** — opens the persistent MCS push connection, dedupes replayed
    notifications across reconnects, decodes each push, and emits the matching
    typed event.
@@ -45,20 +49,21 @@ Electron, no Rust+ client**.
 
 Everything below is exported from the package root (`@conduit/fcm`).
 
-| Export                                                                                                 | Kind               | Purpose                                                                                                           |
-| ------------------------------------------------------------------------------------------------------ | ------------------ | ----------------------------------------------------------------------------------------------------------------- |
-| `FcmService`                                                                                           | class              | The public face of the package; orchestrates registration, listening, and credential refresh.                     |
-| `FcmServiceDeps`                                                                                       | type               | Injectable dependencies for `FcmService` (driver, fetch seams, logger, ids). All default to real implementations. |
-| `FcmEventMap`                                                                                          | type               | The typed events `FcmService` emits.                                                                              |
-| `FcmCredentials`, `FcmRawCredentials`                                                                  | type               | The credential shapes fcm produces and consumes (JSON-serializable; persisted encrypted by the host).             |
-| `FcmRegisterOptions`                                                                                   | type               | Options for `register()` (the `onSteamLogin` callback).                                                           |
-| `PairingNotification`, `AlarmNotification`                                                             | type               | Decoded push payloads carried on the events.                                                                      |
-| `createPushReceiverDriver`, `PushReceiverDriver`, `PushConnection`, `RawPush`                          | fn + types         | The quarantine seam over `@liamcottle/push-receiver` and its real adapter.                                        |
-| `exchangeExpoPushToken`, `ExpoExchangeFn`                                                              | fn + type          | Expo push-token exchange network seam.                                                                            |
-| `registerWithCompanionApi`, `CompanionRegisterFn`, `CompanionRegisterInput`, `CompanionRegisterResult` | fn + types         | Companion API registration/refresh network seam.                                                                  |
-| `decodePush`, `DecodedPush`                                                                            | fn + type          | Pure push decoder (exported so it can be unit-tested / reused).                                                   |
-| `FcmError`, `AuthError`, `PairingError`, `ConnectionError`                                             | classes            | Typed error categories (`auth` / `pairing` / `connection`).                                                       |
-| `redact`, `noopLogger`, `REDACTED`, `Logger`                                                           | fn + values + type | Redaction helper and the structural logger seam.                                                                  |
+| Export                                                                                                                            | Kind               | Purpose                                                                                                           |
+| --------------------------------------------------------------------------------------------------------------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| `FcmService`                                                                                                                      | class              | The public face of the package; orchestrates registration, listening, and credential refresh.                     |
+| `FcmServiceDeps`                                                                                                                  | type               | Injectable dependencies for `FcmService` (driver, fetch seams, logger, ids). All default to real implementations. |
+| `FcmEventMap`                                                                                                                     | type               | The typed events `FcmService` emits.                                                                              |
+| `FcmCredentials`, `FcmRawCredentials`                                                                                             | type               | The credential shapes fcm produces and consumes (JSON-serializable; persisted encrypted by the host).             |
+| `FcmRegisterOptions`                                                                                                              | type               | Options for `register()` (the `onSteamLogin` callback).                                                           |
+| `PairingNotification`, `AlarmNotification`                                                                                        | type               | Decoded push payloads carried on the events.                                                                      |
+| `createPushReceiverDriver`, `PushReceiverDriver`, `PushConnection`, `RawPush`                                                     | fn + types         | The quarantine seam over `@liamcottle/push-receiver` and its real adapter.                                        |
+| `createExpoExchange`, `exchangeExpoPushToken`, `ExpoExchangeFn`                                                                   | fn + type          | Expo push-token exchange network seam.                                                                            |
+| `createCompanionRegister`, `registerWithCompanionApi`, `CompanionRegisterFn`, `CompanionRegisterInput`, `CompanionRegisterResult` | fn + types         | Companion API registration/refresh network seam.                                                                  |
+| `NET_REQUEST_TIMEOUT_MS`, `FetchFn`, `NetDeps`                                                                                    | const + types      | The `fetch` seam and 15 s deadline of the Expo and Companion calls.                                               |
+| `decodePush`, `DecodedPush`                                                                                                       | fn + type          | Pure push decoder (exported so it can be unit-tested / reused).                                                   |
+| `FcmError`, `AuthError`, `PairingError`, `ConnectionError`                                                                        | classes            | Typed error categories (`auth` / `pairing` / `connection`).                                                       |
+| `redact`, `noopLogger`, `REDACTED`, `Logger`                                                                                      | fn + values + type | Redaction helper and the structural logger seam.                                                                  |
 
 ### `FcmService`
 
@@ -155,8 +160,9 @@ service is fully testable with fakes and no real I/O. `FcmServiceDeps` accepts:
 | Dependency                                  | Default                                           |
 | ------------------------------------------- | ------------------------------------------------- |
 | `driver` (`PushReceiverDriver`)             | real `createPushReceiverDriver`                   |
-| `expoExchange` (`ExpoExchangeFn`)           | `exchangeExpoPushToken` (global `fetch`)          |
-| `companionRegister` (`CompanionRegisterFn`) | `registerWithCompanionApi` (global `fetch`)       |
+| `expoExchange` (`ExpoExchangeFn`)           | `createExpoExchange({ fetch })`                   |
+| `companionRegister` (`CompanionRegisterFn`) | `createCompanionRegister({ fetch })`              |
+| `fetch` (`FetchFn`)                         | the global `fetch`, for the two calls above       |
 | `logger` (`Logger`)                         | `noopLogger` (silent unless injected)             |
 | `senderId`, `fcmConfig`                     | Rust+ production values (override only for tests) |
 
