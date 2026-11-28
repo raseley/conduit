@@ -98,7 +98,10 @@ export interface McsDriverOptions {
   randomBytes?: (size: number) => Uint8Array;
   /** Defaults to the no-op logger. */
   log?: Logger;
-  /** Who to present as to Google; defaults to the shipped profile. */
+  /**
+   * Who to present as to Google at registration, check-in and login; defaults
+   * to `DEFAULT_IDENTITY`, the legacy profile.
+   */
   identity?: PushIdentity;
 }
 

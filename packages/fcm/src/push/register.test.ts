@@ -14,7 +14,7 @@ import {
   type HttpsResponse,
   type NodeRequestFn,
 } from "./http.js";
-import { LEGACY_IDENTITY, type PushIdentity } from "./identity.js";
+import { LEGACY_IDENTITY, MODERN_IDENTITY, type PushIdentity } from "./identity.js";
 import {
   encodeForm,
   generateFid,
@@ -579,6 +579,42 @@ describe("registerDevice", () => {
     await run(options(google.httpsRequest, { identity: undefined }));
     expect(google.requests[0]!.headers["User-Agent"]).toBe(LEGACY_IDENTITY.registration.userAgent);
   });
+
+  it("registers under the modern profile, sending its values in the same requests", async () => {
+    const google = fakeGoogle();
+    const { value, error } = await run(options(google.httpsRequest, { identity: MODERN_IDENTITY }));
+
+    expect(error).toBeUndefined();
+    expect(value).toEqual(REGISTRATION.result);
+    const [installation, checkin, register3] = google.requests;
+    const modern = MODERN_IDENTITY.registration;
+
+    expect(installation!.headers["User-Agent"]).toBe(modern.userAgent);
+    expect(installation!.headers["x-firebase-client"]).toBe(modern.firebaseClient);
+    const body = JSON.parse(text(installation!.body)) as { fid: string; sdkVersion: string };
+    expect(body.sdkVersion).toBe("a:20.0.0");
+    expect(body.fid).toBe(generateFid(fixedRandom, modern));
+    expect(body.fid).toMatch(/^[A-Za-z0-9_-]{22}$/);
+
+    expect(Buffer.from(checkin!.body!).includes(MODERN_IDENTITY.checkin.chromeVersion)).toBe(true);
+    expect(Buffer.from(checkin!.body!).includes("63.0.3234.0")).toBe(false);
+
+    const form = new URLSearchParams(text(register3!.body));
+    expect(form.get("app_ver")).toBe(modern.register3.appVersion);
+    expect(form.get("X-app_ver")).toBe(modern.register3.appVersion);
+    expect(form.get("X-app_ver_name")).toBe("0.0.38");
+    expect(form.get("X-osv")).toBe("37");
+    expect(form.get("X-cliv")).toBe("fcm-26.0.2");
+    expect(form.get("X-gmsv")).toBe("264632035");
+    expect(form.get("target_ver")).toBe("36");
+    expect(form.get("X-Firebase-Client")).toBe(modern.firebaseClient);
+    expect(form.get("X-Firebase-Client-Log-Type")).toBe(modern.register3LogType);
+    // What identifies Rust+ is the same under either profile.
+    expect(form.get("app")).toBe(REGISTRATION.config.androidPackageName);
+    expect(form.get("cert")).toBe(REGISTRATION.config.androidPackageCert);
+    expect(form.get("sender")).toBe(REGISTRATION.config.gcmSenderId);
+    expect(form.get("X-gms_app_id")).toBe(REGISTRATION.config.gmsAppId);
+  });
 });
 
 describe("generateFid", () => {
@@ -608,6 +644,40 @@ describe("generateFid", () => {
     }, PINNED_LEGACY.registration);
     expect(sizes).toEqual([17]);
     expect(bytes[0]).toBe(0xff);
+  });
+
+  describe("base64url, as the Firebase SDK writes it (the modern profile)", () => {
+    const base64url = { ...PINNED_LEGACY.registration, fidEncoding: "base64url" } as const;
+
+    it("is push-receiver's FID in the URL-safe alphabet, cut to 22 characters", () => {
+      const legacy = generateFid(fixedRandom, PINNED_LEGACY.registration);
+      const expected = legacy.replace(/\+/g, "-").replace(/\//g, "_").slice(0, 22);
+      expect(generateFid(fixedRandom, base64url)).toBe(expected);
+    });
+
+    it("writes - and _ where standard base64 writes + and /", () => {
+      // 0xfb 0xef 0xbe is "++++" in standard base64; 0xff 0xff 0xff is "////".
+      const plus = Uint8Array.from({ length: 17 }, (_, i) => [0xfb, 0xef, 0xbe][i % 3]!);
+      const slash = new Uint8Array(17).fill(0xff);
+      // The first character carries the 0111 header, so it is always "c" to "f".
+      expect(generateFid(() => plus, base64url)).toBe(`e${"-".repeat(21)}`);
+      expect(generateFid(() => slash, base64url)).toBe(`f${"_".repeat(21)}`);
+    });
+
+    it("is 22 characters of unpadded base64url with the 0111 header", () => {
+      for (const first of [0x00, 0x0f, 0x80, 0xff]) {
+        const bytes = new Uint8Array(17).fill(0xab);
+        bytes[0] = first;
+        const fid = generateFid(() => bytes, base64url);
+        expect(fid).toHaveLength(22);
+        expect(fid).toMatch(/^[A-Za-z0-9_-]{22}$/);
+        // 22 characters hold 132 bits: the first 16 bytes, then 4 bits of the 17th.
+        const decoded = Buffer.from(fid, "base64url");
+        expect(decoded[0]! >> 4).toBe(0b0111);
+        expect(decoded[0]! & 0x0f).toBe(first & 0x0f);
+        expect([...decoded.subarray(1, 16)]).toEqual(new Array(15).fill(0xab));
+      }
+    });
   });
 });
 

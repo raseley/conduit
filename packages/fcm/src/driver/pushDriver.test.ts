@@ -13,6 +13,7 @@ import {
   SERVER_VERSION_BYTE,
 } from "../push/fixtures/server-frames.js";
 import type { HttpsRequest, HttpsRequestInit, HttpsResponse } from "../push/http.js";
+import { LEGACY_IDENTITY, MODERN_IDENTITY } from "../push/identity.js";
 import type { McsConnectOptions } from "../push/mcs-client.js";
 import {
   createMcsDriver,
@@ -77,6 +78,24 @@ describe("createMcsDriver.register", () => {
 
     expect(err).toBeInstanceOf(ConnectionError);
     expect(err).toMatchObject({ failure: "refused", code: "PHONE_REGISTRATION_ERROR" });
+  });
+
+  it.each([
+    ["the legacy profile by default", undefined, LEGACY_IDENTITY],
+    ["the modern profile when asked", MODERN_IDENTITY, MODERN_IDENTITY],
+  ])("registers as %s", async (_, identity, expected) => {
+    const google = fakeGoogle();
+    const driver = createMcsDriver({
+      httpsRequest: google.httpsRequest,
+      randomBytes: fixedRandom,
+      identity,
+    });
+
+    await driver.register(config);
+
+    const [installation, checkin] = google.requests;
+    expect(installation!.headers["User-Agent"]).toBe(expected.registration.userAgent);
+    expect(Buffer.from(checkin!.body!).includes(expected.checkin.chromeVersion)).toBe(true);
   });
 
   it("wraps any other failure in a ConnectionError", async () => {
@@ -242,6 +261,26 @@ describe("createMcsDriver.listen", () => {
     });
     await vi.advanceTimersByTimeAsync(0);
     expect(h.checkins).toHaveLength(1);
+    connection.destroy();
+  });
+
+  it.each([
+    ["the legacy profile by default", undefined, LEGACY_IDENTITY],
+    ["the modern profile when asked", MODERN_IDENTITY, MODERN_IDENTITY],
+  ])("checks in and logs in as %s", async (_, identity, expected) => {
+    const other = expected === LEGACY_IDENTITY ? MODERN_IDENTITY : LEGACY_IDENTITY;
+    const h = makeListenHarness({ identity });
+    const connection = await h.listen();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const checkin = Buffer.from(h.checkins[0]!.body!);
+    expect(checkin.includes(expected.checkin.chromeVersion)).toBe(true);
+    expect(checkin.includes(other.checkin.chromeVersion)).toBe(false);
+
+    h.sockets[0]!.open();
+    const login = Buffer.concat(h.sockets[0]!.written);
+    expect(login.includes(expected.login.id)).toBe(true);
+    expect(login.includes(other.login.id)).toBe(false);
     connection.destroy();
   });
 

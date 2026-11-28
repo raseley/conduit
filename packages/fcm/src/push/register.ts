@@ -107,6 +107,8 @@ export const REGISTER3_RETRY_DELAY_MS = 1_000;
 
 /** The FID is 17 random bytes: a 4-bit header and 132 random bits. */
 const FID_BYTES = 17;
+/** The Firebase SDK's `FID_LENGTH`: a base64url FID keeps this many characters. */
+const FID_LENGTH_BASE64URL = 22;
 
 /**
  * Register a new push device with Google. Resolves with its credentials.
@@ -227,7 +229,8 @@ async function createInstallation(ctx: Context): Promise<string> {
  * A new Firebase installation id: 17 random bytes whose first four bits are
  * replaced by the FID header `0111`, written per the profile's `fidEncoding`.
  * `base64` (push-receiver's): standard base64 without its `=` padding, 23
- * characters.
+ * characters. `base64url` (the Firebase SDK's `RandomFidGenerator`): URL-safe
+ * base64 cut to its first 22 characters, so the last 4 bits are dropped.
  */
 export function generateFid(
   randomBytes: (size: number) => Uint8Array,
@@ -241,6 +244,8 @@ export function generateFid(
   switch (identity.fidEncoding) {
     case "base64":
       return Buffer.from(bytes).toString("base64").replace(/=/g, "");
+    case "base64url":
+      return Buffer.from(bytes).toString("base64url").slice(0, FID_LENGTH_BASE64URL);
   }
 }
 
