@@ -20,6 +20,7 @@ import WebSocket from "ws";
 import {
   AuthError,
   CameraUnavailableError,
+  ConfigError,
   ConnectionError,
   EntityNotFoundError,
   ProtocolError,
@@ -82,11 +83,12 @@ export interface HeartbeatConfig {
  * The connection check's defaults. A line can die without a close: a sleeping
  * PC, a NAT or proxy dropping the mapping, a game server that froze behind the
  * companion relay. Nothing then arrives, and nothing says so. After 20 s of
- * silence the client sends one `getTime` (cost 1); if no frame of any kind
- * follows within 10 s, the socket is dropped and reconnected. That is at most
- * three small requests a minute per server, and only while the server is quiet
- * (any frame, a broadcast included, restarts the 20 s), and a dead line is
- * noticed in about 30 s.
+ * silence the client sends one `getTime` (cost 1), or, when a request is
+ * already awaiting its reply, lets that request be the probe; if no frame of
+ * any kind follows within 10 s, the socket is dropped and reconnected. That is
+ * at most three small requests a minute per server, and only while the server
+ * is quiet (any frame, a broadcast included, restarts the 20 s), and a dead
+ * line is noticed in about 30 s whatever the traffic.
  *
  * The probe is a real request, not a WebSocket ping: through the companion
  * relay a ping is answered by the relay alone, and a frozen game server can
@@ -343,8 +345,9 @@ export class RustPlusClient extends EventEmitter {
    */
   private heartbeatKills = 0;
   /**
-   * Set when {@link forceReconnect} terminates an open socket: its close is
-   * reported with this reason and the next attempt waits `delayMs`.
+   * Set when {@link forceReconnect} terminates an open socket, until its close
+   * arrives: the close is reported with this reason and the next attempt waits
+   * `delayMs`. While set the client is no longer {@link connected}.
    */
   private forcedClose: { ws: WebSocket; reason: string; delayMs: number } | null = null;
 
@@ -375,6 +378,14 @@ export class RustPlusClient extends EventEmitter {
     this.cameraCaptureTimeoutMs = options.cameraCaptureTimeoutMs ?? 5000;
     this.heartbeat =
       options.heartbeat === false ? false : (options.heartbeat ?? { ...DEFAULT_HEARTBEAT });
+    if (this.heartbeat) {
+      for (const key of ["idleMs", "timeoutMs"] as const) {
+        const value = this.heartbeat[key];
+        if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+          throw new ConfigError(`heartbeat.${key} must be a positive number of ms`);
+        }
+      }
+    }
     this.now = options.now ?? (() => Date.now());
     this.wsFactory =
       options.webSocketFactory ??
@@ -439,9 +450,24 @@ export class RustPlusClient extends EventEmitter {
     return { url: `ws://${this.options.ip}:${this.options.port}`, protocols: [] };
   }
 
-  /** `true` once the socket is open and ready to carry requests. */
+  /**
+   * `true` once the socket is open and ready to carry requests; `false` again
+   * from the moment it is dropped, including a {@link reconnectNow} whose
+   * close has not arrived yet.
+   */
   get connected(): boolean {
-    return this.state === "connected";
+    return this.state === "connected" && this.forcedClose === null;
+  }
+
+  /**
+   * How many times in a row the connection check has dropped a silent line:
+   * heartbeat kills since the last data frame arrived. Above zero, a socket
+   * that opens has not yet shown the server is there (the last one opened and
+   * then said nothing), so a host may wait for the first `frameReceived`
+   * before reporting the server back.
+   */
+  get killsSinceLastFrame(): number {
+    return this.heartbeatKills;
   }
 
   // ── Lifecycle ──────────────────────────────────────────────────────────────
@@ -565,6 +591,12 @@ export class RustPlusClient extends EventEmitter {
     }
     const ws = this.ws;
     if (!ws) return;
+    if (this.forcedClose?.ws === ws) {
+      // Already terminated, its close still to come: keep the first reason,
+      // and the sooner of the two waits (a resume is always at once).
+      this.forcedClose.delayMs = Math.min(this.forcedClose.delayMs, delayMs);
+      return;
+    }
     if (this.state === "connected") {
       // The close handler does the rest, as for a drop: fail pending requests,
       // report `disconnected`, schedule the new socket.
@@ -797,13 +829,16 @@ export class RustPlusClient extends EventEmitter {
   // One rule decides that the line is dead: a request (the probe or a real
   // one) was written with `ws.send` and no data frame at all has arrived in
   // the `timeoutMs` since. Any frame counts, not only that request's answer.
-  // The probe exists only to have something written when the server is quiet:
-  // it is sent after `idleMs` with no frame, and only when no request is
-  // awaiting its reply and none is queued in the rate-limit bucket (that
-  // request is the probe then). The deadline is armed at the write, never at
-  // enqueue, so a request held back by our own rate limiter is not mistaken
-  // for a dead line. The per-request timeout is separate and unchanged: it
-  // rejects that one request.
+  // After `idleMs` with no frame, something must be awaiting an answer: a
+  // request still awaiting its reply is the probe (the deadline is armed from
+  // then, since a frame after its write disarmed the first one), otherwise a
+  // `getTime` is sent, unless a request is queued in the rate-limit bucket
+  // (its write will arm the deadline). The deadline is armed at a write, never
+  // at enqueue, so a request held back by our own rate limiter is not
+  // mistaken for a dead line. So a dead line is noticed within `idleMs +
+  // timeoutMs` (about 30 s) of the last frame, whatever the traffic. The
+  // per-request timeout is separate and unchanged: it rejects that one
+  // request.
 
   /** (Re)start the silence timer; the probe goes out if it runs out. */
   private armIdle(): void {
@@ -831,21 +866,36 @@ export class RustPlusClient extends EventEmitter {
 
   /** A request was written to the socket: arm the deadline if none is armed. */
   private noteWrite(): void {
-    if (!this.heartbeat || this.deadlineTimer || this.state !== "connected" || !this.ws) return;
-    const ws = this.ws;
-    this.deadlineTimer = setTimeout(() => this.onDeadline(ws), this.heartbeat.timeoutMs);
-    if (typeof this.deadlineTimer === "object" && this.deadlineTimer.unref) {
-      this.deadlineTimer.unref();
-    }
+    if (!this.deadlineTimer) this.armDeadline();
   }
 
-  /** The server has been silent for `idleMs`: probe it, unless a request already is the probe. */
+  /** Give the server `timeoutMs` from now to send some frame. */
+  private armDeadline(): void {
+    if (!this.heartbeat || !this.connected || !this.ws) return;
+    const ws = this.ws;
+    const timer: ReturnType<typeof setTimeout> = setTimeout(
+      () => this.onDeadline(ws, timer),
+      this.heartbeat.timeoutMs,
+    );
+    if (typeof timer === "object" && timer.unref) timer.unref();
+    this.deadlineTimer = timer;
+  }
+
+  /** The server has been silent for `idleMs`: give it something to answer. */
   private onIdle(): void {
     this.idleTimer = null;
-    if (this.state !== "connected" || !this.ws) return;
+    if (!this.connected || !this.ws) return;
     // Check again later whatever happens; a frame restarts this sooner.
     this.armIdle();
-    if (this.deadlineTimer || this.pending.size > 0 || this.bucket.pending > 0) return;
+    if (this.deadlineTimer) return;
+    if (this.pending.size > 0) {
+      // A request is still awaiting its reply, and a frame since its write
+      // disarmed the deadline: it is the probe, so the 10 s start now.
+      this.armDeadline();
+      return;
+    }
+    // A request queued in the bucket arms the deadline when it is written.
+    if (this.bucket.pending > 0) return;
     // `getTime` is the cheapest request (cost 1) and needs no entity. Its
     // answer, or its failure, matters only as a frame; a dead line is the
     // deadline's to report.
@@ -853,13 +903,16 @@ export class RustPlusClient extends EventEmitter {
   }
 
   /**
-   * `timeoutMs` after a write with no frame since. Re-check after
-   * `setImmediate`, so a frame already read from the socket but not yet
-   * handled still counts, and only then drop the line.
+   * `timeoutMs` after a write (or an idle check) with no frame since.
+   * Re-check after `setImmediate`, so a frame already read from the socket but
+   * not yet handled still counts, and only then drop the line. The re-check
+   * also gives way when this deadline was disarmed or replaced in between, or
+   * the socket is already being dropped (a {@link reconnectNow}).
    */
-  private onDeadline(ws: WebSocket): void {
+  private onDeadline(ws: WebSocket, timer: ReturnType<typeof setTimeout>): void {
     const frames = this.framesReceived;
     const check = setImmediate(() => {
+      if (this.deadlineTimer !== timer || this.forcedClose !== null) return;
       if (this.ws !== ws || this.state !== "connected" || this.framesReceived !== frames) return;
       this.deadlineTimer = null;
       this.heartbeatKills += 1;
@@ -998,7 +1051,7 @@ export class RustPlusClient extends EventEmitter {
   ): Promise<rustplus.AppResponse> {
     await this.bucket.acquire(this.costs[costKind] ?? this.costs.default);
 
-    if (this.state !== "connected" || !this.ws) {
+    if (!this.connected || !this.ws) {
       throw new ConnectionError("not connected");
     }
 

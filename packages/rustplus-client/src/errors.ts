@@ -68,6 +68,13 @@ export class AuthError extends RustPlusError {
 export class RateLimitError extends RustPlusError {}
 
 /**
+ * The client was built with options it cannot work with (for example a
+ * connection check whose timings are not positive numbers). A programming
+ * error in the host, raised by the constructor.
+ */
+export class ConfigError extends RustPlusError {}
+
+/**
  * The WebSocket transport failed: connect refused, socket closed mid-request,
  * request timed out, or the client was disconnected while a request was
  * pending.

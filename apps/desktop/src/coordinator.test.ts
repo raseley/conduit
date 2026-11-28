@@ -661,11 +661,12 @@ describe("Coordinator bringOnline runs once", () => {
 // After a sleep every connection is suspect; the coordinator has them all
 // reconnected at once instead of waiting for each to notice.
 describe("Coordinator wake from sleep", () => {
-  it("hands the wake, with when the sleep began, to bot-core", async () => {
-    const { coordinator, core } = makeCoordinator();
+  it("hands the wake, with when the sleep began on its clock, to bot-core", async () => {
+    const { coordinator, core } = makeCoordinator({ now: 1_700_000_000_000 });
     await coordinator.start();
 
-    coordinator.onResume({ suspendedAt: 1_700_000_000_000 });
+    coordinator.onSuspend();
+    coordinator.onResume();
 
     expect(core.resumeFromSleep).toHaveBeenCalledTimes(1);
     expect(core.resumeFromSleep).toHaveBeenCalledWith({ suspendedAt: 1_700_000_000_000 });
@@ -675,9 +676,20 @@ describe("Coordinator wake from sleep", () => {
     const { coordinator, core } = makeCoordinator();
     await coordinator.start();
 
-    coordinator.onResume({});
+    coordinator.onResume();
 
     expect(core.resumeFromSleep).toHaveBeenCalledWith({});
+  });
+
+  it("uses each suspend time once: a second wake without a new suspend has none", async () => {
+    const { coordinator, core } = makeCoordinator({ now: 1_700_000_000_000 });
+    await coordinator.start();
+
+    coordinator.onSuspend();
+    coordinator.onResume();
+    coordinator.onResume();
+
+    expect(core.resumeFromSleep.mock.calls).toEqual([[{ suspendedAt: 1_700_000_000_000 }], [{}]]);
   });
 
   it("logs a failed reconnect instead of throwing into the power event", async () => {
@@ -694,7 +706,7 @@ describe("Coordinator wake from sleep", () => {
       throw new Error("boom");
     });
 
-    expect(() => coordinator.onResume({})).not.toThrow();
+    expect(() => coordinator.onResume()).not.toThrow();
     expect(warnings).toContain("coordinator: reconnect on resume failed");
   });
 });

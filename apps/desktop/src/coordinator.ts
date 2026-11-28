@@ -12,7 +12,8 @@
  *  - it schedules the credential-refresh check (bot-core saves the result);
  *  - it mirrors the start-on-login preference into the OS login item, at startup
  *    and whenever bot-core reports it changed (the Setup hub toggle);
- *  - on wake from sleep (`onResume`) it has bot-core reconnect every server;
+ *  - it follows the PC's sleep (`onSuspend`/`onResume`) and on wake has
+ *    bot-core reconnect every server;
  *  - it tracks per-source health so the tray can render a {@link StatusSnapshot}.
  *
  * This module imports NO `electron`/`discord.js`/`fcm` IO directly beyond the
@@ -124,6 +125,8 @@ export class Coordinator {
 
   private readonly statusListeners = new Set<StatusListener>();
   private started = false;
+  /** When the PC last went to sleep (this clock), until it wakes. */
+  private suspendedAt?: number;
 
   /**
    * Tail of the lifecycle queue. A `bringOnline` run, a `stop()` and a
@@ -361,17 +364,29 @@ export class Coordinator {
   }
 
   /**
-   * The PC woke from sleep (`main.ts` relays Electron's `powerMonitor`
-   * `resume`, with when the `suspend` came if it saw one). Every connection
-   * is suspect after a sleep, so reconnect them all now rather than wait for
-   * each to notice its line is dead: bot-core reconnects every game server and
-   * restarts their grace periods from the wake. This is also where the push
-   * listener's reconnect belongs. Discord needs nothing: discord.js reconnects
-   * its own gateway.
+   * The PC is going to sleep (`main.ts` relays Electron's `powerMonitor`
+   * `suspend`): note when, for the wake.
    */
-  onResume(info: { suspendedAt?: number }): void {
+  onSuspend(): void {
+    this.suspendedAt = this.now();
+    this.log.info({ suspendedAt: this.suspendedAt }, "coordinator: system suspending");
+  }
+
+  /**
+   * The PC woke from sleep (`main.ts` relays `powerMonitor` `resume`). Every
+   * connection is suspect after a sleep, so reconnect them all now rather than
+   * wait for each to notice its line is dead: bot-core reconnects every game
+   * server and restarts their grace periods from the wake, told when the sleep
+   * began if {@link onSuspend} saw it. This is also where the push listener's
+   * reconnect belongs. Discord needs nothing: discord.js reconnects its own
+   * gateway.
+   */
+  onResume(): void {
+    const suspendedAt = this.suspendedAt;
+    this.suspendedAt = undefined;
+    this.log.info({ suspendedAt }, "coordinator: system resumed");
     try {
-      this.core.resumeFromSleep(info);
+      this.core.resumeFromSleep(suspendedAt === undefined ? {} : { suspendedAt });
     } catch (err) {
       this.log.warn({ err }, "coordinator: reconnect on resume failed");
     }

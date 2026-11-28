@@ -18,6 +18,7 @@ import type WebSocket from "ws";
 import {
   AuthError,
   CameraUnavailableError,
+  ConfigError,
   ConnectionError,
   EntityNotFoundError,
   ProtocolError,
@@ -65,6 +66,12 @@ class FakeSocket extends EventEmitter {
   terminateCalls = 0;
   /** Set once {@link open} has run: `terminate()` then behaves as on an open `ws`. */
   isOpen = false;
+  /**
+   * When true, `terminate()` on an open socket emits nothing yet, as a real
+   * `ws` closes a destroyed socket a little later; the test then calls
+   * {@link drop}.
+   */
+  deferTerminateClose = false;
 
   constructor(
     readonly url: string,
@@ -82,6 +89,8 @@ class FakeSocket extends EventEmitter {
     this.terminateCalls += 1;
     if (!this.isOpen) {
       this.emit("error", new Error("WebSocket was closed before the connection was established"));
+    } else if (this.deferTerminateClose) {
+      return;
     }
     this.emit("close", 1006, Buffer.from(""));
   }
@@ -2412,46 +2421,141 @@ describe("RustPlusClient — connection check", () => {
     expect(probes(h.socket())).toHaveLength(1);
   });
 
-  it("sends no probe while requests wait in the rate-limit bucket", async () => {
-    // One token, refilled every 100 s.
-    const h = await checked({ rateLimit: { capacity: 1, refillPerSecond: 0.01 } });
-    const first = h.client.getInfo();
-    await flush();
-    h.socket().deliver(infoResponse(h.socket().lastRequest.seq));
-    await first;
-    const queued = h.client.getInfo();
-    await flush();
-    expect(h.socket().sent).toHaveLength(1);
-
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(h.socket().sent).toHaveLength(1);
-    expect(probes(h.socket())).toEqual([]);
-    h.socket().deliver(broadcast());
-    void queued.catch(() => {});
-  });
-
-  it("arms the deadline when a request is written, never while it waits in the bucket", async () => {
-    const h = await checked({ rateLimit: { capacity: 1, refillPerSecond: 0.01 } });
+  /**
+   * A bucket the first getInfo empties, so a second one waits 25 s for its
+   * write (5 tokens at 0.2/s). A probe queued behind it would be written 5 s
+   * after it, at 30 s: what these tests rule out.
+   */
+  async function bucketHoldingASecondRequest() {
+    const h = await checked({
+      rateLimit: { capacity: 5, refillPerSecond: 0.2 },
+      requestCosts: { getInfo: 5 },
+    });
     const first = h.client.getInfo();
     await flush();
     h.socket().deliver(infoResponse(h.socket().lastRequest.seq));
     await first;
     const queued = rejection(h.client.getInfo());
+    await flush();
+    expect(h.socket().sent).toHaveLength(1);
+    return { ...h, queued };
+  }
 
-    // Held back by our own limiter for 100 s: not a dead line.
-    await vi.advanceTimersByTimeAsync(99_999);
+  it("sends no probe while requests wait in the rate-limit bucket", async () => {
+    const h = await bucketHoldingASecondRequest();
+
+    // The silence passes 20 s while the second request waits in the bucket.
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(h.socket().sent).toHaveLength(2);
+    h.socket().deliver(infoResponse(h.socket().lastRequest.seq));
+    await h.queued;
+
+    // Nothing was queued behind it: no getTime before the next silence ends.
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(h.socket().sent.map((r) => (r.getTime ? "getTime" : "getInfo"))).toEqual([
+      "getInfo",
+      "getInfo",
+    ]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(probes(h.socket())).toHaveLength(1);
+  });
+
+  it("arms the deadline when a request is written, never while it waits in the bucket", async () => {
+    const h = await bucketHoldingASecondRequest();
+
+    // Held back by our own limiter for 25 s: not a dead line.
+    await vi.advanceTimersByTimeAsync(24_999);
     expect(h.socket().sent).toHaveLength(1);
     expect(h.socket().terminateCalls).toBe(0);
     await vi.advanceTimersByTimeAsync(1);
     expect(h.socket().sent).toHaveLength(2);
 
-    // Written now: dead if nothing comes back in 10 s.
+    // Written now: dead if nothing comes back in 10 s, with no probe added.
     await vi.advanceTimersByTimeAsync(9_999);
     expect(h.sockets[0]!.terminateCalls).toBe(0);
     await vi.advanceTimersByTimeAsync(1);
     await settle();
     expect(h.sockets[0]!.terminateCalls).toBe(1);
-    expect(await queued).toBeInstanceOf(ConnectionError);
+    expect(probes(h.sockets[0]!)).toEqual([]);
+    expect(await h.queued).toBeInstanceOf(ConnectionError);
+  });
+
+  it("lets a request still awaiting its reply be the probe: killed idleMs + timeoutMs after the last frame", async () => {
+    const h = await checked();
+    const pending = rejection(h.client.getInfo());
+    await flush();
+    // A frame after the write disarms its deadline; then the line dies.
+    await vi.advanceTimersByTimeAsync(1_000);
+    h.socket().deliver(broadcast());
+
+    // 20 s of silence: the unanswered request is the probe, no getTime is sent.
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(probes(h.socket())).toEqual([]);
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(h.socket().terminateCalls).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    expect(h.sockets[0]!.terminateCalls).toBe(1);
+    expect(await pending).toBeInstanceOf(ConnectionError);
+  });
+
+  it("counts an undecodable frame as life, and reports it in frameReceived", async () => {
+    const h = await checked();
+    collectErrors(h.client);
+    const frames: number[] = [];
+    h.client.on("frameReceived", ({ at }) => frames.push(at));
+    void rejection(h.client.getInfo());
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    // Field 1, length-delimited, claims 5 bytes but only 1 follows.
+    h.socket().deliverRaw(Buffer.from([0x0a, 0x05, 0x01]));
+
+    expect(frames).toHaveLength(1);
+    // Its deadline (due at 10 s) was disarmed: the next is armed at the idle check.
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.socket().terminateCalls).toBe(0);
+    expect(h.sockets).toHaveLength(1);
+  });
+
+  it("leaves no timer and sends no probe after disconnect()", async () => {
+    const h = await checked();
+    void rejection(h.client.getInfo()); // arms the deadline
+    await flush();
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    await h.client.disconnect();
+    // Past disconnect()'s own 1 s safety net.
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(h.socket().sent).toHaveLength(1);
+    expect(h.socket().terminateCalls).toBe(0);
+  });
+
+  it("leaves no timer and sends no probe after the socket closes", async () => {
+    const h = await checked({ reconnect: { enabled: false } });
+    void rejection(h.client.getInfo());
+    await flush();
+
+    h.socket().drop();
+
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(h.socket().sent).toHaveLength(1);
+    expect(h.socket().terminateCalls).toBe(0);
+  });
+
+  it("rejects timings that are not positive numbers with a ConfigError", () => {
+    for (const heartbeat of [
+      { idleMs: 0, timeoutMs: 10_000 },
+      { idleMs: 20_000, timeoutMs: -1 },
+      { idleMs: Number.NaN, timeoutMs: 10_000 },
+      { idleMs: 20_000, timeoutMs: Number.POSITIVE_INFINITY },
+    ]) {
+      expect(() => makeHarness({ heartbeat })).toThrow(ConfigError);
+    }
+    expect(() => makeHarness({ heartbeat: { idleMs: 1, timeoutMs: 1 } })).not.toThrow();
   });
 
   it("counts 10 s from the first unanswered write; later writes do not push it back", async () => {
@@ -2524,6 +2628,35 @@ describe("RustPlusClient — connection check", () => {
       expect(h.socket().terminateCalls).toBe(0);
       immediate.run();
       expect(h.sockets[0]!.terminateCalls).toBe(1);
+    });
+
+    it("gives way to a reconnectNow that came in between", async () => {
+      const h = await checked();
+      h.socket().deferTerminateClose = true;
+      const immediate = holdImmediate();
+      void rejection(h.client.getInfo());
+      const drops: string[] = [];
+      h.client.on("disconnected", (d) => drops.push(d.reason));
+      const scheduled: number[] = [];
+      h.client.on("reconnecting", (r) => scheduled.push(r.delayMs));
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      h.client.reconnectNow("resume");
+      immediate.run();
+
+      // One terminate, the resume's reason, and an immediate redial.
+      expect(h.sockets[0]!.terminateCalls).toBe(1);
+      h.sockets[0]!.drop();
+      expect(drops).toEqual(["resume"]);
+      expect(scheduled).toEqual([0]);
+      await flush();
+      expect(h.sockets).toHaveLength(2);
+      // Not counted as a kill: the next silent line is the first, redialled at once.
+      expect(h.client.killsSinceLastFrame).toBe(0);
+      h.socket().open();
+      await vi.advanceTimersByTimeAsync(30_000);
+      await settle();
+      expect(scheduled).toEqual([0, 0]);
     });
 
     it("counts a frame read before the re-check ran", async () => {
@@ -2619,6 +2752,18 @@ describe("RustPlusClient — connection check", () => {
       expect(scheduled).toEqual([0]);
       expect(h.sockets).toHaveLength(4);
     });
+
+    it("counts kills since the last frame in killsSinceLastFrame", async () => {
+      const h = await checked();
+      expect(h.client.killsSinceLastFrame).toBe(0);
+      await silentUntilKilled(h);
+      expect(h.client.killsSinceLastFrame).toBe(1);
+      h.socket().open();
+      // Opening proves nothing; only a frame does.
+      expect(h.client.killsSinceLastFrame).toBe(1);
+      h.socket().deliver(broadcast());
+      expect(h.client.killsSinceLastFrame).toBe(0);
+    });
   });
 });
 
@@ -2713,6 +2858,59 @@ describe("RustPlusClient — reconnectNow", () => {
     await flush();
     expect(h.client.connected).toBe(true);
     expect(h.socket().lastRequest.entityId).toBe(7);
+  });
+
+  it("is not connected from the moment it terminates, before the close arrives", async () => {
+    const h = await makeConnected();
+    h.socket().deferTerminateClose = true;
+
+    h.client.reconnectNow("resume");
+
+    expect(h.client.connected).toBe(false);
+    expect(await rejection(h.client.getInfo())).toBeInstanceOf(ConnectionError);
+    // A second call while the close is still to come terminates nothing more.
+    h.client.reconnectNow("resume");
+    expect(h.sockets[0]!.terminateCalls).toBe(1);
+    h.sockets[0]!.drop();
+    await flush();
+    expect(h.sockets).toHaveLength(2);
+  });
+
+  it("waiting out an auth retry: dials now", async () => {
+    const h = makeHarness({
+      ip: undefined,
+      port: undefined,
+      companion: { serverId: "srv", getAuthToken: () => "TOKEN" },
+    });
+    collectErrors(h.client);
+    void rejection(h.client.connect());
+    h.socket().refuseHandshake(403); // the next try waits 5 s
+
+    h.client.reconnectNow("resume");
+
+    expect(h.sockets).toHaveLength(2);
+    h.socket().open();
+    expect(h.client.connected).toBe(true);
+    // The cancelled wait dials nothing more.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.sockets).toHaveLength(2);
+  });
+
+  it("with reconnection disabled: closes a connected socket as a drop would, and stays closed", async () => {
+    const h = await makeConnected({ reconnect: { enabled: false } });
+    const drops: string[] = [];
+    h.client.on("disconnected", (d) => drops.push(d.reason));
+
+    h.client.reconnectNow("resume");
+
+    expect(h.socket().terminateCalls).toBe(1);
+    expect(drops).toEqual(["resume"]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.sockets).toHaveLength(1);
+    expect(h.client.connected).toBe(false);
+    // Given up now: a further call does nothing.
+    h.client.reconnectNow("resume");
+    expect(h.sockets).toHaveLength(1);
   });
 
   it("never connected: does nothing", async () => {

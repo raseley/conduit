@@ -56,6 +56,7 @@ export type { TokenBucketConfig, RequestCostKind } from "./rate-limiter.js";
 export {
   RustPlusError,
   AuthError,
+  ConfigError,
   RateLimitError,
   ConnectionError,
   EntityNotFoundError,

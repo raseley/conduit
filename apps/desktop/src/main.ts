@@ -144,8 +144,6 @@ export class DesktopApp {
   private pairingArmed = false;
   /** Detaches the in-flight pairing wait (set while armed, cleared on settle). */
   private cancelPairingWait?: () => void;
-  /** When the PC last went to sleep (`powerMonitor` `suspend`), until it wakes. */
-  private suspendedAt?: number;
 
   private readonly dataDir: string;
   /** Live Discord checks for the wizard (token → application, invite → servers). */
@@ -238,21 +236,13 @@ export class DesktopApp {
   }
 
   /**
-   * Follow the PC's sleep: note when it goes to sleep, and on waking hand that
-   * time to the coordinator, which reconnects everything at once. Called once
-   * the app is ready (`powerMonitor` cannot be used before).
+   * Hand the PC's sleep and wake to the coordinator, which reconnects
+   * everything at once on waking. Called once the app is ready
+   * (`powerMonitor` cannot be used before).
    */
   watchSleep(): void {
-    powerMonitor.on("suspend", () => {
-      this.suspendedAt = Date.now();
-      this.log.info?.({}, "power: suspend");
-    });
-    powerMonitor.on("resume", () => {
-      const suspendedAt = this.suspendedAt;
-      this.suspendedAt = undefined;
-      this.log.info?.({ suspendedAt }, "power: resume");
-      this.coordinator.onResume(suspendedAt === undefined ? {} : { suspendedAt });
-    });
+    powerMonitor.on("suspend", () => this.coordinator.onSuspend());
+    powerMonitor.on("resume", () => this.coordinator.onResume());
   }
 
   /**

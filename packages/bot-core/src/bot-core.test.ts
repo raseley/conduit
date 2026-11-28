@@ -10,7 +10,12 @@
 
 import { EventEmitter } from "node:events";
 
-import { AuthError, ConnectionError, EntityNotFoundError } from "@conduit/rustplus-client";
+import {
+  AuthError,
+  ConnectionError,
+  EntityNotFoundError,
+  RustPlusClient,
+} from "@conduit/rustplus-client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -296,12 +301,17 @@ function setup(
     offlineGraceMs?: number;
     /** Use bot-core's default timers (`setTimeout`), for tests on `vi.useFakeTimers()`. */
     defaultTimers?: boolean;
+    /** bot-core's clock; defaults to the fixed {@link CLOCK_NOW}. */
+    now?: () => number;
+    /** Build each client instead of a {@link FakeClient} (e.g. a real one over fake sockets). */
+    makeClient?: (options: ClientOptions) => unknown;
   } = {},
 ) {
   const store = new InMemoryStateStore(seed);
   const fcm = new FakeFcm();
   const clients: FakeClient[] = [];
   const clientFactory = vi.fn((options: ClientOptions) => {
+    if (opts.makeClient) return opts.makeClient(options) as never;
     const client = new FakeClient(options);
     clients.push(client);
     return client as never;
@@ -315,7 +325,7 @@ function setup(
     pairingTimeoutMs: 50,
     pushover: opts.pushover,
     offlineGraceMs: opts.offlineGraceMs,
-    now: () => CLOCK_NOW,
+    now: opts.now ?? (() => CLOCK_NOW),
   });
   /** The most recently created client for a server (by its connection token). */
   const clientFor = (serverId: string): FakeClient => {
@@ -3119,6 +3129,198 @@ describe("BotCore resumeFromSleep", () => {
 
     expect(h.core.getServerStatus("b")).toEqual({ status: "connected" });
     expect(h.statuses).toHaveLength(before);
+  });
+
+  it("one client failing to reconnect does not stop the rest of the resume", async () => {
+    const h = await twoServers();
+    h.clientFor("b").emit("disconnected", { code: 1006, reason: "" });
+    h.clientFor("a").reconnectNow.mockImplementation(() => {
+      throw new Error("boom");
+    });
+    const gracesBefore = h.timers.armedDelays.filter((ms) => ms === SERVER_OFFLINE_GRACE_MS);
+
+    h.core.resumeFromSleep({});
+
+    expect(h.clientFor("b").reconnectNow).toHaveBeenCalledWith("resume");
+    expect(h.logger.warned("reconnect on resume failed")).toBe(true);
+    // b's grace was still restarted, and the wake still reported.
+    expect(h.timers.armedDelays.filter((ms) => ms === SERVER_OFFLINE_GRACE_MS)).toHaveLength(
+      gracesBefore.length + 1,
+    );
+    expect(h.resumed).toEqual([{ resumedAt: CLOCK_NOW }]);
+  });
+
+  it("re-reads every entity once the client is back, so panels are refreshed", async () => {
+    const h = setup({ servers: [makeServer("a")], entities: [makeEntity("a", 1)] });
+    await h.core.start();
+    await h.core.connectServer("a");
+    const client = h.clientFor("a");
+    // A client that really reconnects: the drop, then the socket back.
+    client.reconnectNow.mockImplementation(() => void client.simulateAutoReconnect());
+    const refreshed: number[] = [];
+    h.core.on("entityRefreshed", (e) => refreshed.push(e.entityId));
+
+    h.core.resumeFromSleep({});
+    await flushMicrotasks();
+
+    expect(refreshed).toEqual([1]);
+    expect(h.core.getServerStatus("a").status).toBe("connected");
+  });
+
+  it("a grace timer that fires on waking, before the resume, restarts instead of going offline", async () => {
+    let clock = CLOCK_NOW;
+    const h = setup({ servers: [makeServer("a")] }, { now: () => clock });
+    await h.core.start();
+    await h.core.connectServer("a");
+    h.clientFor("a").emit("disconnected", { code: 1006, reason: "" });
+
+    // Three hours asleep; the grace timer fires as the PC wakes.
+    clock += 3 * 60 * 60 * 1000;
+    h.timers.fire(SERVER_OFFLINE_GRACE_MS);
+
+    expect(h.core.getServerStatus("a").status).toBe("reconnecting");
+    expect(h.logger.logged("info", "grace period slept through: restarting it from now")).toEqual([
+      { serverId: "a", elapsedMs: 3 * 60 * 60 * 1000, graceMs: SERVER_OFFLINE_GRACE_MS },
+    ]);
+    // A full grace period after the wake, it is offline.
+    clock += SERVER_OFFLINE_GRACE_MS;
+    h.timers.fire(SERVER_OFFLINE_GRACE_MS);
+    expect(h.core.getServerStatus("a")).toEqual({ status: "offline", lastSeenAt: CLOCK_NOW });
+  });
+
+  it("an awake grace timer, a little late, still reports offline", async () => {
+    let clock = CLOCK_NOW;
+    const h = setup({ servers: [makeServer("a")] }, { now: () => clock });
+    await h.core.start();
+    await h.core.connectServer("a");
+    h.clientFor("a").emit("disconnected", { code: 1006, reason: "" });
+
+    clock += SERVER_OFFLINE_GRACE_MS + 2_000;
+    h.timers.fire(SERVER_OFFLINE_GRACE_MS);
+
+    expect(h.core.getServerStatus("a").status).toBe("offline");
+  });
+});
+
+// ── proof of life after a silent drop ────────────────────────────────────────
+
+/**
+ * A server that accepts the socket and then never answers looks connected at
+ * every redial. After the client drops a silent line, bot-core reports the
+ * server back only on its first frame, so such a server goes offline once.
+ * These run the real client over fake sockets that open by themselves.
+ */
+describe("BotCore after a silent drop (real client, fake sockets)", () => {
+  type StatusEvent = BotCoreEventMap["serverStatusChanged"][0];
+
+  /** A socket that opens as soon as the client has wired it, and says nothing. */
+  class SilentSocket extends EventEmitter {
+    binaryType = "nodebuffer";
+    open = false;
+    constructor() {
+      super();
+      queueMicrotask(() => {
+        this.open = true;
+        this.emit("open");
+      });
+    }
+    send(_bytes: Uint8Array, cb?: (err?: Error) => void): void {
+      cb?.();
+    }
+    close(): void {
+      this.emit("close", 1000, Buffer.from(""));
+    }
+    terminate(): void {
+      this.emit("close", 1006, Buffer.from(""));
+    }
+    /** An empty broadcast: field 2, zero length. Any frame proves the server is there. */
+    answer(): void {
+      this.emit("message", Buffer.from([0x12, 0x00]));
+    }
+  }
+
+  async function silentServer() {
+    vi.useFakeTimers();
+    const sockets: SilentSocket[] = [];
+    const h = setup(
+      { servers: [makeServer("a")] },
+      {
+        defaultTimers: true,
+        makeClient: (options) =>
+          new RustPlusClient({
+            ...options,
+            // Default heartbeat (20 s / 10 s); no jitter, so the backoff is exact.
+            reconnect: { jitter: 0 },
+            webSocketFactory: () => {
+              const socket = new SilentSocket();
+              sockets.push(socket);
+              return socket as never;
+            },
+          }),
+      },
+    );
+    const events: StatusEvent[] = [];
+    h.core.on("serverStatusChanged", (e) => events.push(e));
+    await h.core.start();
+    const connecting = h.core.connectServer("a");
+    await vi.advanceTimersByTimeAsync(0);
+    await connecting;
+    return { ...h, sockets, statuses: () => events.map((e) => e.status) };
+  }
+
+  it("goes offline once after the grace period, without flapping", async () => {
+    const h = await silentServer();
+    expect(h.statuses()).toEqual(["connected"]);
+
+    // Dropped at 30 s (probe at 20 s, unanswered for 10 s); every redial opens
+    // and stays silent.
+    await vi.advanceTimersByTimeAsync(30_000 + 100);
+    expect(h.sockets.length).toBeGreaterThan(1);
+    expect(h.core.getServerStatus("a").status).toBe("reconnecting");
+
+    await vi.advanceTimersByTimeAsync(SERVER_OFFLINE_GRACE_MS);
+    expect(h.core.getServerStatus("a").status).toBe("offline");
+
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(h.sockets.length).toBeGreaterThan(3);
+    expect(h.statuses()).toEqual(["connected", "reconnecting", "offline"]);
+    await h.core.stop();
+  });
+
+  it("is connected again on the first frame from the new socket", async () => {
+    const h = await silentServer();
+    await vi.advanceTimersByTimeAsync(30_000 + 100);
+    expect(h.sockets).toHaveLength(2);
+    // Open, but not yet proven.
+    expect(h.core.isServerConnected("a")).toBe(true);
+    expect(h.core.getServerStatus("a").status).toBe("reconnecting");
+
+    h.sockets[1]!.answer();
+
+    expect(h.core.getServerStatus("a")).toEqual({ status: "connected" });
+    expect(h.statuses()).toEqual(["connected", "reconnecting", "connected"]);
+    expect(h.logger.logged("info", "rust+ server answered after a silent drop")).toEqual([
+      { serverId: "a" },
+    ]);
+    // The grace timer is gone: its due time (60 s after the drop at 30 s)
+    // passes without an offline while the server keeps talking.
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(15_000);
+      h.sockets[1]!.answer();
+    }
+    expect(h.sockets).toHaveLength(2);
+    expect(h.statuses()).toEqual(["connected", "reconnecting", "connected"]);
+    await h.core.stop();
+  });
+
+  it("an ordinary drop is connected again as soon as the socket opens", async () => {
+    const h = await silentServer();
+    h.sockets[0]!.emit("close", 1006, Buffer.from(""));
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(h.sockets).toHaveLength(2);
+    expect(h.statuses()).toEqual(["connected", "reconnecting", "connected"]);
+    await h.core.stop();
   });
 });
 

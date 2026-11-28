@@ -186,6 +186,14 @@ export interface BotCoreOptions {
 export const SERVER_OFFLINE_GRACE_MS = 60_000;
 
 /**
+ * How much longer than the grace period may pass on the wall clock before a
+ * grace timer that fires is taken to have slept through it. An awake timer
+ * fires within milliseconds of its due time, so ten extra seconds means the PC
+ * was asleep, and the server's reconnect has not had its chance yet.
+ */
+const GRACE_SLEEP_SLACK_MS = 10_000;
+
+/**
  * A paired server's connection, as adapters show it:
  * - `connected`: the connection is live.
  * - `reconnecting`: it dropped and the client is reconnecting, within the grace
@@ -387,6 +395,13 @@ interface ManagedClient {
   seeded: boolean;
   /** Set by a disconnect: the next `connected` must re-request {@link interest}. */
   needsResync: boolean;
+  /**
+   * Set when the socket opened after the client dropped a silent line
+   * (heartbeat timeout): the server is reported connected only on its first
+   * frame, so one that accepts the socket and never answers goes `offline`
+   * once, after the grace period, rather than flapping.
+   */
+  awaitingFrame: boolean;
   /** The re-subscription pass in flight, shared by overlapping triggers. */
   resync: Promise<void> | null;
 }
@@ -482,8 +497,14 @@ export class BotCore extends EventEmitter {
   /** Armed switch auto-revert timers, keyed `${serverId}:${entityId}`. */
   private readonly autoTimers = new Map<string, unknown>();
 
-  /** Each server's connection status, and its grace timer while reconnecting. */
-  private readonly connection = new Map<string, ServerStatus & { graceTimer?: unknown }>();
+  /**
+   * Each server's connection status, and while reconnecting its grace timer
+   * and when that was armed (bot-core's clock).
+   */
+  private readonly connection = new Map<
+    string,
+    ServerStatus & { graceTimer?: unknown; graceArmedAt?: number }
+  >();
   private readonly offlineGraceMs: number;
   private readonly now: () => number;
 
@@ -746,14 +767,19 @@ export class BotCore extends EventEmitter {
       },
       "system resumed: reconnecting every server",
     );
-    for (const managed of this.clients.values()) managed.client.reconnectNow("resume");
+    for (const managed of this.clients.values()) {
+      // One client failing must not cost the others their reconnect, nor the
+      // graces their restart.
+      try {
+        managed.client.reconnectNow("resume");
+      } catch (err) {
+        this.log.warn({ err, serverId: managed.server.id }, "reconnect on resume failed");
+      }
+    }
     for (const [serverId, entry] of this.connection) {
       if (entry.status !== "reconnecting") continue;
       if (entry.graceTimer !== undefined) this.timers.clearTimer(entry.graceTimer);
-      entry.graceTimer = this.timers.setTimer(
-        () => this.markOffline(serverId),
-        this.offlineGraceMs,
-      );
+      Object.assign(entry, this.armGrace(serverId));
     }
     this.emitEvent("systemResumed", {
       ...(info.suspendedAt !== undefined ? { suspendedAt: info.suspendedAt } : {}),
@@ -822,8 +848,11 @@ export class BotCore extends EventEmitter {
     const entry = this.connection.get(serverId);
     if (entry?.status !== "connected") return;
     const lastSeenAt = this.now();
-    const graceTimer = this.timers.setTimer(() => this.markOffline(serverId), this.offlineGraceMs);
-    this.connection.set(serverId, { status: "reconnecting", lastSeenAt, graceTimer });
+    this.connection.set(serverId, {
+      status: "reconnecting",
+      lastSeenAt,
+      ...this.armGrace(serverId),
+    });
     this.log.info({ serverId, graceMs: this.offlineGraceMs, reason }, "server reconnecting");
     this.emitEvent("serverStatusChanged", {
       serverId,
@@ -832,6 +861,39 @@ export class BotCore extends EventEmitter {
       lastSeenAt,
       ...(reason !== undefined ? { reason } : {}),
     });
+  }
+
+  /** Start a grace period for a reconnecting server, from now. */
+  private armGrace(serverId: string): { graceTimer: unknown; graceArmedAt: number } {
+    const graceArmedAt = this.now();
+    const graceTimer = this.timers.setTimer(
+      () => this.onGraceElapsed(serverId, graceArmedAt),
+      this.offlineGraceMs,
+    );
+    return { graceTimer, graceArmedAt };
+  }
+
+  /**
+   * A grace timer fired. If the wall clock says far more than the grace period
+   * has passed, the PC slept through it: the timer can fire on waking before
+   * the host has reported the wake ({@link resumeFromSleep}), and the server
+   * has not had its chance to reconnect, so start a fresh grace period instead
+   * of reporting it `offline`. Whichever comes first at wake, the grace runs
+   * from the wake.
+   */
+  private onGraceElapsed(serverId: string, armedAt: number): void {
+    const entry = this.connection.get(serverId);
+    if (entry?.status !== "reconnecting") return;
+    const elapsedMs = this.now() - armedAt;
+    if (elapsedMs > this.offlineGraceMs + GRACE_SLEEP_SLACK_MS) {
+      this.log.info(
+        { serverId, elapsedMs, graceMs: this.offlineGraceMs },
+        "grace period slept through: restarting it from now",
+      );
+      Object.assign(entry, this.armGrace(serverId));
+      return;
+    }
+    this.markOffline(serverId);
   }
 
   /** The grace period passed without a reconnect: report `offline`. */
@@ -909,6 +971,7 @@ export class BotCore extends EventEmitter {
         interest: new Set<number>(),
         seeded: false,
         needsResync: false,
+        awaitingFrame: false,
         resync: null,
       };
       this.clients.set(serverId, managed);
@@ -2159,8 +2222,17 @@ export class BotCore extends EventEmitter {
       this.emitEvent("teamChat", { serverId: server.id, message });
     });
     client.on("connected", () => {
-      this.log.info({ serverId: server.id, route: client.route }, "rust+ connected");
-      this.markConnected(server.id);
+      // After the client dropped a silent line, an open socket proves nothing
+      // (that one opened too, then said nothing): stay `reconnecting`, its
+      // grace still running, until the server sends a frame. The re-requests
+      // below give it something to answer.
+      const awaitingFrame = client.killsSinceLastFrame > 0;
+      this.log.info(
+        { serverId: server.id, route: client.route, ...(awaitingFrame ? { awaitingFrame } : {}) },
+        "rust+ connected",
+      );
+      managed.awaitingFrame = awaitingFrame;
+      if (!awaitingFrame) this.markConnected(server.id);
       // Back after a drop (the client's automatic reconnect, or connectServer):
       // re-request every entity, which re-arms the auto-revert timers the
       // disconnect cleared and refreshes the panels. A first connect is left
@@ -2169,6 +2241,12 @@ export class BotCore extends EventEmitter {
         managed.needsResync = false;
         void this.resyncInterest(managed);
       }
+    });
+    client.on("frameReceived", () => {
+      if (!managed.awaitingFrame) return;
+      managed.awaitingFrame = false;
+      this.log.info({ serverId: server.id }, "rust+ server answered after a silent drop");
+      this.markConnected(server.id);
     });
     client.on("reconnecting", (info: { attempt: number; delayMs: number }) => {
       this.log.info(
@@ -2186,6 +2264,7 @@ export class BotCore extends EventEmitter {
       // the switch's state once the server is back.
       this.clearAutoTimersForServer(server.id);
       managed.needsResync = true;
+      managed.awaitingFrame = false;
       this.markDropped(server.id, info?.reason);
     });
     client.on("error", (err: Error) => {
