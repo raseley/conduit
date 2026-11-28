@@ -20,8 +20,9 @@
  *    token that Rust+ pushes are addressed to.
  *
  * Unlike push-receiver, which retried every failed request forever, each request
- * here has a 15 s deadline, a request with no response gets 3 attempts (1 s,
- * then 2 s apart), and every other failure is reported at once as a typed
+ * here has a 15 s deadline; a request with no response, or answered HTTP 429 or
+ * 503, gets 3 attempts (1 s, then 2 s apart, or longer if Google's
+ * `Retry-After` asks), and every other failure is reported at once as a typed
  * {@link ConnectionError}: the setup wizard is waiting on the answer. Response
  * bodies are never logged: they carry the tokens.
  */
@@ -30,7 +31,7 @@ import { randomBytes as nodeRandomBytes } from "node:crypto";
 
 import { ConnectionError } from "../errors.js";
 import { noopLogger, type Logger } from "../redact.js";
-import { checkIn } from "./checkin.js";
+import { checkIn, parseRetryAfter } from "./checkin.js";
 import type { HttpsRequest, HttpsRequestInit, HttpsResponse } from "./http.js";
 import { DEFAULT_IDENTITY, type PushIdentity, type RegistrationIdentity } from "./identity.js";
 import { defaultTimers, type TimerProvider } from "./timers.js";
@@ -64,6 +65,8 @@ export interface RegisterDeviceOptions {
   timers?: TimerProvider;
   /** Random source for the FID; defaults to `node:crypto`. */
   randomBytes?: (size: number) => Uint8Array;
+  /** Clock for an HTTP-date `Retry-After`; defaults to `Date.now`. */
+  now?: () => number;
   logger?: Logger;
   /** Cancels the registration at any point. */
   signal?: AbortSignal;
@@ -77,8 +80,9 @@ export const REGISTRATION_REQUEST_TIMEOUT_MS = 15_000;
 
 /**
  * The waits before the second and third attempt of a request that got no
- * response. Three attempts in all: enough to ride out a brief network blip
- * without leaving the wizard waiting long on a machine that is offline.
+ * response or an HTTP 429 or 503 (for those, at least the reply's
+ * `Retry-After`). Three attempts in all: enough to ride out a brief network
+ * blip without leaving the wizard waiting long on a machine that is offline.
  */
 export const NETWORK_RETRY_DELAYS_MS: readonly number[] = Object.freeze([1_000, 2_000]);
 
@@ -97,11 +101,17 @@ const FID_BYTES = 17;
 /**
  * Register a new push device with Google. Resolves with its credentials.
  *
+ * A request that gets no response, or an HTTP 429 or 503, is tried again, 3
+ * attempts in all: 1 s then 2 s apart, or after the reply's `Retry-After` when
+ * that is longer (capped at an hour). Each retry is logged at info.
+ *
  * Throws {@link ConnectionError}:
  * - `failure: "network"`: a request got no response in 3 attempts;
- * - `failure: "refused"`: Google answered but not usefully (a non-2xx, a reply
- *   without the expected token, or `register3` answering `Error=<CODE>` on all
- *   6 tries, which also sets `code`);
+ * - `failure: "refused"`: Google answered but not usefully (any other non-2xx,
+ *   a 429 or 503 on all 3 attempts, which then carries the last reply's
+ *   `retryAfterMs` if it had one, a reply without the expected token, or
+ *   `register3` answering `Error=<CODE>` on all 6 tries, which also sets
+ *   `code`);
  * - `failure: "credentials"`: the check-in was rejected (HTTP 400 or 401);
  * - no failure kind: the caller's signal aborted it, or a programming or
  *   configuration fault (the HTTPS seam's own kind-less rejection of a request
@@ -117,20 +127,20 @@ export async function registerDevice(options: RegisterDeviceOptions): Promise<Re
     checkinIdentity: options.identity ?? DEFAULT_IDENTITY,
     timers: options.timers ?? defaultTimers,
     randomBytes: options.randomBytes ?? ((size) => new Uint8Array(nodeRandomBytes(size))),
+    now: options.now ?? Date.now,
     log: options.logger ?? noopLogger,
     signal: options.signal,
   };
   ctx.log.info({ identity: ctx.checkinIdentity.name }, "fcm: registering a new push device");
 
-  const installationToken = await withNetworkRetry(ctx, "Firebase installation", () =>
-    createInstallation(ctx),
-  );
-  const device = await withNetworkRetry(ctx, "check-in", () =>
+  const installationToken = await withRetry(ctx, "Firebase installation", createInstallation);
+  const device = await withRetry(ctx, "check-in", (attemptCtx) =>
     checkIn({
-      httpsRequest: ctx.httpsRequest,
-      signal: ctx.signal,
-      identity: ctx.checkinIdentity,
-      timers: ctx.timers,
+      httpsRequest: attemptCtx.httpsRequest,
+      signal: attemptCtx.signal,
+      identity: attemptCtx.checkinIdentity,
+      timers: attemptCtx.timers,
+      now: attemptCtx.now,
     }),
   );
   const token = await requestFcmToken(ctx, device, installationToken);
@@ -149,6 +159,7 @@ interface Context {
   checkinIdentity: PushIdentity;
   timers: TimerProvider;
   randomBytes: (size: number) => Uint8Array;
+  now: () => number;
   log: Logger;
   signal?: AbortSignal;
 }
@@ -180,7 +191,7 @@ async function createInstallation(ctx: Context): Promise<string> {
     },
     body: new TextEncoder().encode(body),
   });
-  requireSuccess(response, "Firebase installation");
+  requireSuccess(ctx, response, "Firebase installation");
 
   let token: unknown;
   try {
@@ -262,10 +273,11 @@ async function requestFcmToken(
   };
 
   for (let retry = 0; ; retry++) {
-    const response = await withNetworkRetry(ctx, "register3", () =>
-      send(ctx, "register3", request),
-    );
-    requireSuccess(response, "register3");
+    const response = await withRetry(ctx, "register3", async (attemptCtx) => {
+      const answer = await send(attemptCtx, "register3", request);
+      requireSuccess(attemptCtx, answer, "register3");
+      return answer;
+    });
     const reply = parseRegister3Reply(decodeText(response.body));
     if (reply === undefined) {
       throw new ConnectionError("register3 reply was not understood", { failure: "refused" });
@@ -333,11 +345,18 @@ function encodeFormPart(text: string): string {
 
 // ── Shared ──────────────────────────────────────────────────────────────────
 
-/** Anything but a 2xx is a refusal; push-receiver's `request` accepted any 2xx. */
-function requireSuccess(response: HttpsResponse, step: string): void {
+/**
+ * Anything but a 2xx is a refusal; push-receiver's `request` accepted any 2xx.
+ * A 429 or 503 carries its parsed `Retry-After` for {@link withRetry}, read by
+ * check-in's parser so all three calls read it the same way.
+ */
+function requireSuccess(ctx: Context, response: HttpsResponse, step: string): void {
   if (response.status < 200 || response.status > 299) {
     throw new ConnectionError(`Google refused the ${step} (HTTP ${response.status})`, {
       failure: "refused",
+      retryAfterMs: OVERLOAD_STATUSES.has(response.status)
+        ? parseRetryAfter(response.headers["retry-after"], ctx.now())
+        : undefined,
     });
   }
 }
@@ -353,31 +372,65 @@ function decodeText(body: Uint8Array): string {
   }
 }
 
+/** The statuses Google answers transient overload with; retried like no response. */
+const OVERLOAD_STATUSES: ReadonlySet<number> = new Set([429, 503]);
+
 /**
  * Run `attempt` up to three times while it fails for want of a response
- * (`failure: "network"`), waiting {@link NETWORK_RETRY_DELAYS_MS} between.
- * Any other failure, including an abort, is thrown at once.
+ * (`failure: "network"`) or is refused with HTTP 429 or 503, waiting
+ * {@link NETWORK_RETRY_DELAYS_MS} between (after a 429 or 503, at least its
+ * `Retry-After`, which the parser has already capped at an hour). Any other
+ * failure, including an abort, is thrown at once.
+ *
+ * Why 429 and 503 are retried: Google answers transient overload with them.
+ * push-receiver retried every non-2xx forever, which hung the setup wizard;
+ * failing at once would fail first-run setup on a brief blip. A bounded retry,
+ * sharing the network budget, rides out the blip without hanging.
+ *
+ * `attempt` gets a context whose `httpsRequest` notes each response's status,
+ * since a refused check-in says only `failure: "refused"`, not which status.
  */
-async function withNetworkRetry<T>(
+async function withRetry<T>(
   ctx: Context,
   step: string,
-  attempt: () => Promise<T>,
+  attempt: (attemptCtx: Context) => Promise<T>,
 ): Promise<T> {
   for (let n = 1; ; n++) {
     ctx.log.info({ step, attempt: n }, "fcm: registration request");
+    let status: number | undefined;
+    const httpsRequest: HttpsRequest = async (init) => {
+      const response = await ctx.httpsRequest(init);
+      status = response.status;
+      return response;
+    };
     try {
-      return await attempt();
+      return await attempt({ ...ctx, httpsRequest });
     } catch (err) {
-      if (!(err instanceof ConnectionError) || err.failure !== "network") throw err;
-      const wait = NETWORK_RETRY_DELAYS_MS[n - 1];
-      if (wait === undefined) {
+      if (!(err instanceof ConnectionError)) throw err;
+      const overloaded =
+        err.failure === "refused" && status !== undefined && OVERLOAD_STATUSES.has(status);
+      if (err.failure !== "network" && !overloaded) throw err;
+      const backoff = NETWORK_RETRY_DELAYS_MS[n - 1];
+      if (backoff === undefined) {
+        if (overloaded) {
+          throw new ConnectionError(
+            `Google refused the ${step} (HTTP ${status}) on all ${n} attempts`,
+            { failure: "refused", retryAfterMs: err.retryAfterMs, cause: err },
+          );
+        }
         throw new ConnectionError(`The ${step} got no response from Google in ${n} attempts`, {
           failure: "network",
           cause: err,
         });
       }
-      ctx.log.info({ step, attempt: n, delayMs: wait }, "fcm: no response; retrying");
-      await delay(ctx, wait);
+      if (overloaded) {
+        const wait = Math.max(backoff, err.retryAfterMs ?? 0);
+        ctx.log.info({ step, attempt: n, delayMs: wait, status }, "fcm: Google is busy; retrying");
+        await delay(ctx, wait);
+      } else {
+        ctx.log.info({ step, attempt: n, delayMs: backoff }, "fcm: no response; retrying");
+        await delay(ctx, backoff);
+      }
     }
   }
 }

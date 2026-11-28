@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ConnectionError } from "../errors.js";
 import type { Logger } from "../redact.js";
+import { MAX_RETRY_AFTER_MS } from "./checkin.js";
 import { CHECKIN_RESPONSES } from "./fixtures/checkin.js";
 import { FORM_ENCODING, REGISTER3_ALWAYS_ERROR, REGISTRATION } from "./fixtures/register.js";
 import {
@@ -66,10 +67,14 @@ const SECRETS = [
   REGISTRATION.installationAuthToken,
 ];
 
-function reply(status: number, body: string | Uint8Array): HttpsResponse {
+function reply(
+  status: number,
+  body: string | Uint8Array,
+  headers: Record<string, string> = {},
+): HttpsResponse {
   return {
     status,
-    headers: {},
+    headers,
     body: typeof body === "string" ? new TextEncoder().encode(body) : body,
   };
 }
@@ -328,10 +333,12 @@ describe("registerDevice", () => {
   });
 
   it.each([
+    ["installation", 400],
     ["installation", 403],
     ["installation", 500],
+    ["checkin", 500],
     ["register3", 401],
-    ["register3", 503],
+    ["register3", 500],
   ] as const)("a %s HTTP %i is refused at once, not retried", async (step, status) => {
     const google = fakeGoogle({ [step]: [reply(status, "")] });
     const { error } = await run(options(google.httpsRequest));
@@ -346,6 +353,137 @@ describe("registerDevice", () => {
     const { error } = await run(options(google.httpsRequest));
     expect(error).toMatchObject({ failure: "credentials" });
     expect(google.of("checkin")).toHaveLength(1);
+  });
+
+  it("a Firebase installation HTTP 429 then success: retried 1 s later, logged with the status", async () => {
+    const google = fakeGoogle({ installation: [reply(429, "busy-body"), OK.installation()] });
+    const { logger, lines } = recordingLogger();
+    const { value } = await run(options(google.httpsRequest, { logger }));
+
+    expect(value).toEqual(REGISTRATION.result);
+    const attempts = google.of("installation");
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]!.at - attempts[0]!.at).toBe(NETWORK_RETRY_DELAYS_MS[0]);
+    expect(lines).toContainEqual(
+      expect.objectContaining({
+        level: "info",
+        obj: { step: "Firebase installation", attempt: 1, delayMs: 1_000, status: 429 },
+      }),
+    );
+    // The reply body is never logged.
+    expect(JSON.stringify(lines)).not.toContain("busy-body");
+  });
+
+  it("a check-in HTTP 503 then success: retried, and registration completes", async () => {
+    const google = fakeGoogle({ checkin: [reply(503, ""), OK.checkin()] });
+    const { logger, lines } = recordingLogger();
+    const { value } = await run(options(google.httpsRequest, { logger }));
+
+    expect(value).toEqual(REGISTRATION.result);
+    const at = google.of("checkin").map((r) => r.at);
+    expect(at).toHaveLength(2);
+    expect(at[1]! - at[0]!).toBe(1_000);
+    expect(lines).toContainEqual(
+      expect.objectContaining({
+        level: "info",
+        obj: { step: "check-in", attempt: 1, delayMs: 1_000, status: 503 },
+      }),
+    );
+  });
+
+  it("a register3 HTTP 503 then success: retried, and registration completes", async () => {
+    const google = fakeGoogle({ register3: [reply(503, ""), OK.register3()] });
+    const { value } = await run(options(google.httpsRequest));
+    expect(value).toEqual(REGISTRATION.result);
+    expect(google.of("register3")).toHaveLength(2);
+  });
+
+  it("HTTP 503 on all 3 attempts fails as refused, 1 s then 2 s apart", async () => {
+    const google = fakeGoogle({ register3: [reply(503, "", { "retry-after": "0" })] });
+    const { error } = await run(options(google.httpsRequest));
+
+    expect(error).toBeInstanceOf(ConnectionError);
+    expect(error).toMatchObject({ failure: "refused", retryAfterMs: 0 });
+    expect((error as Error).message).toBe(
+      "Google refused the register3 (HTTP 503) on all 3 attempts",
+    );
+    const at = google.of("register3").map((r) => r.at);
+    expect(at).toHaveLength(3);
+    expect([at[1]! - at[0]!, at[2]! - at[1]!]).toEqual([1_000, 2_000]);
+  });
+
+  it("network failures and 429/503 share one budget of 3 attempts", async () => {
+    const google = fakeGoogle({
+      installation: [transportFailure(), reply(429, ""), reply(503, ""), OK.installation()],
+    });
+    const { error } = await run(options(google.httpsRequest));
+    expect(error).toMatchObject({ failure: "refused" });
+    expect((error as Error).message).toContain("HTTP 503");
+    expect(google.of("installation")).toHaveLength(3);
+  });
+
+  it.each([
+    ["delay-seconds", "5", 5_000],
+    ["an HTTP-date", "Thu, 01 Jan 1970 00:00:07 GMT", 7_000],
+    ["shorter than the backoff", "0", 1_000],
+    ["unreadable", "soon", 1_000],
+  ])(
+    "a Retry-After as %s is the least wait before the next attempt",
+    async (_name, value, wait) => {
+      const google = fakeGoogle({
+        installation: [reply(429, "", { "retry-after": value }), OK.installation()],
+      });
+      const { value: device } = await run(options(google.httpsRequest));
+      expect(device).toEqual(REGISTRATION.result);
+      const attempts = google.of("installation");
+      expect(attempts[1]!.at - attempts[0]!.at).toBe(wait);
+    },
+  );
+
+  it("a check-in Retry-After is honoured, read against the injected clock", async () => {
+    const google = fakeGoogle({
+      checkin: [reply(503, "", { "retry-after": "Thu, 01 Jan 1970 00:01:00 GMT" }), OK.checkin()],
+    });
+    // The clock says 30 s past the epoch: 30 s are left of the requested minute.
+    const { value } = await run(options(google.httpsRequest, { now: () => 30_000 }));
+    expect(value).toEqual(REGISTRATION.result);
+    const at = google.of("checkin").map((r) => r.at);
+    expect(at[1]! - at[0]!).toBe(30_000);
+  });
+
+  it("a Retry-After over an hour is clamped to an hour", async () => {
+    const google = fakeGoogle({
+      register3: [reply(429, "", { "retry-after": "86400" }), OK.register3()],
+    });
+    const { logger, lines } = recordingLogger();
+    const { value } = await run(options(google.httpsRequest, { logger }));
+    expect(value).toEqual(REGISTRATION.result);
+    const tries = google.of("register3");
+    expect(tries[1]!.at - tries[0]!.at).toBe(MAX_RETRY_AFTER_MS);
+    expect(lines).toContainEqual(
+      expect.objectContaining({
+        obj: { step: "register3", attempt: 1, delayMs: MAX_RETRY_AFTER_MS, status: 429 },
+      }),
+    );
+  });
+
+  it("an abort during a Retry-After wait stops it at once", async () => {
+    const controller = new AbortController();
+    const google = fakeGoogle({ installation: [reply(429, "", { "retry-after": "600" })] });
+    const outcome = registerDevice(
+      options(google.httpsRequest, { signal: controller.signal }),
+    ).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(google.of("installation")).toHaveLength(1);
+    controller.abort();
+    const error = await outcome;
+    expect(error).toBeInstanceOf(ConnectionError);
+    expect((error as ConnectionError).failure).toBeUndefined();
+    await vi.runAllTimersAsync();
+    expect(google.of("installation")).toHaveLength(1);
   });
 
   it.each([

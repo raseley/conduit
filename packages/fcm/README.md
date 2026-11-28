@@ -37,8 +37,10 @@ produces (encrypted), and hosts the Steam login browser. fcm itself depends
    Returns the full credential bundle for the caller to persist encrypted. The
    device registration with Google is fcm's own code (`src/push/register.ts`),
    making the same three calls push-receiver made, with the same headers and
-   encodings, a 15 s deadline per request and bounded retries. The Expo and
-   Companion calls have a 15 s deadline too.
+   encodings, a 15 s deadline per request and bounded retries (3 attempts for a
+   request that gets no response or an HTTP 429 or 503, waiting at least that
+   reply's `Retry-After`, capped at 1 h; any other refusal fails at once). The
+   Expo and Companion calls have a 15 s deadline too.
 2. **Listening** — opens the persistent MCS push connection, dedupes replayed
    notifications across reconnects, decodes each push, and emits the matching
    typed event.
