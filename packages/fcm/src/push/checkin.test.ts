@@ -10,7 +10,7 @@ import {
 } from "./checkin.js";
 import { CHECKIN_REQUESTS, CHECKIN_RESPONSES } from "./fixtures/checkin.js";
 import type { HttpsRequest, HttpsRequestInit, HttpsResponse } from "./http.js";
-import type { PushIdentity } from "./identity.js";
+import { LEGACY_IDENTITY, type PushIdentity } from "./identity.js";
 
 const fromHex = (hex: string): Uint8Array => new Uint8Array(Buffer.from(hex, "hex"));
 const toHex = (bytes: Uint8Array | undefined): string => Buffer.from(bytes ?? []).toString("hex");
@@ -20,6 +20,8 @@ const PINNED_LEGACY: PushIdentity = {
   name: "legacy",
   checkin: { deviceType: 3, chromePlatform: 2, chromeVersion: "63.0.3234.0", chromeChannel: 1 },
   login: { id: "chrome-63.0.3234.0", networkType: 1 },
+  // Not used by these encoders; the registration values are pinned in register.test.ts.
+  registration: LEGACY_IDENTITY.registration,
 };
 
 function response(overrides: Partial<HttpsResponse> = {}): HttpsResponse {

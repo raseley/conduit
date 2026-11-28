@@ -8,17 +8,15 @@
  * depends solely on the {@link PushReceiverDriver} interface defined here. If
  * the library breaks or its API moves, the blast radius is exactly this file.
  *
- * We adapt the library's two operations into a stable shape:
- *  - `register(config)` → opaque {@link FcmRawCredentials}
- *  - `listen(creds, persistentIds, onPush)` → a {@link PushConnection} handle
+ * The driver's two operations, in a stable shape:
+ *  - `register(config)` → opaque {@link FcmRawCredentials}, by fcm's own
+ *    registration code (`push/register.ts`), which makes the same three calls
+ *    push-receiver's `AndroidFCM.register` made, byte for byte, but with
+ *    deadlines, bounded retries and typed errors;
+ *  - `listen(creds, persistentIds, onPush)` → a {@link PushConnection} handle,
+ *    still through push-receiver's `Client`.
  *
- * ## Which library APIs we use (and which we avoid)
- * `@liamcottle/push-receiver@0.0.4` ships two registration paths and two listen
- * surfaces; only one of each works for the modern Firebase/Rust+ flow:
- *  - **register**: we use `AndroidFCM.register(...)`, NOT the top-level
- *    `register(senderId)`. The latter forwards a generated `wp:receiver…#<uuid>`
- *    app id where an `androidId` is expected and feeds it to `Long.fromString`,
- *    which throws `interior hyphen` on the UUID — registration can never succeed.
+ * ## Which library API we use (and which we avoid)
  *  - **listen**: we construct a `Client` and subscribe to `ON_DATA_RECEIVED`,
  *    NOT the top-level `listen(...)` helper (which only forwards the never-fired
  *    `ON_NOTIFICATION_RECEIVED`). Rust+ pushes arrive unencrypted, so the data
@@ -28,13 +26,16 @@
  */
 
 import { createRequire } from "node:module";
-import { ConnectionError } from "../errors.js";
+import { ConnectionError, FcmError } from "../errors.js";
+import { nodeHttpsRequest, type HttpsRequest } from "../push/http.js";
+import { registerDevice } from "../push/register.js";
+import type { TimerProvider } from "../push/timers.js";
 import { noopLogger, type Logger } from "../redact.js";
 import type { FcmRawCredentials } from "../types.js";
 
 /**
- * Firebase/GCM app identity required by `AndroidFCM.register`. The Rust+ values
- * live in `constants.ts`; tests inject a fake driver and never need real ones.
+ * Firebase/GCM app identity used at registration. The Rust+ values live in
+ * `constants.ts`; tests inject a fake driver and never need real ones.
  */
 export interface AndroidFcmConfig {
   apiKey: string;
@@ -81,20 +82,6 @@ export interface PushReceiverDriver {
 
 /** Minimal structural view of the upstream module (it has no types). */
 interface PushReceiverModule {
-  /** Modern Firebase registration: anonymous check-in + FCM token. */
-  AndroidFCM: {
-    register(
-      apiKey: string,
-      projectId: string,
-      gcmSenderId: string,
-      gmsAppId: string,
-      androidPackageName: string,
-      androidPackageCert: string,
-    ): Promise<{
-      gcm: { androidId: string | number; securityToken: string | number };
-      fcm: { token: string };
-    }>;
-  };
   /** Persistent MCS push client; emits `ON_DATA_RECEIVED` per notification. */
   Client: new (
     androidId: string | number,
@@ -161,45 +148,46 @@ function extractGcmAuth(gcm: unknown): {
   return { androidId: String(androidId), securityToken: String(securityToken) };
 }
 
+/** Seams for the driver's registration; all default to the real ones. */
+export interface DriverRegistrationDeps {
+  /** HTTPS to Google; defaults to `node:https`. */
+  httpsRequest?: HttpsRequest;
+  /** Timers for deadlines and retry delays. */
+  timers?: TimerProvider;
+  /** Random source for the Firebase installation id. */
+  randomBytes?: (size: number) => Uint8Array;
+}
+
 /**
- * Build the real driver backed by `@liamcottle/push-receiver`. Loaded lazily
- * via `createRequire` so the rest of fcm (and its tests) never transitively
- * pulls the untyped CommonJS library into the type graph.
+ * Build the real driver. Listening is backed by `@liamcottle/push-receiver`,
+ * loaded lazily via `createRequire` so the rest of fcm (and its tests) never
+ * transitively pulls the untyped CommonJS library into the type graph;
+ * registration is fcm's own.
  */
 export function createPushReceiverDriver(
   loadModule: () => PushReceiverModule = defaultLoad,
   log: Logger = noopLogger,
+  registration: DriverRegistrationDeps = {},
 ): PushReceiverDriver {
   return {
     async register(config) {
-      let lib: PushReceiverModule;
       try {
-        lib = loadModule();
-      } catch (cause) {
-        throw new ConnectionError("failed to load @liamcottle/push-receiver", { cause });
-      }
-      let result: {
-        gcm: { androidId: string | number; securityToken: string | number };
-        fcm: { token: string };
-      };
-      try {
-        result = await lib.AndroidFCM.register(
-          config.apiKey,
-          config.projectId,
-          config.gcmSenderId,
-          config.gmsAppId,
-          config.androidPackageName,
-          config.androidPackageCert,
-        );
-      } catch (cause) {
-        throw new ConnectionError("FCM/GCM device registration failed", {
-          cause,
+        // `{ gcm: { androidId, securityToken }, fcm: { token } }`, decimal
+        // strings: the shape push-receiver returned, so the credentials the
+        // rest of the app stores (and those already stored) are unchanged.
+        return await registerDevice({
+          httpsRequest: registration.httpsRequest ?? nodeHttpsRequest,
+          config,
+          timers: registration.timers,
+          randomBytes: registration.randomBytes,
+          logger: log,
         });
+      } catch (cause) {
+        // Typed errors carry what the caller needs (failure kind, register3
+        // code); anything else is wrapped so callers only see fcm errors.
+        if (cause instanceof FcmError) throw cause;
+        throw new ConnectionError("FCM/GCM device registration failed", { cause });
       }
-      // `AndroidFCM.register` yields `{ gcm: { androidId, securityToken }, fcm:
-      // { token } }`. We keep `fcm` (the FCM subscription) and `gcm` (which holds
-      // androidId/securityToken for the listen connection) as opaque blobs.
-      return { fcm: result.fcm, gcm: result.gcm };
     },
 
     async listen(credentials, persistentIds, onPush) {

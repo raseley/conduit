@@ -19,6 +19,12 @@
  *    gives `android--…`).
  *  - heartbeats and sample server frames, encoded with the bundled `mcs.proto`,
  *    plus a framed server stream that mixes them with an unknown tag.
+ *  - registration: push-receiver's `AndroidFCM.register()` run against the same
+ *    kind of local server, recording its three calls (Firebase installation,
+ *    check-in, `c2dm/register3`) with the FID's random bytes fixed; then again
+ *    with `register3` always answering `Error=`, to count its tries (it waits
+ *    1 s between them, so this part takes about 5 s); and `request`'s own form
+ *    encoder run on sample fields.
  *
  * Every id, token and payload is MADE UP; none belongs to a real device or
  * account. Nothing here touches the network beyond 127.0.0.1.
@@ -35,6 +41,7 @@
  * data.
  */
 
+import crypto from "node:crypto";
 import http from "node:http";
 import https from "node:https";
 import { writeFileSync } from "node:fs";
@@ -400,6 +407,194 @@ const serverStream = {
 };
 
 // ---------------------------------------------------------------------------
+// Registration: run push-receiver's AndroidFCM.register against a local server.
+// ---------------------------------------------------------------------------
+
+const AndroidFCM = requireFromPushReceiver("./src/android/fcm.js");
+// `request`'s own form encoder, the one AndroidFCM's `form:` option goes
+// through (`request` resolved from push-receiver, the copy it uses).
+const requireFromRequest = createRequire(requireFromPushReceiver.resolve("request"));
+const { Querystring } = requireFromRequest("./lib/querystring.js");
+
+/**
+ * Run `run()` with `https.request` redirected to a local plain-HTTP server that
+ * records every request (method, path, raw header list, body) and answers each
+ * through `reply(path, countSoFarForThatPath)` → `{ status, type, body }`.
+ */
+async function captureRequests(reply, run) {
+  const requests = [];
+  const counts = new Map();
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const pairs = [];
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        pairs.push([req.rawHeaders[i], req.rawHeaders[i + 1]]);
+      }
+      requests.push({
+        method: req.method,
+        path: req.url,
+        headers: pairs,
+        body: Buffer.concat(chunks),
+      });
+      const count = counts.get(req.url) ?? 0;
+      counts.set(req.url, count + 1);
+      const answer = reply(req.url, count);
+      res.writeHead(answer.status, { "Content-Type": answer.type });
+      res.end(answer.body);
+    });
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  const { port } = server.address();
+
+  const realRequest = https.request;
+  https.request = (options, callback) => {
+    const { agent: _httpsAgent, ...rest } = options;
+    return http.request(
+      { ...rest, protocol: "http:", host: "127.0.0.1", hostname: "127.0.0.1", port },
+      callback,
+    );
+  };
+  let result;
+  let error;
+  try {
+    result = await run();
+  } catch (err) {
+    error = err;
+  } finally {
+    https.request = realRequest;
+    server.closeAllConnections();
+    await new Promise((done) => server.close(done));
+  }
+  return { requests, result, error };
+}
+
+// Made-up stand-ins for the Rust+ app's Firebase values, in the same shapes.
+const registrationConfig = {
+  apiKey: "made-up-api-key",
+  projectId: "made-up-project",
+  gcmSenderId: "000000000000",
+  gmsAppId: "1:000000000000:android:0000000000000000",
+  androidPackageName: "com.example.madeup",
+  androidPackageCert: "0000000000000000000000000000000000000000",
+};
+// The 17 "random" bytes of the FID, fixed so the fixture is deterministic. The
+// first byte's top four bits are set, to show them replaced by 0111; the next
+// bytes give `+` and `/` in the base64.
+const fidBytes = Buffer.from("fbefbeffffff00112233445566778899aa", "hex");
+const installationAuthToken = "made-up.installation_auth-token~";
+const registrationReplies = {
+  installation: JSON.stringify({
+    name: "projects/000000000000/installations/made-up-fid",
+    fid: "made-up-fid",
+    refreshToken: "made-up-refresh-token",
+    authToken: { token: installationAuthToken, expiresIn: "604800s" },
+  }),
+  checkin: "ordinary",
+  register3: "token=made-up-fcm-token:APA91b_made-up-0000",
+  register3Error: "Error=PHONE_REGISTRATION_ERROR",
+};
+
+/** Answer each of the three registration calls; `register3` as `register3Reply(count)`. */
+function registrationReply(register3Reply) {
+  return (path, count) => {
+    if (path.endsWith("/installations")) {
+      return { status: 200, type: "application/json", body: registrationReplies.installation };
+    }
+    if (path === "/checkin") {
+      return {
+        status: 200,
+        type: "application/x-protobuf",
+        body: Buffer.from(checkinResponses[registrationReplies.checkin].hex, "hex"),
+      };
+    }
+    if (path === "/c2dm/register3") {
+      return { status: 200, type: "text/plain", body: register3Reply(count) };
+    }
+    return { status: 404, type: "text/plain", body: "" };
+  };
+}
+
+/** Run AndroidFCM.register with the FID's random bytes fixed. */
+async function runRegister(register3Reply) {
+  const realRandomBytes = crypto.randomBytes;
+  // Only the FID's 17-byte draw is fixed; `request` draws 16 bytes of its own
+  // per request (a uuid), which keep the real source.
+  crypto.randomBytes = (size, ...rest) =>
+    size === fidBytes.length ? Buffer.from(fidBytes) : realRandomBytes(size, ...rest);
+  try {
+    return await captureRequests(registrationReply(register3Reply), () =>
+      AndroidFCM.register(
+        registrationConfig.apiKey,
+        registrationConfig.projectId,
+        registrationConfig.gcmSenderId,
+        registrationConfig.gmsAppId,
+        registrationConfig.androidPackageName,
+        registrationConfig.androidPackageCert,
+      ),
+    );
+  } finally {
+    crypto.randomBytes = realRandomBytes;
+  }
+}
+
+const textRequest = (r) => ({
+  method: r.method,
+  path: r.path,
+  headers: r.headers,
+  body: r.body.toString("utf8"),
+});
+
+const ok = await runRegister(() => registrationReplies.register3);
+if (ok.error) throw ok.error;
+if (ok.requests.length !== 3) throw new Error(`expected 3 requests, got ${ok.requests.length}`);
+const [installationReq, checkinReq, register3Req] = ok.requests;
+const registration = {
+  config: registrationConfig,
+  fidRandomBytesHex: hex(fidBytes),
+  fid: JSON.parse(installationReq.body.toString("utf8")).fid,
+  installationAuthToken,
+  replies: registrationReplies,
+  installation: textRequest(installationReq),
+  checkin: {
+    method: checkinReq.method,
+    path: checkinReq.path,
+    headers: checkinReq.headers,
+    bodyHex: hex(checkinReq.body),
+  },
+  register3: textRequest(register3Req),
+  result: ok.result,
+};
+
+// Google answering `Error=` every time: how many register3 tries push-receiver
+// makes before giving up (it waits 1 s between them, so this takes ~5 s).
+const failing = await runRegister(() => registrationReplies.register3Error);
+const register3Tries = failing.requests.filter((r) => r.path === "/c2dm/register3");
+if (!failing.error) throw new Error("expected AndroidFCM.register to fail");
+if (register3Tries.some((r) => r.body.toString("utf8") !== registration.register3.body)) {
+  throw new Error("a retried register3 request differed from the first");
+}
+const register3AlwaysError = {
+  reply: registrationReplies.register3Error,
+  register3Tries: register3Tries.length,
+  error: failing.error.message,
+};
+
+// `request`'s form encoding of every printable ASCII character, plus some
+// non-ASCII, so the hand-rolled encoder is checked beyond the values above.
+const formQs = new Querystring({});
+formQs.init({});
+const formSample = {
+  "printable ASCII": Array.from({ length: 0x7f - 0x20 }, (_, i) =>
+    String.fromCharCode(0x20 + i),
+  ).join(""),
+  "non-ASCII": "é € 😀",
+  "a key with spaces & = signs": "v",
+};
+const formEncoding = { fields: formSample, encoded: formQs.stringify(formSample) };
+
+// ---------------------------------------------------------------------------
 // Write the fixture modules.
 // ---------------------------------------------------------------------------
 
@@ -412,18 +607,27 @@ function literal(value) {
   );
 }
 
-function header(what) {
+const CODEC_HOW = ` * Made by running @liamcottle/push-receiver ${pushReceiverVersion}'s own code and its bundled
+ * protobufjs definitions (Chromium's mcs.proto, checkin.proto and android_checkin.proto):
+ * check-in requests come from its \`gcm.checkIn()\` run against a local HTTP server, login
+ * requests from its \`Client#_loginBuffer()\`, and the remaining messages from protobufjs
+ * encoding the inputs listed next to each fixture. Hex strings are the exact bytes. Bytes
+ * written as \`Buffer\`s in an input appear here as hex.`;
+
+const REGISTRATION_HOW = ` * Made by running @liamcottle/push-receiver ${pushReceiverVersion}'s own \`AndroidFCM.register()\`
+ * against a local HTTP server (its \`https.request\` redirected there, \`crypto.randomBytes\`
+ * fixed for the FID), which records the method, path, raw header list and body of each of
+ * its three calls and answers with the replies listed here. \`FORM_ENCODING\` is the
+ * \`request\` library's own form encoder (the one behind its \`form:\` option) run on sample
+ * fields.`;
+
+function header(what, how = CODEC_HOW) {
   return `/**
  * ${what}
  *
  * GENERATED by \`packages/fcm/scripts/capture-mcs-fixtures.mjs\`; do not edit by hand.
  *
- * Made by running @liamcottle/push-receiver ${pushReceiverVersion}'s own code and its bundled
- * protobufjs definitions (Chromium's mcs.proto, checkin.proto and android_checkin.proto):
- * check-in requests come from its \`gcm.checkIn()\` run against a local HTTP server, login
- * requests from its \`Client#_loginBuffer()\`, and the remaining messages from protobufjs
- * encoding the inputs listed next to each fixture. Hex strings are the exact bytes. Bytes
- * written as \`Buffer\`s in an input appear here as hex.
+${how}
  *
  * Every id, token and payload is MADE UP; none belongs to a real device or account.
  *
@@ -452,6 +656,20 @@ export const HEARTBEATS = ${literal(heartbeats)} as const;
 export const SERVER_FRAMES = ${literal(serverFrames)} as const;
 
 export const SERVER_STREAM = ${literal(serverStream)} as const;
+`,
+);
+
+writeFileSync(
+  resolve(outDir, "register.ts"),
+  `${header(
+    "Registration fixtures: the three calls push-receiver makes, and the replies it was given.",
+    REGISTRATION_HOW,
+  )}
+export const REGISTRATION = ${literal(registration)} as const;
+
+export const REGISTER3_ALWAYS_ERROR = ${literal(register3AlwaysError)} as const;
+
+export const FORM_ENCODING = ${literal(formEncoding)} as const;
 `,
 );
 

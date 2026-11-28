@@ -1,23 +1,19 @@
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 
+import { ConnectionError } from "../errors.js";
+import { CHECKIN_RESPONSES } from "../push/fixtures/checkin.js";
+import { REGISTER3_ALWAYS_ERROR, REGISTRATION } from "../push/fixtures/register.js";
+import type { HttpsRequest, HttpsRequestInit, HttpsResponse } from "../push/http.js";
 import { createPushReceiverDriver, type AndroidFcmConfig } from "./pushReceiverDriver.js";
 import type { RawPush } from "./pushReceiverDriver.js";
 
-const config: AndroidFcmConfig = {
-  apiKey: "api-key",
-  projectId: "rust-companion-app",
-  gcmSenderId: "976529667804",
-  gmsAppId: "1:976529667804:android:deadbeef",
-  androidPackageName: "com.facepunch.rust.companion",
-  androidPackageCert: "CERT",
-};
+const config: AndroidFcmConfig = { ...REGISTRATION.config };
 
-/** A fake upstream module: records register args, captures the Client's handler. */
+/** A fake upstream module: captures the Client's handler. */
 function makeFakeModule() {
   let handler: ((stanza: unknown) => void) | undefined;
   const destroy = vi.fn();
   const connect = vi.fn(async () => {});
-  const registerArgs: unknown[] = [];
 
   class FakeClient {
     constructor(
@@ -34,65 +30,94 @@ function makeFakeModule() {
     destroy = destroy;
   }
 
-  const mod = {
-    AndroidFCM: {
-      register: vi.fn(async (...args: unknown[]) => {
-        registerArgs.push(...args);
-        return {
-          gcm: { androidId: "android-1", securityToken: "sec-1" },
-          fcm: { token: "fcm-token-1" },
-        };
-      }),
-    },
-    Client: FakeClient,
-  };
+  const mod = { Client: FakeClient };
 
   return {
     load: () => mod as never,
     emit: (stanza: unknown) => handler?.(stanza),
     destroy,
     connect,
-    registerArgs,
   };
 }
 
+/** A fake Google answering each registration call with the captured replies. */
+function fakeGoogle(register3Reply: string = REGISTRATION.replies.register3) {
+  const requests: HttpsRequestInit[] = [];
+  const answer = (body: string | Uint8Array): HttpsResponse => ({
+    status: 200,
+    headers: {},
+    body: typeof body === "string" ? new TextEncoder().encode(body) : body,
+  });
+  const httpsRequest: HttpsRequest = async (req) => {
+    requests.push(req);
+    if (req.url.endsWith("/installations")) return answer(REGISTRATION.replies.installation);
+    if (req.url.endsWith("/checkin")) {
+      return answer(Buffer.from(CHECKIN_RESPONSES[REGISTRATION.replies.checkin].hex, "hex"));
+    }
+    return answer(register3Reply);
+  };
+  return { httpsRequest, requests };
+}
+
+const fixedRandom = (): Uint8Array =>
+  new Uint8Array(Buffer.from(REGISTRATION.fidRandomBytesHex, "hex"));
+
+const neverLoad = (): never => {
+  throw new Error("registration must not load push-receiver");
+};
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 describe("createPushReceiverDriver.register", () => {
-  it("calls AndroidFCM.register with the config in order and maps the result", async () => {
-    const fake = makeFakeModule();
-    const driver = createPushReceiverDriver(fake.load);
+  it("registers through fcm's own code, without loading push-receiver", async () => {
+    const google = fakeGoogle();
+    const driver = createPushReceiverDriver(neverLoad, undefined, {
+      httpsRequest: google.httpsRequest,
+      randomBytes: fixedRandom,
+    });
 
     const raw = await driver.register(config);
 
-    expect(fake.registerArgs).toEqual([
-      config.apiKey,
-      config.projectId,
-      config.gcmSenderId,
-      config.gmsAppId,
-      config.androidPackageName,
-      config.androidPackageCert,
+    // Exactly the shape push-receiver's AndroidFCM.register returned.
+    expect(raw).toEqual(REGISTRATION.result);
+    expect(google.requests.map((r) => new URL(r.url).pathname)).toEqual([
+      REGISTRATION.installation.path,
+      REGISTRATION.checkin.path,
+      REGISTRATION.register3.path,
     ]);
-    expect(raw).toEqual({
-      fcm: { token: "fcm-token-1" },
-      gcm: { androidId: "android-1", securityToken: "sec-1" },
-    });
   });
 
-  it("wraps an upstream registration failure in a ConnectionError", async () => {
-    const driver = createPushReceiverDriver(
-      () =>
-        ({
-          AndroidFCM: {
-            register: async () => {
-              throw new Error("interior hyphen");
-            },
-          },
-          Client: class {},
-        }) as never,
-    );
-
-    await expect(driver.register(config)).rejects.toMatchObject({
-      message: "FCM/GCM device registration failed",
+  it("passes a typed registration failure through unchanged, register3 code included", async () => {
+    vi.useFakeTimers();
+    const google = fakeGoogle(REGISTER3_ALWAYS_ERROR.reply);
+    const driver = createPushReceiverDriver(neverLoad, undefined, {
+      httpsRequest: google.httpsRequest,
+      randomBytes: fixedRandom,
     });
+
+    const outcome = driver.register(config).catch((err: unknown) => err);
+    await vi.runAllTimersAsync();
+    const err = await outcome;
+
+    expect(err).toBeInstanceOf(ConnectionError);
+    expect(err).toMatchObject({ failure: "refused", code: "PHONE_REGISTRATION_ERROR" });
+  });
+
+  it("wraps any other failure in a ConnectionError", async () => {
+    const google = fakeGoogle();
+    const boom = new TypeError("boom");
+    const driver = createPushReceiverDriver(neverLoad, undefined, {
+      httpsRequest: google.httpsRequest,
+      randomBytes: () => {
+        throw boom;
+      },
+    });
+
+    const err = await driver.register(config).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ConnectionError);
+    expect(err).toMatchObject({ message: "FCM/GCM device registration failed", cause: boom });
   });
 });
 
