@@ -163,7 +163,10 @@ jobs:
           name: conduit-windows-unsigned
           path: out/*.exe
           if-no-files-found: error
-          retention-days: 14
+          # One day: the release job attaches these files to the GitHub Release
+          # within the same run, and release files do not count against Actions
+          # storage. A manual run's build must be downloaded within a day.
+          retention-days: 1
 
   release:
     name: release (GitHub Release)
