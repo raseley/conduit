@@ -31,6 +31,7 @@ import {
   tlsConnect,
   type McsConnect,
 } from "../push/mcs-client.js";
+import type { DeviceCredentials } from "../push/messages.js";
 import { registerDevice } from "../push/register.js";
 import type { TimerProvider } from "../push/timers.js";
 import type { PushConnection, PushStatus, RawPush } from "../push/types.js";
@@ -118,6 +119,18 @@ export function readDeviceIds(gcm: unknown): { androidId: unknown; securityToken
   };
 }
 
+/**
+ * The local check of stored credentials that `listen()` makes: the device ids
+ * read out of the `gcm` blob must be non-zero unsigned 64-bit decimal strings.
+ * Throws {@link ConnectionError} (failure `credentials`) otherwise. Exported so
+ * `FcmService` can make the same check before it replaces a working listener,
+ * with one set of rules.
+ */
+export function checkListenCredentials(credentials: FcmRawCredentials): DeviceCredentials {
+  const { androidId, securityToken } = readDeviceIds(credentials.gcm);
+  return checkDeviceCredentials(androidId, securityToken);
+}
+
 /** Build the real driver: registration and listening both on fcm's own code. */
 export function createMcsDriver(options: McsDriverOptions = {}): PushDriver {
   const httpsRequest = options.httpsRequest ?? nodeHttpsRequest;
@@ -148,8 +161,7 @@ export function createMcsDriver(options: McsDriverOptions = {}): PushDriver {
     async listen(credentials, persistentIds, onPush, onStatus) {
       // The local check: the one way listen() fails. Throws ConnectionError
       // (failure "credentials") before anything is opened.
-      const { androidId, securityToken } = readDeviceIds(credentials.gcm);
-      const device = checkDeviceCredentials(androidId, securityToken);
+      const device = checkListenCredentials(credentials);
 
       const client = new McsClient({
         credentials: device,

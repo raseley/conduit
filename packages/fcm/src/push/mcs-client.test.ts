@@ -41,7 +41,19 @@ const toHex = (bytes: Uint8Array): string => Buffer.from(bytes).toString("hex");
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
-const DAY = 24 * 60 * MINUTE;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+/**
+ * Move the wall clock without running any timer, as a sleep does: the clock
+ * jumps across it while every timer stays where it was.
+ */
+function wallClockJump(ms: number): void {
+  vi.setSystemTime(Date.now() + ms);
+}
+
+/** A DataMessageStanza that does not decode: an app_data entry with a key and no value. */
+const UNDECODABLE_APP_DATA = Uint8Array.of(0x3a, 0x03, 0x0a, 0x01, 0x6b);
 
 /** Pinned here so the login fixtures stay valid whichever profile ships. */
 const PINNED_LEGACY: PushIdentity = {
@@ -584,12 +596,63 @@ describe("backoff", () => {
     expect(await waits(high, 1)).toEqual([6_500]);
   });
 
-  it("starts the other speed at its first step when the kind of failure changes", async () => {
+  it("starts the slow speed at its first step after a run of fast failures", async () => {
     const h = makeHarness();
     const replies = [networkError, networkError, networkError, status(500), networkError];
     h.setCheckin(() => (replies.shift() ?? networkError)());
-    expect(await waits(h, 5)).toEqual([1, 2, 4, 5, 1].map((s) => s * SECOND));
+    // The fast step carries on where it was after the slow failure.
+    expect(await waits(h, 5)).toEqual([1, 2, 4, 5, 8].map((s) => s * SECOND));
     expect(h.lastStatus()).toMatchObject({ consecutiveFailures: 6 });
+  });
+
+  it("keeps a step per speed, so interleaved failures climb each one's own, the slow one to its cap", async () => {
+    const h = makeHarness();
+    let n = 0;
+    h.setCheckin(() => (n++ % 2 === 0 ? networkError() : status(500)()));
+    expect(await waits(h, 18)).toEqual(
+      [1, 5, 2, 10, 4, 20, 8, 40, 16, 80, 30, 160, 30, 320, 30, 600, 30, 600].map(
+        (s) => s * SECOND,
+      ),
+    );
+  });
+
+  it("resets both speeds' steps when a session that held ends", async () => {
+    const h = makeHarness();
+    let n = 0;
+    h.setCheckin(() => (n++ % 2 === 0 ? networkError() : status(500)()));
+    // Both speeds two steps in: the fifth check-in failed fast and waits 4 s.
+    expect(await waits(h, 4)).toEqual([1, 5, 2, 10].map((s) => s * SECOND));
+    h.setCheckin(async () => okCheckin());
+    await h.tick(4 * SECOND);
+    const socket = await h.online();
+    await h.tick(10 * SECOND);
+    const replies = [networkError, status(500)];
+    h.setCheckin(() => (replies.shift() ?? networkError)());
+    socket.emit("close");
+    expect(await waits(h, 2)).toEqual([1, 5].map((s) => s * SECOND));
+  });
+
+  it("judges a session the stable timer marked as held, even after the clock steps back", async () => {
+    const h = makeHarness();
+    h.setCheckin(status(500));
+    h.client.start();
+    await h.tick();
+    h.setCheckin(async () => okCheckin());
+    await h.tick(5 * SECOND);
+    const socket = await h.online();
+    await h.tick(10 * SECOND);
+    // The wall clock steps back an hour (a time sync) during the session.
+    vi.setSystemTime(Date.now() - HOUR);
+    socket.emit("close");
+    // Held: a fresh attempt at once, with no failure counted.
+    expect(h.client.state).toBe("checking-in");
+    await h.tick();
+    expect(h.checkins).toHaveLength(3);
+    expect(h.lastStatus()).toEqual({
+      state: "connecting",
+      consecutiveFailures: 0,
+      consecutiveRejections: 0,
+    });
   });
 
   it("honours Retry-After on a 429 or 503 as a minimum wait", async () => {
@@ -647,6 +710,41 @@ describe("backoff", () => {
     h.lastSocket().emit("close");
     await h.tick();
     expect(h.logsMatching(/attempt$/).at(-1)?.level).toBe("info");
+  });
+
+  it("says once at info when the retries go quiet, and again after a recovery and a new outage", async () => {
+    const h = makeHarness();
+    h.setCheckin(networkError);
+    const quietLines = (): LogLine[] => h.logsMatching(/still failing/);
+    await waits(h, 20);
+    // Failures 1 to 5 climb to the cap, 6 to 10 are the first five at it.
+    expect(quietLines()).toEqual([
+      {
+        level: "info",
+        obj: { attempt: 11, failure: "network" },
+        msg: "fcm: push connection still failing; retrying about every 30 s, further attempts logged at debug",
+      },
+    ]);
+    // A slow failure in between does not start a new quiet run.
+    h.setCheckin(status(500));
+    h.client.reconnectNow();
+    await h.tick();
+    expect(h.lastStatus()).toMatchObject({ lastFailure: "refused" });
+    h.setCheckin(networkError);
+    await h.tick(10 * MINUTE);
+    expect(quietLines()).toHaveLength(1);
+
+    // A session that holds ends the run; the next outage says so again.
+    h.setCheckin(async () => okCheckin());
+    h.client.reconnectNow();
+    await h.tick();
+    h.lastSocket().open();
+    h.lastSocket().send(loginResponse());
+    await h.tick(10 * SECOND);
+    h.setCheckin(networkError);
+    h.lastSocket().emit("close");
+    await h.tick(10 * MINUTE);
+    expect(quietLines()).toHaveLength(2);
   });
 
   it("retries rejected credentials forever on the slow speed, counting rejections", async () => {
@@ -877,8 +975,8 @@ describe("frames", () => {
     for (const bad of [
       // Tag 8 with a size of 64 KiB + 1.
       Uint8Array.of(8, 0x81, 0x80, 0x04),
-      // A HeartbeatAck whose stream_id has the wrong wire type.
-      rawFrame(McsTag.HeartbeatAck, Uint8Array.of(0x0a, 0x00)),
+      // A StreamErrorStanza whose type has the wrong wire type.
+      rawFrame(McsTag.StreamErrorStanza, Uint8Array.of(0x08, 0x00)),
     ]) {
       const h = makeHarness();
       const socket = await h.online();
@@ -897,7 +995,7 @@ describe("frames", () => {
     await h.tick(MINUTE);
     // An app_data entry with a key and no value, then persistent_id "bad-1".
     const badStanza = concatBytes([
-      Uint8Array.of(0x3a, 0x03, 0x0a, 0x01, 0x6b),
+      UNDECODABLE_APP_DATA,
       Uint8Array.of(0x4a, 0x05),
       new TextEncoder().encode("bad-1"),
     ]);
@@ -916,6 +1014,71 @@ describe("frames", () => {
     await h.tick();
     h.lastSocket().open();
     expect(loginPersistentIds(h.lastSocket().frames()[0]!.payload)).toEqual(["bad-1", "p1"]);
+  });
+
+  it("counts a skipped push in the stream ids of the next ack and ping", async () => {
+    const h = makeHarness();
+    const socket = await h.online();
+    // Login response 1, the skipped push 2, Google's ping 3.
+    socket.send(rawFrame(McsTag.DataMessageStanza, UNDECODABLE_APP_DATA), heartbeatPing());
+    const ack = socket.framesWithTag(McsTag.HeartbeatAck)[0]!;
+    expect(decodeHeartbeatAck(ack.payload).lastStreamIdReceived).toBe(3);
+    await h.tick(5 * MINUTE);
+    const ping = socket.framesWithTag(McsTag.HeartbeatPing)[0]!;
+    expect(decodeHeartbeatPing(ping.payload).lastStreamIdReceived).toBe(3);
+  });
+
+  it("skips a push with no readable persistent id, keeps the session, and acknowledges nothing for it", async () => {
+    const h = makeHarness();
+    const socket = await h.online();
+    await h.tick(MINUTE);
+    socket.send(rawFrame(McsTag.DataMessageStanza, UNDECODABLE_APP_DATA));
+    expect(socket.destroyed).toBe(false);
+    expect(h.client.state).toBe("online");
+    expect(h.pushes).toEqual([]);
+    expect(h.logsMatching(/could not be decoded/)[0]).toMatchObject({
+      level: "warn",
+      obj: {
+        tag: McsTag.DataMessageStanza,
+        bytes: UNDECODABLE_APP_DATA.length,
+        persistentId: null,
+      },
+    });
+    h.client.reconnectNow();
+    await h.tick();
+    h.lastSocket().open();
+    expect(loginPersistentIds(h.lastSocket().frames()[0]!.payload)).toEqual([]);
+  });
+
+  it.each([
+    ["HeartbeatPing", McsTag.HeartbeatPing],
+    ["HeartbeatAck", McsTag.HeartbeatAck],
+  ])("skips a %s that does not decode, still as proof of life", async (_name, tag) => {
+    const h = makeHarness();
+    const socket = await h.online();
+    await h.tick(5 * MINUTE);
+    expect(socket.framesWithTag(McsTag.HeartbeatPing)).toHaveLength(1);
+    // Its stream_id has the wrong wire type.
+    socket.send(rawFrame(tag, Uint8Array.of(0x0a, 0x00)));
+    expect(socket.destroyed).toBe(false);
+    expect(h.client.state).toBe("online");
+    expect(h.logsMatching(/heartbeat frame that could not be decoded/)).toEqual([
+      {
+        level: "warn",
+        obj: { tag, bytes: 2, error: "ProtocolError" },
+        msg: "fcm: skipping a heartbeat frame that could not be decoded",
+      },
+    ]);
+    if (tag === McsTag.HeartbeatPing) {
+      // A ping is still answered, with our own count: login response 1, the ping 2.
+      const acks = socket.framesWithTag(McsTag.HeartbeatAck);
+      expect(acks).toHaveLength(1);
+      expect(decodeHeartbeatAck(acks[0]!.payload).lastStreamIdReceived).toBe(2);
+    }
+    // It answered our ping: the ack timeout does not end the session.
+    await h.tick(MINUTE);
+    expect(socket.destroyed).toBe(false);
+    expect(h.checkins).toHaveLength(1);
   });
 
   it("delivers the good frames of a chunk before a bad one", async () => {
@@ -1122,7 +1285,7 @@ describe("reconnectNow()", () => {
     expect(h.checkins).toEqual([]);
   });
 
-  it("keeps an attempt that is checking in, connecting or logging in: never two sockets", async () => {
+  it("keeps a young attempt that is checking in, connecting or logging in: never two sockets", async () => {
     const h = makeHarness();
     let answer: (r: HttpsResponse) => void = () => {};
     h.setCheckin(() => new Promise((resolve) => (answer = resolve)));
@@ -1144,19 +1307,200 @@ describe("reconnectNow()", () => {
     expect(h.client.state).toBe("online");
   });
 
-  it("online, drops the socket and starts a fresh attempt at once", async () => {
+  it("online, keeps a session younger than 10 s, and replaces an older one at once", async () => {
     const h = makeHarness();
     const socket = await h.online();
-    await h.tick(2 * SECOND);
+    await h.tick(10 * SECOND - 1);
+    h.client.reconnectNow();
+    expect(socket.destroyed).toBe(false);
+    expect(h.client.state).toBe("online");
+    expect(h.logsMatching(/moments ago/)[0]?.level).toBe("debug");
+    await h.tick(1);
     h.client.reconnectNow();
     expect(socket.destroyed).toBe(true);
     expect(h.client.state).toBe("checking-in");
     await h.tick();
     expect(h.checkins).toHaveLength(2);
     expect(h.sockets).toHaveLength(2);
-    // A requested reconnect is not a failure, even soon after login.
+    // A requested reconnect is not a failure.
     expect(h.lastStatus()).toMatchObject({ state: "connecting", consecutiveFailures: 0 });
   });
+
+  it("online, replaces a session the wall clock says began before a sleep", async () => {
+    const h = makeHarness();
+    const socket = await h.online();
+    wallClockJump(HOUR);
+    h.client.reconnectNow();
+    expect(socket.destroyed).toBe(true);
+    await h.tick();
+    expect(h.checkins).toHaveLength(2);
+  });
+
+  it("online, a burst of calls makes one fresh attempt", async () => {
+    const h = makeHarness();
+    await h.online();
+    await h.tick(MINUTE);
+    for (let i = 0; i < 5; i++) h.client.reconnectNow();
+    await h.tick();
+    expect(h.checkins).toHaveLength(2);
+    expect(h.sockets).toHaveLength(2);
+  });
+
+  it("checking in, keeps a young attempt and takes over an old one", async () => {
+    const h = makeHarness();
+    const answers: ((r: HttpsResponse) => void)[] = [];
+    h.setCheckin(() => new Promise((resolve) => answers.push(resolve)));
+    h.client.start();
+    await h.tick();
+    expect(h.client.state).toBe("checking-in");
+    h.client.reconnectNow();
+    await h.tick();
+    expect(h.checkins).toHaveLength(1);
+    expect(h.checkins[0]?.signal?.aborted).toBe(false);
+    expect(h.logsMatching(/already under way/)[0]?.level).toBe("debug");
+
+    wallClockJump(HOUR);
+    h.client.reconnectNow();
+    expect(h.checkins[0]?.signal?.aborted).toBe(true);
+    expect(h.logsMatching(/stale/)[0]?.level).toBe("info");
+    await h.tick();
+    expect(h.checkins).toHaveLength(2);
+    // The abandoned check-in's late answer opens nothing.
+    answers[0]!(okCheckin());
+    await h.tick();
+    expect(h.sockets).toHaveLength(0);
+    expect(h.client.state).toBe("checking-in");
+    answers[1]!(okCheckin());
+    await h.tick();
+    expect(h.sockets).toHaveLength(1);
+    expect(h.lastStatus()).toEqual({
+      state: "connecting",
+      consecutiveFailures: 0,
+      consecutiveRejections: 0,
+    });
+  });
+
+  it("checking in, a burst of calls on an old attempt makes one fresh attempt", async () => {
+    const h = makeHarness();
+    h.setCheckin(() => new Promise(() => {}));
+    h.client.start();
+    await h.tick();
+    wallClockJump(HOUR);
+    for (let i = 0; i < 5; i++) h.client.reconnectNow();
+    await h.tick();
+    expect(h.checkins).toHaveLength(2);
+  });
+
+  it("connecting, keeps a young attempt and takes over an old one: one live socket", async () => {
+    const h = makeHarness();
+    h.client.start();
+    await h.tick();
+    expect(h.client.state).toBe("connecting");
+    h.client.reconnectNow();
+    expect(h.sockets).toHaveLength(1);
+    expect(h.sockets[0]?.destroyed).toBe(false);
+
+    wallClockJump(HOUR);
+    h.client.reconnectNow();
+    expect(h.sockets[0]?.destroyed).toBe(true);
+    expect(h.client.state).toBe("checking-in");
+    await h.tick();
+    expect(h.checkins).toHaveLength(2);
+    expect(h.sockets.filter((s) => !s.destroyed)).toHaveLength(1);
+    // The abandoned socket connecting late changes nothing.
+    h.sockets[0]!.open();
+    expect(h.client.state).toBe("connecting");
+    expect(h.sockets[0]!.written).toEqual([]);
+    h.lastSocket().open();
+    h.lastSocket().send(loginResponse());
+    expect(h.lastStatus()).toMatchObject({ state: "connected", consecutiveFailures: 0 });
+  });
+
+  it("logging in, keeps a young attempt and takes over an old one: one live socket", async () => {
+    const h = makeHarness();
+    h.client.start();
+    await h.tick();
+    h.lastSocket().open();
+    expect(h.client.state).toBe("logging-in");
+    h.client.reconnectNow();
+    expect(h.sockets[0]?.destroyed).toBe(false);
+
+    wallClockJump(HOUR);
+    h.client.reconnectNow();
+    expect(h.sockets[0]?.destroyed).toBe(true);
+    await h.tick();
+    expect(h.sockets).toHaveLength(2);
+    expect(h.sockets.filter((s) => !s.destroyed)).toHaveLength(1);
+    // A late login response on the abandoned socket is ignored.
+    h.sockets[0]!.send(loginResponse());
+    expect(h.client.state).toBe("connecting");
+    expect(h.statuses.some((s) => s.state === "connected")).toBe(false);
+    h.lastSocket().open();
+    h.lastSocket().send(loginResponse());
+    expect(h.lastStatus()).toMatchObject({ state: "connected", consecutiveFailures: 0 });
+  });
+
+  it("keeps an attempt in flight when the clock has stepped backwards", async () => {
+    const h = makeHarness();
+    h.client.start();
+    await h.tick();
+    h.lastSocket().open();
+    vi.setSystemTime(Date.now() - HOUR);
+    h.client.reconnectNow();
+    expect(h.sockets).toHaveLength(1);
+    expect(h.sockets[0]?.destroyed).toBe(false);
+    expect(h.client.state).toBe("logging-in");
+  });
+
+  it("a take-over leaves the failure counts and the backoff steps as they were", async () => {
+    const h = makeHarness();
+    const answers: ((r: HttpsResponse) => void)[] = [];
+    h.setCheckin(status(401));
+    h.client.start();
+    await h.tick();
+    const failed = { consecutiveFailures: 1, consecutiveRejections: 1, lastFailure: "credentials" };
+    expect(h.lastStatus()).toMatchObject(failed);
+    h.setCheckin(() => new Promise((resolve) => answers.push(resolve)));
+    await h.tick(5 * SECOND);
+    expect(h.client.state).toBe("checking-in");
+
+    wallClockJump(HOUR);
+    h.client.reconnectNow();
+    await h.tick();
+    expect(h.checkins).toHaveLength(3);
+    expect(h.lastStatus()).toMatchObject(failed);
+    // The slow step carries on: the next refusal waits 10 s, not 5 s.
+    answers[1]!(await status(500)());
+    await h.tick();
+    expect(h.lastStatus()).toMatchObject({ consecutiveFailures: 2, lastFailure: "refused" });
+    await h.tick(10 * SECOND - 1);
+    expect(h.checkins).toHaveLength(3);
+    await h.tick(1);
+    expect(h.checkins).toHaveLength(4);
+  });
+
+  it.each(["checking-in", "logging-in"])(
+    "destroy() after taking over an attempt %s leaves no socket or timer",
+    async (state) => {
+      const h = makeHarness();
+      if (state === "checking-in") h.setCheckin(() => new Promise(() => {}));
+      h.client.start();
+      await h.tick();
+      if (state === "logging-in") h.lastSocket().open();
+      expect(h.client.state).toBe(state);
+      wallClockJump(HOUR);
+      h.client.reconnectNow();
+      await h.tick();
+      if (state === "logging-in") h.lastSocket().open();
+      h.client.destroy();
+      expect(h.sockets.every((s) => s.destroyed)).toBe(true);
+      if (state === "checking-in") {
+        expect(h.checkins.every((c) => c.signal?.aborted)).toBe(true);
+      }
+      await h.tick();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
 
   it("in backoff, skips the wait", async () => {
     const h = makeHarness();

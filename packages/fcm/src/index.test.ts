@@ -31,7 +31,7 @@ function makeFakeDriver(): {
   const driver: PushDriver = {
     register: vi.fn(async () => ({
       fcm: { fcm: { token: "device-token-abc" }, keys: { privateKey: "pk" } },
-      gcm: { androidId: "111", securityToken: "sec-222" },
+      gcm: { androidId: "111", securityToken: "222" },
     })),
     listen: vi.fn(async (_creds, _ids, cb): Promise<PushConnection> => {
       onPush = cb;
@@ -82,7 +82,7 @@ function entityPairingBody() {
 
 const baseCreds: FcmCredentials = {
   fcm: { fcm: { token: "device-token-abc" } },
-  gcm: { androidId: "111", securityToken: "sec-222" },
+  gcm: { androidId: "111", securityToken: "222" },
   expoPushToken: "ExponentPushToken[xyz]",
   steamAuthToken: "STEAM-OLD",
   steamTokenExpiresAt: "2026-01-01T00:00:00.000Z",

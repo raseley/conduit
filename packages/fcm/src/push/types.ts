@@ -32,8 +32,11 @@ export interface PushConnection {
   destroy(): void;
   /**
    * Drop the connection and connect again at once, skipping any backoff wait
-   * (but not a `Retry-After` Google asked for). A no-op when destroyed or while
-   * an attempt is already under way.
+   * (but not a `Retry-After` Google asked for). A session or an attempt in
+   * flight is replaced only when it began at least a short minimum age ago
+   * (10 s in the real client); a younger one is kept, so a burst of calls
+   * churns nothing fresh. An attempt that is replaced is abandoned whole
+   * (never two sockets) and not counted as a failure. A no-op when destroyed.
    */
   reconnectNow(): void;
 }

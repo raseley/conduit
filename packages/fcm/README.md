@@ -78,12 +78,19 @@ give the detail and the reasons for each value.
   send the ids received since the last login (a session that collects 500
   reconnects on purpose, so the list stays short). The service also drops any id
   it has seen, and reports each new one as `pushHandled` for the host to persist.
-  A push that does not decode is skipped, its id still acknowledged when it can
-  be read, so one bad push cannot hold back the ones behind it.
+  It remembers the newest 500 ids (the host's persisted list keeps 500 too), and
+  forgets them when the device changes, since ids belong to one device. A push
+  that does not decode is skipped, its id still acknowledged when it can be
+  read, so one bad push cannot hold back the ones behind it; a heartbeat that
+  does not decode is skipped the same way.
 - **Reconnects**: immediate after a dropped connection that had held; otherwise
   fast (1 s to 30 s) when Google never answered and slow (5 s to 10 minutes) when
-  it answered but refused, forever, with a ±30% spread. A check-in `Retry-After`
-  is a minimum wait, which even `reconnectNow()` keeps.
+  it answered but refused, forever, with a ±30% spread. Each speed keeps its own
+  step, and both start afresh only when a connection that held for 10 s ends, so
+  on a flaky network that alternates between the two kinds of failure the slow
+  speed still climbs to its 10-minute cap. A check-in `Retry-After` is a minimum
+  wait, which even `reconnectNow()` keeps. At the fast cap, one line says the
+  retries go quiet; the rest of the outage is logged at `debug`.
 
 ### Known weak spots
 
@@ -145,8 +152,14 @@ unusable. Whether Google can be reached is reported only through
 the same device (same `androidId` and `securityToken`) it only merges the
 persistent ids; with different ids it replaces the connection. A generation number
 on every `PushStatus` tells which start it belongs to, and status from a replaced
-connection is dropped. `reconnectNow()` drops the connection and connects again
-at once, skipping any backoff wait (for example after the PC wakes).
+connection is dropped (pushes are not: a push is a real event whichever
+connection carried it). Ids that fail the local check are rejected before a
+working listener is touched. `reconnectNow()` drops the connection and connects
+again at once, skipping any backoff wait (for example after the PC wakes). One
+age rule applies in every state: a session, or an attempt still checking in,
+connecting or logging in, is replaced only if it began at least 10 s ago (across
+a sleep the clock jumps, so a pre-sleep one always qualifies); a younger one is
+kept, so a burst of calls churns nothing. Replacing an attempt is not a failure.
 
 ### Events (`FcmEventMap`)
 

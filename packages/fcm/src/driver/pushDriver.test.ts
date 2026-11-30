@@ -364,6 +364,8 @@ describe("createMcsDriver.listen", () => {
     await vi.advanceTimersByTimeAsync(0);
     h.sockets[0]!.open();
     h.sockets[0]!.send(loginResponse());
+    // A session younger than the minimum age is kept; this one is old enough.
+    await vi.advanceTimersByTimeAsync(10_000);
 
     connection.reconnectNow();
     await vi.advanceTimersByTimeAsync(0);

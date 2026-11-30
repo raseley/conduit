@@ -17,8 +17,8 @@ import { decodePush } from "./decode.js";
 import { AuthError, PairingError } from "./errors.js";
 import { FACEPUNCH_LOGIN_URL, RUSTPLUS_FCM_CONFIG, RUSTPLUS_FCM_SENDER_ID } from "./constants.js";
 import {
+  checkListenCredentials,
   createMcsDriver,
-  readDeviceIds,
   type AndroidFcmConfig,
   type DriverStatus,
   type PushConnection,
@@ -29,6 +29,8 @@ import {
 import { createCompanionRegister, type CompanionRegisterFn } from "./net/companion.js";
 import { createExpoExchange, type ExpoExchangeFn } from "./net/expo.js";
 import type { FetchFn } from "./net/fetch.js";
+import { MAX_SESSION_PERSISTENT_IDS } from "./push/mcs-client.js";
+import type { DeviceCredentials } from "./push/messages.js";
 import { noopLogger, redact, type Logger } from "./redact.js";
 import type {
   AlarmNotification,
@@ -85,10 +87,19 @@ export interface FcmEventMap {
 }
 
 /** The device ids a connection logs in with, compared to spot a credentials change. */
-interface DeviceKey {
-  androidId: unknown;
-  securityToken: unknown;
-}
+type DeviceKey = DeviceCredentials;
+
+/**
+ * The most persistent ids the service remembers, oldest dropped first. Every
+ * one of them goes into the first login of a (re)start, so without a bound a
+ * long run would grow both memory and that login without limit. 500 matches
+ * the host's persisted list (bot-core's `MAX_PERSISTENT_IDS`, which also keeps
+ * the newest 500, and which fcm cannot import: bot-core depends on fcm) and
+ * the client's own per-session bound, so a first login is never longer than a
+ * session's. Google stops redelivering a push within weeks and Rust+ sends a
+ * handful a day, so the newest 500 cover every push that could be replayed.
+ */
+export const MAX_SEEN_PERSISTENT_IDS = MAX_SESSION_PERSISTENT_IDS;
 
 /** The connection of one generation: still opening (`connection` unset), or open. */
 interface ActiveListener {
@@ -122,8 +133,16 @@ export class FcmService extends EventEmitter {
   private listener?: ActiveListener;
   /** The latest status of the push connection; undefined until one is known. */
   private status?: PushStatus;
-  /** Seen persistent ids, to suppress replays across reconnects. */
+  /**
+   * Seen persistent ids, to suppress replays across reconnects: insertion
+   * ordered, capped at {@link MAX_SEEN_PERSISTENT_IDS}. They belong to one
+   * device, {@link seenIdsDevice}, and are forgotten when it changes, as
+   * Chrome wipes its store on a new device: another device's ids mean
+   * nothing to Google for this one.
+   */
   private readonly seenIds = new Set<string>();
+  /** The device {@link seenIds} belong to; undefined before the first start. */
+  private seenIdsDevice?: DeviceKey;
   /** Resolver for the Steam token captured out of band during register(). */
   private steamTokenResolver?: (token: string) => void;
 
@@ -247,11 +266,25 @@ export class FcmService extends EventEmitter {
    * Called again for the same device (same `androidId` and `securityToken`)
    * while listening, or while a start is still arming, it only merges the
    * persistent ids: the connection is kept. Called with different device ids,
-   * it closes the old connection and opens a new one.
+   * it closes the old connection and opens a new one, and forgets the ids
+   * seen for the old device. Device ids that fail the driver's local check
+   * are rejected before anything is touched, so a working listener and its
+   * status stay as they were.
    */
   startListening(credentials: FcmCredentials, persistentIds: string[] = []): Promise<void> {
-    for (const id of persistentIds) this.seenIds.add(id);
-    const device = readDeviceIds(credentials.gcm);
+    let device: DeviceKey;
+    try {
+      // The driver's own check, made first: ids that cannot work must not
+      // tear down a listener that does.
+      device = checkListenCredentials(credentials);
+    } catch (err) {
+      this.log.warn(
+        { error: (err as Error).message },
+        "fcm: push listener could not start: unusable device ids",
+      );
+      return Promise.reject(err);
+    }
+    this.rememberIdsFor(device, persistentIds);
     const current = this.listener;
     if (current && sameDevice(current.device, device)) {
       this.log.debug(
@@ -295,8 +328,10 @@ export class FcmService extends EventEmitter {
 
   /**
    * Drop the push connection and connect again at once, skipping any backoff
-   * wait (for example after the PC wakes from sleep). A no-op when not
-   * listening, or while the connection is already being made.
+   * wait (for example after the PC wakes from sleep). A session or an attempt
+   * younger than the connection's minimum age (10 s) is kept, so a resume
+   * that fires twice changes nothing; an older attempt still in flight is
+   * abandoned and replaced. A no-op when not listening.
    */
   reconnectNow(): void {
     const connection = this.listener?.connection;
@@ -315,7 +350,13 @@ export class FcmService extends EventEmitter {
       connection = await this.driver.listen(
         { fcm: credentials.fcm, gcm: credentials.gcm },
         [...this.seenIds],
-        (push) => this.handlePush(push),
+        // Pushes are not gated by generation, unlike status: a push is a real
+        // event (an alarm, a pairing) whichever connection carried it, and the
+        // driver's contract (no callback after destroy()) means the real one
+        // never sends one from a replaced connection. A gate would only risk
+        // dropping real alarms should the generation bookkeeping ever slip.
+        // The device is passed so ids stay with the device they belong to.
+        (push) => this.handlePush(push, listener.device),
         (status) => this.onDriverStatus(generation, status),
       );
     } catch (err) {
@@ -393,15 +434,47 @@ export class FcmService extends EventEmitter {
     this.emit("pushStatusChanged", { ...status });
   }
 
-  /** Decode + route a single push, deduping by persistentId. */
-  private handlePush(push: RawPush) {
+  /**
+   * Remember `ids` as seen for `device`, first forgetting those of another
+   * device: ids belong to the device whose login acknowledges them.
+   */
+  private rememberIdsFor(device: DeviceKey, ids: readonly string[]): void {
+    if (this.seenIdsDevice !== undefined && !sameDevice(this.seenIdsDevice, device)) {
+      this.log.info(
+        { forgotten: this.seenIds.size },
+        "fcm: push device changed; forgetting the previous device's push ids",
+      );
+      this.seenIds.clear();
+    }
+    this.seenIdsDevice = device;
+    for (const id of ids) this.rememberId(id);
+  }
+
+  /** Add one seen id, dropping the oldest past {@link MAX_SEEN_PERSISTENT_IDS}. */
+  private rememberId(id: string): void {
+    if (this.seenIds.has(id)) return;
+    this.seenIds.add(id);
+    if (this.seenIds.size > MAX_SEEN_PERSISTENT_IDS) {
+      const oldest = this.seenIds.values().next().value;
+      if (oldest !== undefined) this.seenIds.delete(oldest);
+    }
+  }
+
+  /**
+   * Decode + route a single push, deduping by persistentId against the ids of
+   * the device whose connection carried it. A push from a replaced connection
+   * for another device (which the real driver never sends) is still routed,
+   * but its id is not added to the current device's ids.
+   */
+  private handlePush(push: RawPush, device: DeviceKey) {
     const { persistentId, notification } = push;
-    if (persistentId) {
+    const ownDevice = this.seenIdsDevice !== undefined && sameDevice(device, this.seenIdsDevice);
+    if (persistentId && ownDevice) {
       if (this.seenIds.has(persistentId)) {
         this.log.debug({ persistentId }, "fcm: dropping replayed push");
         return;
       }
-      this.seenIds.add(persistentId);
+      this.rememberId(persistentId);
     }
 
     // Copied onto every decoded push, so consumers can tell a fresh push from

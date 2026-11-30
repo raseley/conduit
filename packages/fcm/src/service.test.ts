@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 
 import type { DriverStatus, PushDriver, PushStatus, RawPush } from "./driver/pushDriver.js";
 import { ConnectionError } from "./errors.js";
-import { FcmService } from "./service.js";
+import { FcmService, MAX_SEEN_PERSISTENT_IDS } from "./service.js";
 import type { FcmCredentials, FcmRawCredentials } from "./types.js";
 
 /** One `listen()` call the fake driver received, which the test settles. */
@@ -170,7 +170,8 @@ describe("FcmService push status", () => {
     await first;
     calls[0]!.onStatus(connected);
 
-    const second = svc.startListening(creds("bad", "ids"));
+    // Well-formed ids the driver still refuses.
+    const second = svc.startListening(creds("333", "444"));
     calls[1]!.reject(new ConnectionError("bad ids", { failure: "credentials" }));
 
     await expect(second).rejects.toBeInstanceOf(ConnectionError);
@@ -241,8 +242,8 @@ describe("FcmService.startListening lifecycle", () => {
     expect(calls).toHaveLength(2);
     expect(calls[0]!.destroyed).toBe(1);
     expect(calls[1]!.credentials.gcm).toEqual({ androidId: "111", securityToken: "999" });
-    // The handled ids carry over to the new connection's login.
-    expect(calls[1]!.persistentIds).toEqual(["a"]);
+    // Ids belong to a device: the old device's are not sent at the new one's login.
+    expect(calls[1]!.persistentIds).toEqual([]);
 
     await svc.startListening(creds("555", "999"));
     expect(calls).toHaveLength(3);
@@ -325,6 +326,33 @@ describe("FcmService.startListening lifecycle", () => {
     await retry;
   });
 
+  it.each([
+    ["a missing androidId", { securityToken: "444" }],
+    ["a malformed androidId", { androidId: "abc", securityToken: "444" }],
+    ["a missing securityToken", { androidId: "333" }],
+    ["a malformed securityToken", { androidId: "333", securityToken: "sec-444" }],
+  ])("a start with %s rejects before touching the working listener", async (_label, gcm) => {
+    const { driver, calls } = makeDriver();
+    const svc = new FcmService({ driver });
+    const seen = recordStatuses(svc);
+    await svc.startListening(creds(), ["a"]);
+    calls[0]!.onStatus(connected);
+
+    const bad = svc.startListening({ ...creds(), gcm }, ["b"]);
+
+    await expect(bad).rejects.toBeInstanceOf(ConnectionError);
+    await expect(bad).rejects.toMatchObject({ failure: "credentials" });
+    // The driver was never asked, and the working listener is untouched.
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.destroyed).toBe(0);
+    expect(seen).toEqual([{ ...connected, generation: 1 }]);
+    expect(svc.pushStatus).toEqual({ ...connected, generation: 1 });
+    calls[0]!.onStatus(connecting);
+    expect(svc.pushStatus).toEqual({ ...connecting, generation: 1 });
+    svc.reconnectNow();
+    expect(calls[0]!.reconnects).toBe(1);
+  });
+
   it("starts again after a stop", async () => {
     const { driver, calls } = makeDriver();
     const svc = new FcmService({ driver });
@@ -336,6 +364,76 @@ describe("FcmService.startListening lifecycle", () => {
     expect(calls).toHaveLength(2);
     calls[1]!.onStatus(connecting);
     expect(svc.pushStatus).toEqual({ ...connecting, generation: 3 });
+  });
+});
+
+describe("FcmService seen persistent ids", () => {
+  it("a same-device restart sends the ids passed in and those handled since", async () => {
+    const { driver, calls } = makeDriver();
+    const svc = new FcmService({ driver });
+    await svc.startListening(creds(), ["a"]);
+    calls[0]!.onPush(pairingPush("b"));
+    await svc.stopListening();
+
+    await svc.startListening(creds());
+
+    expect(calls[1]!.persistentIds).toEqual(["a", "b"]);
+  });
+
+  it("forgets the previous device's ids when the device changes, even after a stop", async () => {
+    const { driver, calls } = makeDriver();
+    const svc = new FcmService({ driver });
+    const routed: string[] = [];
+    svc.on("serverPairing", () => routed.push("pairing"));
+    await svc.startListening(creds("111", "222"), ["a"]);
+    calls[0]!.onPush(pairingPush("b"));
+    await svc.stopListening();
+
+    await svc.startListening(creds("333", "444"), ["c"]);
+
+    expect(calls[1]!.persistentIds).toEqual(["c"]);
+    // An id seen only on the old device is new to this one.
+    calls[1]!.onPush(pairingPush("b"));
+    expect(routed).toEqual(["pairing", "pairing"]);
+  });
+
+  it(`keeps at most ${MAX_SEEN_PERSISTENT_IDS} ids, dropping the oldest first`, async () => {
+    const { driver, calls } = makeDriver();
+    const svc = new FcmService({ driver });
+    const ids = Array.from({ length: MAX_SEEN_PERSISTENT_IDS + 100 }, (_, i) => `p${i}`);
+    await svc.startListening(creds(), ids);
+    expect(calls[0]!.persistentIds).toEqual(ids.slice(-MAX_SEEN_PERSISTENT_IDS));
+
+    // A push handled now evicts the oldest remaining id.
+    calls[0]!.onPush(pairingPush("new"));
+    await svc.stopListening();
+    await svc.startListening(creds());
+    const sent = calls[1]!.persistentIds;
+    expect(sent).toHaveLength(MAX_SEEN_PERSISTENT_IDS);
+    expect(sent[0]).toBe("p101");
+    expect(sent.at(-1)).toBe("new");
+  });
+
+  it("delivers, once, a push that a replaced connection emits, keeping its id off the new device", async () => {
+    const { driver, calls } = makeDriver();
+    const svc = new FcmService({ driver });
+    const routed: string[] = [];
+    const handled: string[] = [];
+    svc.on("serverPairing", () => routed.push("pairing"));
+    svc.on("pushHandled", (id: string) => handled.push(id));
+    await svc.startListening(creds("111", "222"));
+    await svc.startListening(creds("333", "444"));
+    expect(calls[0]!.destroyed).toBe(1);
+
+    // Pushes are not gated by generation: a real alarm is never dropped.
+    calls[0]!.onPush(pairingPush("old"));
+
+    expect(routed).toEqual(["pairing"]);
+    expect(handled).toEqual(["old"]);
+    // The id belongs to the old device, so the new device's next login leaves it out.
+    await svc.stopListening();
+    await svc.startListening(creds("333", "444"));
+    expect(calls[2]!.persistentIds).toEqual([]);
   });
 });
 

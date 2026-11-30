@@ -17,8 +17,9 @@
  *
  * One attempt: a GCM check-in with the stored ids (`checkin.ts`), a socket to
  * port 5228 (443 if that fails), the version byte and a `LoginRequest`, and a
- * `LoginResponse` within 30 s. The client retries forever; it reports how it
- * is doing only through `onStatus`.
+ * `LoginResponse` within 30 s. The client retries forever, on two backoff
+ * speeds that each keep their own step (see {@link DEFAULT_MCS_TIMING}); it
+ * reports how it is doing only through `onStatus`.
  */
 
 import type { Duplex } from "node:stream";
@@ -109,6 +110,7 @@ export interface McsTiming {
   minServerHeartbeatMs: number;
   heartbeatAckTimeoutMs: number;
   stableLoginMs: number;
+  reconnectMinAgeMs: number;
   fastBackoffInitialMs: number;
   fastBackoffMaxMs: number;
   slowBackoffInitialMs: number;
@@ -163,10 +165,29 @@ export const DEFAULT_MCS_TIMING: Readonly<McsTiming> = Object.freeze({
    */
   stableLoginMs: 10_000,
   /**
+   * How old an attempt or a session must be before `reconnectNow()` replaces
+   * it. Its main caller is the wake from sleep: an attempt or a session begun
+   * before the sleep is dead, and the wall clock jumps across the sleep, so it
+   * always reads as older than this; one begun after the wake reads as young
+   * and is kept. So a resume that fires twice, or a burst of calls, never
+   * churns a fresh attempt or a healthy new session, and a backwards clock
+   * step reads as young too, which only keeps what is there.
+   */
+  reconnectMinAgeMs: 10_000,
+  /**
    * Fast backoff, when Google never answered (no network, DNS, a check-in
    * with no response): 1 s, doubling, capped at 30 s. Google sees none of
    * these attempts, so retrying briskly costs nothing and gets alarms flowing
    * again soon after the network returns. The same steps as rustplus-client.
+   *
+   * Each speed keeps its own step: a failure advances only its own speed's,
+   * and neither resets when the kind of failure changes; both reset only when
+   * a session that held for {@link stableLoginMs} ends. On a flaky network
+   * whose failures alternate between the two kinds, resetting on every switch
+   * would keep the waits at 1 s and 5 s forever, so Google would see a refused
+   * check-in or login every few seconds and the 10-minute cap would never
+   * apply. A long local outage still advances only the fast step, so the first
+   * failure Google sees starts the slow speed at 5 s.
    */
   fastBackoffInitialMs: 1_000,
   fastBackoffMaxMs: 30_000,
@@ -287,6 +308,12 @@ interface Session {
   frameCount: number;
   /** When the login succeeded; undefined while logging in. */
   loggedInAt?: number;
+  /**
+   * Set when the login has held for {@link McsTiming.stableLoginMs}, by the
+   * stable timer: the flap guard trusts it over the wall clock, which can step
+   * backwards during a long session.
+   */
+  stable: boolean;
   /** The ping interval chosen at login. */
   heartbeatMs: number;
   /** Our listeners, so teardown removes exactly these. */
@@ -365,11 +392,18 @@ export class McsClient implements PushConnection {
   private consecutiveFailures = 0;
   private consecutiveRejections = 0;
   private lastFailure: PushFailure | undefined;
-  private backoffSpeed: BackoffSpeed | undefined;
-  /** Steps taken on the current backoff speed. */
-  private backoffStep = 0;
-  /** Retries scheduled at the fast cap since the counter last reset. */
+  /**
+   * Steps taken on each backoff speed. A failure advances only its own
+   * speed's; both reset only when a session that held ends (see the fast
+   * backoff at {@link DEFAULT_MCS_TIMING} for why not on a change of speed).
+   */
+  private readonly backoffSteps: Record<BackoffSpeed, number> = { fast: 0, slow: 0 };
+  /** Retries scheduled at the fast cap since the steps last reset. */
   private fastCapRetries = 0;
+  /** Whether the retry just scheduled was logged at `debug`, for its attempt's line. */
+  private quietRetry = false;
+  /** When the current attempt began (ms epoch), for `reconnectNow()`'s age rule. */
+  private attemptStartedAt = 0;
   /**
    * When the wait Google asked for with `Retry-After` ends (ms epoch), while a
    * backoff honours one; `reconnectNow()` never retries before it.
@@ -421,19 +455,40 @@ export class McsClient implements PushConnection {
   }
 
   /**
-   * Drop the connection and connect again at once, skipping backoff: online,
-   * the socket is closed and a fresh attempt starts; in `backoff`, the wait is
-   * cancelled, except that a `Retry-After` from Google is still waited out
-   * (the wait is cut to where it ends). While an attempt is already under way (checking in, connecting
-   * or logging in) that attempt is kept, so there is never a second socket;
-   * a no-op before the first attempt and after `destroy()`.
+   * Drop the connection and connect again at once, skipping backoff. One age
+   * rule, {@link McsTiming.reconnectMinAgeMs}, applies in every state, so a
+   * burst of calls (a resume that fires twice) never churns what is fresh:
+   *
+   * - online: a session that logged in at least that long ago is closed and a
+   *   fresh attempt starts (not counted as a failure); a younger one is kept.
+   * - checking in, connecting or logging in: an attempt that began at least
+   *   that long ago is taken over: its check-in is aborted, its socket closed,
+   *   and a fresh attempt starts at once, with no failure counted and the
+   *   backoff steps untouched. A younger attempt is kept. Never two sockets.
+   * - backoff: the wait is cancelled, except that a `Retry-After` from Google
+   *   is still waited out (the wait is cut to where it ends).
+   * - before the first attempt and after `destroy()`: a no-op.
+   *
+   * The main caller is the wake from sleep: what began before the sleep is
+   * dead, and the wall clock jumps across the sleep, so it reads as old.
    */
   reconnectNow(): void {
+    const minAgeMs = this.timing.reconnectMinAgeMs;
     switch (this.currentState) {
-      case "online":
-        this.log.info({ port: this.session?.port }, "fcm: reconnecting the push connection now");
+      case "online": {
+        const session = this.session;
+        const heldMs = session?.loggedInAt === undefined ? 0 : this.now() - session.loggedInAt;
+        if (heldMs < minAgeMs) {
+          this.log.debug(
+            { heldMs, minAgeMs },
+            "fcm: push connection logged in moments ago; keeping it",
+          );
+          return;
+        }
+        this.log.info({ port: session?.port, heldMs }, "fcm: reconnecting the push connection now");
         this.endSession("reconnect requested", { immediate: true });
         return;
+      }
       case "backoff": {
         const now = this.now();
         const until = this.retryAfterUntil;
@@ -453,12 +508,28 @@ export class McsClient implements PushConnection {
       }
       case "checking-in":
       case "connecting":
-      case "logging-in":
-        this.log.debug(
-          { state: this.currentState },
-          "fcm: push connection attempt already under way",
+      case "logging-in": {
+        const ageMs = this.now() - this.attemptStartedAt;
+        if (ageMs < minAgeMs) {
+          this.log.debug(
+            { state: this.currentState, ageMs, minAgeMs },
+            "fcm: push connection attempt already under way; keeping it",
+          );
+          return;
+        }
+        this.log.info(
+          { state: this.currentState, ageMs, attempt: this.attempt },
+          "fcm: push connection attempt is stale; starting a fresh one now",
         );
+        // Not a failure: the counters and the backoff steps are untouched.
+        // `beginAttempt` bumps the epoch, so a late reply from the abandoned
+        // check-in or socket is ignored.
+        this.abortCheckin();
+        this.clearTimer("loginTimer");
+        this.closeSocket();
+        this.beginAttempt();
         return;
+      }
       default:
         return;
     }
@@ -477,6 +548,7 @@ export class McsClient implements PushConnection {
     this.clearTimer("backoffTimer");
     this.abortCheckin();
     this.closeSocket();
+    this.resetBackoff();
     if (wasStarted) this.log.info({}, "fcm: push connection closed");
   }
 
@@ -487,12 +559,13 @@ export class McsClient implements PushConnection {
     this.clearTimer("backoffTimer");
     const epoch = ++this.epoch;
     this.attempt++;
+    this.attemptStartedAt = this.now();
     this.currentState = "checking-in";
-    // Quiet at the fast cap after the first few, like the retry line.
-    this.log[this.fastCapQuiet() ? "debug" : "info"](
-      { attempt: this.attempt },
-      "fcm: push connection attempt",
-    );
+    // Quiet when the retry that led here was, so a long outage writes no
+    // line per attempt.
+    const quiet = this.quietRetry;
+    this.quietRetry = false;
+    this.log[quiet ? "debug" : "info"]({ attempt: this.attempt }, "fcm: push connection attempt");
     this.report();
     if (this.isStale(epoch)) return;
 
@@ -573,6 +646,7 @@ export class McsClient implements PushConnection {
       port,
       framer: createFramer(),
       frameCount: 0,
+      stable: false,
       heartbeatMs: this.timing.heartbeatIntervalMs,
       listeners: [],
     };
@@ -768,7 +842,9 @@ export class McsClient implements PushConnection {
     this.armHeartbeat(session);
     switch (frame.tag) {
       case McsTag.HeartbeatPing:
-        decodeHeartbeatPing(frame.payload);
+        // Answered even when it does not decode: it is still a ping, and our
+        // ack carries only our own count.
+        this.decodeHeartbeat(frame, decodeHeartbeatPing);
         this.write(
           session,
           encodeFrame(
@@ -779,7 +855,7 @@ export class McsClient implements PushConnection {
         this.log.debug({ lastStreamIdReceived: session.frameCount }, "fcm: answered Google's ping");
         return;
       case McsTag.HeartbeatAck:
-        decodeHeartbeatAck(frame.payload);
+        this.decodeHeartbeat(frame, decodeHeartbeatAck);
         return;
       case McsTag.DataMessageStanza: {
         let stanza: DataMessageStanza;
@@ -845,6 +921,26 @@ export class McsClient implements PushConnection {
       },
       "fcm: skipping a push that could not be decoded",
     );
+  }
+
+  /**
+   * Decode a heartbeat frame, skipping one that does not decode, as a bad data
+   * stanza is skipped. Nothing in it is used (Google's stream ids only matter
+   * to Chromium's StreamAck, which this client leaves out), and it has already
+   * counted as a frame and as proof of life. Rebuilding instead would end a
+   * healthy session with no backoff, so a change in Google's format would
+   * loop every ping.
+   */
+  private decodeHeartbeat(frame: Frame, decode: (payload: Uint8Array) => unknown): void {
+    try {
+      decode(frame.payload);
+    } catch (err) {
+      // The tag and size only: never the payload.
+      this.log.warn(
+        { tag: frame.tag, bytes: frame.payload.byteLength, error: describe(err).name },
+        "fcm: skipping a heartbeat frame that could not be decoded",
+      );
+    }
   }
 
   /**
@@ -917,10 +1013,11 @@ export class McsClient implements PushConnection {
   }
 
   /**
-   * Once a login has held for {@link McsTiming.stableLoginMs}, the run of
-   * failures before it is over: the status's failure count and last failure
-   * are cleared and reported. The backoff steps are still judged when the
-   * connection ends (the flap guard in {@link endSession}).
+   * Once a login has held for {@link McsTiming.stableLoginMs}, the session is
+   * marked stable and the run of failures before it is over: the status's
+   * failure count and last failure are cleared and reported. The backoff
+   * steps are reset when the connection ends (the flap guard in
+   * {@link endSession}, which reads the mark).
    */
   private armStableTimer(session: Session): void {
     this.clearTimer("stableTimer");
@@ -928,6 +1025,7 @@ export class McsClient implements PushConnection {
     this.stableTimer = this.timers.setTimer(() => {
       this.stableTimer = undefined;
       if (this.isStale(epoch) || this.session !== session) return;
+      session.stable = true;
       if (this.consecutiveFailures === 0 && this.lastFailure === undefined) return;
       this.log.info(
         { port: session.port, consecutiveFailures: this.consecutiveFailures },
@@ -997,10 +1095,11 @@ export class McsClient implements PushConnection {
 
   /**
    * An online connection ended. The flap guard judges it: logged in for
-   * {@link McsTiming.stableLoginMs} or more, it was healthy, so every counter
-   * resets and the client reconnects at once; a shorter session counts as a
-   * slow-speed failure and waits. `immediate` (a requested reconnect) always
-   * reconnects at once.
+   * {@link McsTiming.stableLoginMs} or more (marked by the stable timer, or
+   * measured by the clock), it was healthy, so every counter and both backoff
+   * steps reset and the client reconnects at once; a shorter session counts
+   * as a slow-speed failure and waits. `immediate` (a requested reconnect)
+   * always reconnects at once.
    */
   private endSession(
     reason: string,
@@ -1009,14 +1108,14 @@ export class McsClient implements PushConnection {
     const session = this.session;
     const heldMs = session?.loggedInAt === undefined ? 0 : this.now() - session.loggedInAt;
     const port = session?.port;
+    // The mark first: a wall clock stepped backwards during a long session
+    // must not make it look like a flap.
+    const stable = session?.stable === true || heldMs >= this.timing.stableLoginMs;
     this.closeSocket();
-    const stable = heldMs >= this.timing.stableLoginMs;
     if (stable) {
       this.consecutiveFailures = 0;
       this.lastFailure = undefined;
-      this.backoffSpeed = undefined;
-      this.backoffStep = 0;
-      this.fastCapRetries = 0;
+      this.resetBackoff();
     }
     if (stable || extra.immediate) {
       this.log.info(
@@ -1052,20 +1151,16 @@ export class McsClient implements PushConnection {
     this.lastFailure = failure;
     if (failure === "credentials") this.consecutiveRejections++;
 
-    // Switching speed starts the new one at its first step, so a long local
-    // outage never sends the first failure Google sees straight to 10 minutes.
+    // Only this speed's step advances; the other keeps its place (see the fast
+    // backoff at DEFAULT_MCS_TIMING). So a long local outage never sends the
+    // first failure Google sees straight to 10 minutes.
     const speed: BackoffSpeed = failure === "network" ? "fast" : "slow";
-    if (speed !== this.backoffSpeed) {
-      this.backoffSpeed = speed;
-      this.backoffStep = 0;
-      this.fastCapRetries = 0;
-    }
     const initial =
       speed === "fast" ? this.timing.fastBackoffInitialMs : this.timing.slowBackoffInitialMs;
     const cap = speed === "fast" ? this.timing.fastBackoffMaxMs : this.timing.slowBackoffMaxMs;
-    const base = Math.min(cap, initial * 2 ** this.backoffStep);
+    const base = Math.min(cap, initial * 2 ** this.backoffSteps[speed]);
     // Bounded so the exponent can never overflow over a very long outage.
-    if (base < cap) this.backoffStep++;
+    if (base < cap) this.backoffSteps[speed]++;
     const spread = (this.random() * 2 - 1) * BACKOFF_JITTER;
     let delayMs = Math.max(0, Math.round(base * (1 + spread)));
     const { retryAfterMs, ...logDetail } = detail;
@@ -1081,7 +1176,13 @@ export class McsClient implements PushConnection {
     this.scheduleRetry(delayMs);
 
     if (speed === "fast" && base >= cap) this.fastCapRetries++;
-    this.log[this.fastCapQuiet() ? "debug" : "info"](
+    // Past the first FAST_CAP_INFO_RETRIES at the fast cap, the per-attempt
+    // lines (this retry and its attempt) go to `debug`, so a weekend without
+    // internet does not write two lines every 30 s. Only fast-speed retries go
+    // quiet: a slow one means Google answered, and it waits up to 10 minutes.
+    const quiet = speed === "fast" && this.fastCapRetries > FAST_CAP_INFO_RETRIES;
+    this.quietRetry = quiet;
+    this.log[quiet ? "debug" : "info"](
       {
         ...logDetail,
         failure,
@@ -1095,6 +1196,15 @@ export class McsClient implements PushConnection {
       },
       `fcm: push connection attempt failed (${reason}); retrying in ${delayMs} ms`,
     );
+    if (speed === "fast" && this.fastCapRetries === FAST_CAP_INFO_RETRIES + 1) {
+      // Once per quiet run (the count resets only when a session that held
+      // ends), so the info log still says the outage goes on, and where the
+      // rest of its lines went.
+      this.log.info(
+        { attempt: this.attempt, failure },
+        `fcm: push connection still failing; retrying about every ${Math.round(cap / 1000)} s, further attempts logged at debug`,
+      );
+    }
     this.report();
   }
 
@@ -1111,13 +1221,12 @@ export class McsClient implements PushConnection {
     }, delayMs);
   }
 
-  /**
-   * Past the first {@link FAST_CAP_INFO_RETRIES} retries at the fast cap, the
-   * per-attempt lines (the attempt and its retry) go to `debug`, so a weekend
-   * without internet does not write two lines every 30 s.
-   */
-  private fastCapQuiet(): boolean {
-    return this.fastCapRetries > FAST_CAP_INFO_RETRIES;
+  /** Both backoff speeds back to their first step, and the fast-cap count with them. */
+  private resetBackoff(): void {
+    this.backoffSteps.fast = 0;
+    this.backoffSteps.slow = 0;
+    this.fastCapRetries = 0;
+    this.quietRetry = false;
   }
 
   private write(session: Session, bytes: Uint8Array): void {
