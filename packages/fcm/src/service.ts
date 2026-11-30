@@ -6,8 +6,8 @@
  *  2. Listening      — persistent push connection, dedupe, decode, typed events.
  *  3. Credential lifecycle — expose creds for encrypted persistence + refresh().
  *
- * Every fragile/network thing is behind an injectable seam (the driver and the
- * two `fetch` functions), so this class is fully testable without real I/O and
+ * Every fragile/network thing is behind an injectable seam (the driver, the
+ * two network functions and the `fetch` they use), so this class is fully testable without real I/O and
  * the upstream push library never reaches past the driver.
  */
 
@@ -22,8 +22,9 @@ import {
   type PushConnection,
   type PushReceiverDriver,
 } from "./driver/pushReceiverDriver.js";
-import { registerWithCompanionApi, type CompanionRegisterFn } from "./net/companion.js";
-import { exchangeExpoPushToken, type ExpoExchangeFn } from "./net/expo.js";
+import { createCompanionRegister, type CompanionRegisterFn } from "./net/companion.js";
+import { createExpoExchange, type ExpoExchangeFn } from "./net/expo.js";
+import type { FetchFn } from "./net/fetch.js";
 import { noopLogger, redact, type Logger } from "./redact.js";
 import type {
   AlarmNotification,
@@ -41,6 +42,11 @@ export interface FcmServiceDeps {
   expoExchange?: ExpoExchangeFn;
   /** Companion API push registration / refresh. */
   companionRegister?: CompanionRegisterFn;
+  /**
+   * The `fetch` the default Expo and Companion calls use (defaults to the
+   * global). Ignored for a call whose function is injected above.
+   */
+  fetch?: FetchFn;
   /** Optional logger; defaults to a no-op (fcm is silent unless injected). */
   logger?: Logger;
   /** FCM sender id (override only for testing). */
@@ -88,8 +94,9 @@ export class FcmService extends EventEmitter {
     // socket lifecycle + raw-push arrivals are visible without extra wiring.
     this.log = deps.logger ?? noopLogger;
     this.driver = deps.driver ?? createPushReceiverDriver(undefined, this.log);
-    this.expoExchange = deps.expoExchange ?? exchangeExpoPushToken;
-    this.companionRegister = deps.companionRegister ?? registerWithCompanionApi;
+    this.expoExchange = deps.expoExchange ?? createExpoExchange({ fetch: deps.fetch });
+    this.companionRegister =
+      deps.companionRegister ?? createCompanionRegister({ fetch: deps.fetch });
     this.senderId = deps.senderId ?? RUSTPLUS_FCM_SENDER_ID;
     this.fcmConfig = deps.fcmConfig ?? RUSTPLUS_FCM_CONFIG;
   }
