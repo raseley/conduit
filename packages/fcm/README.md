@@ -79,7 +79,10 @@ give the detail and the reasons for each value.
   reconnects on purpose, so the list stays short). The service also drops any id
   it has seen, and reports each new one as `pushHandled` for the host to persist.
   It remembers the newest 500 ids (the host's persisted list keeps 500 too), and
-  forgets them when the device changes, since ids belong to one device. A push
+  forgets them when the device changes, since ids belong to one device. The
+  host's list has no device and is passed back whole at each start, so a host
+  that registers a new device should clear it, or the new device's first login
+  after a restart carries the old device's ids. A push
   that does not decode is skipped, its id still acknowledged when it can be
   read, so one bad push cannot hold back the ones behind it; a heartbeat that
   does not decode is skipped the same way.

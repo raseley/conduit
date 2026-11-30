@@ -414,7 +414,7 @@ describe("FcmService seen persistent ids", () => {
     expect(sent.at(-1)).toBe("new");
   });
 
-  it("delivers, once, a push that a replaced connection emits, keeping its id off the new device", async () => {
+  it("delivers, once, a push that a replaced connection emits, leaving its id out of the service's ids for the new device", async () => {
     const { driver, calls } = makeDriver();
     const svc = new FcmService({ driver });
     const routed: string[] = [];
@@ -430,7 +430,8 @@ describe("FcmService seen persistent ids", () => {
 
     expect(routed).toEqual(["pairing"]);
     expect(handled).toEqual(["old"]);
-    // The id belongs to the old device, so the new device's next login leaves it out.
+    // The id belongs to the old device, so the service leaves it out of the new
+    // device's next login; the host, whose list has no device, would pass it back.
     await svc.stopListening();
     await svc.startListening(creds("333", "444"));
     expect(calls[2]!.persistentIds).toEqual([]);

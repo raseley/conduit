@@ -437,6 +437,12 @@ export class FcmService extends EventEmitter {
   /**
    * Remember `ids` as seen for `device`, first forgetting those of another
    * device: ids belong to the device whose login acknowledges them.
+   *
+   * This keeps ids per device only within one service. The host's persisted
+   * list (every `pushHandled` id, newest 500) has no device, and is handed
+   * back here whole for whichever device is current, so after a restart the
+   * new device's first login also carries the old device's ids. Ids per device
+   * end to end need the host to clear its list when it registers a new device.
    */
   private rememberIdsFor(device: DeviceKey, ids: readonly string[]): void {
     if (this.seenIdsDevice !== undefined && !sameDevice(this.seenIdsDevice, device)) {
@@ -464,7 +470,9 @@ export class FcmService extends EventEmitter {
    * Decode + route a single push, deduping by persistentId against the ids of
    * the device whose connection carried it. A push from a replaced connection
    * for another device (which the real driver never sends) is still routed,
-   * but its id is not added to the current device's ids.
+   * but its id is not added to the service's ids for the current device. It is
+   * still reported as `pushHandled`, so the host's list, which has no device,
+   * keeps it (see {@link rememberIdsFor}).
    */
   private handlePush(push: RawPush, device: DeviceKey) {
     const { persistentId, notification } = push;

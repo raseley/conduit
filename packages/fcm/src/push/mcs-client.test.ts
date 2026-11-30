@@ -984,6 +984,10 @@ describe("frames", () => {
       socket.send(bad);
       expect(socket.destroyed).toBe(true);
       expect(h.pushes).toEqual([]);
+      // The session ends as a protocol error, not through the stream error's
+      // own handling, which would end it even had the stanza decoded.
+      expect(h.logsMatching(/^fcm: push stream protocol error$/)).toHaveLength(1);
+      expect(h.logsMatching(/Google reported a push stream error/)).toEqual([]);
       await h.tick();
       expect(h.checkins).toHaveLength(2);
     }
