@@ -301,7 +301,7 @@ describe("createMcsDriver.listen", () => {
       port: 5228,
     });
 
-    const sentSeconds = BigInt(NOW / 1000 - 3);
+    const sentMs = BigInt(NOW - 3000);
     socket.send(
       dataMessage({
         persistentId: "p1",
@@ -309,7 +309,7 @@ describe("createMcsDriver.listen", () => {
           ["body", '{"type":"server"}'],
           ["from", "sender"],
         ],
-        sent: sentSeconds,
+        sent: sentMs,
         queued: 2,
       }),
     );
@@ -318,7 +318,7 @@ describe("createMcsDriver.listen", () => {
       {
         persistentId: "p1",
         notification: { data: { body: '{"type":"server"}', from: "sender" } },
-        sentAt: Number(sentSeconds) * 1000,
+        sentAt: Number(sentMs),
         queuedMs: 2000,
         receivedAt: NOW,
       },

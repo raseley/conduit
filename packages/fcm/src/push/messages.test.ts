@@ -182,7 +182,7 @@ describe("decoding server frames", () => {
     });
   });
 
-  it("a DataMessageStanza: ids, app data, sent (seconds) and queued", () => {
+  it("a DataMessageStanza: ids, app data, sent and queued", () => {
     const { input, hex } = SERVER_FRAMES.dataMessage;
     expect(decodeDataMessageStanza(fromHex(hex))).toEqual({
       persistentId: input.persistentId,

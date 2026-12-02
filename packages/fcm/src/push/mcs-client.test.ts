@@ -864,7 +864,7 @@ describe("frames", () => {
     const h = makeHarness();
     const socket = await h.online();
     await h.tick(3 * SECOND);
-    const sent = Math.floor(Date.now() / 1000) - 2;
+    const sent = Date.now() - 2000;
     socket.send(
       dataMessage({
         persistentId: "0:1764000000000001%0000000000000000",
@@ -880,7 +880,7 @@ describe("frames", () => {
       {
         persistentId: "0:1764000000000001%0000000000000000",
         notification: { data: { body: '{"type":"server"}', channelId: "pairing" } },
-        sentAt: sent * 1000,
+        sentAt: sent,
         queuedMs: 1000,
         receivedAt: Date.now(),
       },
@@ -1119,18 +1119,20 @@ describe("frames", () => {
 
 describe("plausibleSentAt", () => {
   const now = Date.parse("2026-11-27T12:00:00Z");
-  const seconds = (ms: number): string => String(Math.floor(ms / 1000));
 
+  // Google sends `sent` in milliseconds, although mcs.proto documents seconds.
   it.each([
     ["absent", undefined, undefined],
     ["zero", "0", undefined],
     ["negative", "-5", undefined],
-    ["a second ago", seconds(now - 1000), now - 1000],
-    ["just under a day ahead", seconds(now + DAY), now + DAY],
-    ["more than a day ahead", seconds(now + DAY + 1000), undefined],
-    ["28 days ago", seconds(now - 28 * DAY), now - 28 * DAY],
-    ["more than 28 days ago", seconds(now - 28 * DAY - 1000), undefined],
-    ["in milliseconds by mistake", String(now), undefined],
+    ["not a number", "soon", undefined],
+    ["a second ago", String(now - 1000), now - 1000],
+    ["half a second ahead (clocks disagree)", String(now + 500), now + 500],
+    ["just under a day ahead", String(now + DAY), now + DAY],
+    ["more than a day ahead", String(now + DAY + 1), undefined],
+    ["28 days ago", String(now - 28 * DAY), now - 28 * DAY],
+    ["more than 28 days ago", String(now - 28 * DAY - 1), undefined],
+    ["in seconds, as mcs.proto documents", String(Math.floor(now / 1000)), undefined],
   ])("%s", (_label, sent, expected) => {
     expect(plausibleSentAt(sent, now)).toBe(expected);
   });

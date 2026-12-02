@@ -162,6 +162,7 @@ export const SERVER_FRAMES = {
       streamId: 5,
       lastStreamIdReceived: 4,
       ttl: 2419200,
+      // The codec reads any int64; live pushes carry milliseconds (see plausibleSentAt).
       sent: "1764000000",
       queued: 2,
       immediateAck: true,

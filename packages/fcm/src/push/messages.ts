@@ -325,11 +325,16 @@ export interface DataMessageStanza {
   /** The push's key/value data, in wire order. */
   appData: { key: string; value: string }[];
   /**
-   * When the sender sent it: `sent`, an int64 in SECONDS per mcs.proto, as a
-   * decimal string.
+   * When the sender sent it: `sent`, an int64 as a decimal string. Google sends
+   * milliseconds since the epoch, not the seconds mcs.proto documents (seen on
+   * every live push); `plausibleSentAt` in `mcs-client.ts` reads it.
    */
   sent?: string;
-  /** `queued`: how long Google held it before this flush, in seconds. */
+  /**
+   * `queued`: how long Google held it before this flush, in seconds per
+   * mcs.proto. Absent on every live push seen so far (none had been held), so
+   * the unit is not yet confirmed against the live service.
+   */
   queued?: number;
   /**
    * Whether `raw_data` (a binary, normally encrypted, payload) is present. The

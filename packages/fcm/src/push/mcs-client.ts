@@ -326,15 +326,18 @@ function isEncrypted(stanza: DataMessageStanza): boolean {
 }
 
 /**
- * The stanza's `sent` (seconds per mcs.proto) as ms, when plausible: dropped
- * if absent, zero or negative, more than a day ahead of `receivedAt`, or more
- * than 28 days behind it. A dropped time is unknown, never guessed.
+ * The stanza's `sent`, when plausible: dropped if absent, zero or negative,
+ * more than a day ahead of `receivedAt`, or more than 28 days behind it. A
+ * dropped time is unknown, never guessed.
+ *
+ * Google sends `sent` in milliseconds since the epoch, although mcs.proto
+ * documents seconds: every push captured from the live service carried a
+ * 13-digit value within a second of the time it was received.
  */
 export function plausibleSentAt(sent: string | undefined, receivedAt: number): number | undefined {
   if (sent === undefined) return undefined;
-  const seconds = Number(sent);
-  if (!Number.isFinite(seconds) || seconds <= 0) return undefined;
-  const ms = seconds * 1000;
+  const ms = Number(sent);
+  if (!Number.isFinite(ms) || ms <= 0) return undefined;
   if (ms > receivedAt + MAX_SENT_AHEAD_MS) return undefined;
   if (ms < receivedAt - MAX_SENT_BEHIND_MS) return undefined;
   return ms;
