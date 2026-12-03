@@ -4,7 +4,8 @@ import { ProtocolError } from "../errors.js";
 import { CHECKIN_REQUESTS, CHECKIN_RESPONSES } from "./fixtures/checkin.js";
 import { HEARTBEATS, LOGIN_REQUESTS, SERVER_FRAMES, SERVER_STREAM } from "./fixtures/mcs.js";
 import { encodeFrame } from "./framer.js";
-import { LEGACY_IDENTITY, type PushIdentity } from "./identity.js";
+import { PUSH_RECEIVER_IDENTITY } from "./fixtures/identity.js";
+import type { PushIdentity } from "./identity.js";
 import {
   decodeCheckinResponse,
   decodeClose,
@@ -20,6 +21,7 @@ import {
   loginDeviceId,
   MCS_VERSION,
   McsTag,
+  salvagePersistentId,
 } from "./messages.js";
 import { Writer } from "./wire.js";
 
@@ -28,14 +30,13 @@ const toHex = (bytes: Uint8Array): string => Buffer.from(bytes).toString("hex");
 
 /**
  * The legacy identity, pinned here rather than imported, so these byte-for-byte
- * tests stay valid whichever profile `identity.ts` ships.
+ * tests stay valid whatever identity `identity.ts` ships.
  */
 const PINNED_LEGACY: PushIdentity = {
-  name: "legacy",
   checkin: { deviceType: 3, chromePlatform: 2, chromeVersion: "63.0.3234.0", chromeChannel: 1 },
   login: { id: "chrome-63.0.3234.0", networkType: 1 },
   // Not used by these encoders; the registration values are pinned in register.test.ts.
-  registration: LEGACY_IDENTITY.registration,
+  registration: PUSH_RECEIVER_IDENTITY.registration,
 };
 
 describe("check-in request encoding matches push-receiver byte for byte", () => {
@@ -136,10 +137,9 @@ describe("login request encoding matches push-receiver byte for byte", () => {
 
   it("writes the identity it is given, not a built-in one", () => {
     const other: PushIdentity = {
-      name: "test",
       checkin: { ...PINNED_LEGACY.checkin, chromeVersion: "999.0.0.0" },
       login: { id: "chrome-999.0.0.0", networkType: 1 },
-      registration: LEGACY_IDENTITY.registration,
+      registration: PUSH_RECEIVER_IDENTITY.registration,
     };
     const login = Buffer.from(
       encodeLoginRequest(other, { androidId: "1", securityToken: "2", persistentIds: [] }),
@@ -181,7 +181,7 @@ describe("decoding server frames", () => {
     });
   });
 
-  it("a DataMessageStanza: ids, app data, sent (seconds) and queued", () => {
+  it("a DataMessageStanza: ids, app data, sent and queued", () => {
     const { input, hex } = SERVER_FRAMES.dataMessage;
     expect(decodeDataMessageStanza(fromHex(hex))).toEqual({
       persistentId: input.persistentId,
@@ -236,8 +236,8 @@ describe("decoding server frames", () => {
     for (const frame of Object.values(SERVER_FRAMES)) {
       expect(McsTag[frame.type as keyof typeof McsTag]).toBe(frame.tag);
     }
-    // The fixtures' tags and version byte are read from push-receiver's
-    // constants by the capture script, so this is not a self-check.
+    // The fixtures' tags and version byte were read from push-receiver's
+    // constants when the fixtures were captured, so this is not a self-check.
     expect(SERVER_STREAM.version).toBe(MCS_VERSION);
     expect(McsTag).toMatchObject({ HeartbeatPing: 0, HeartbeatAck: 1, LoginRequest: 2 });
   });
@@ -282,5 +282,23 @@ describe("decoders fail closed", () => {
     expect(decodeStreamErrorStanza(new Uint8Array([...known, ...unknown]))).toEqual({
       type: "kept",
     });
+  });
+});
+
+describe("salvagePersistentId", () => {
+  it("reads the id of a stanza the decoder rejects", () => {
+    const badValue = new Writer()
+      .message(7, (entry) => entry.string(1, "body").bytes(2, fromHex("c328")))
+      .string(9, "made-up-id")
+      .finish();
+    expect(() => decodeDataMessageStanza(badValue)).toThrow(ProtocolError);
+    expect(salvagePersistentId(badValue)).toBe("made-up-id");
+  });
+
+  it("is undefined, without throwing, when the id is absent or unreachable", () => {
+    expect(salvagePersistentId(new Writer().string(3, "from").finish())).toBeUndefined();
+    // Truncated before the id, and an id that is not UTF-8.
+    expect(salvagePersistentId(fromHex("3a05"))).toBeUndefined();
+    expect(salvagePersistentId(new Writer().bytes(9, fromHex("c328")).finish())).toBeUndefined();
   });
 });

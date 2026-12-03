@@ -245,6 +245,7 @@ function makePairing(overrides: Partial<PairingNotification> = {}): PairingNotif
     port: 28017,
     playerId: "76561198000000000",
     playerToken: "tok-a",
+    receivedAt: 1_000,
     ...overrides,
   } as PairingNotification;
 }

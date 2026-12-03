@@ -14,14 +14,22 @@
  */
 
 import { PairingError } from "./errors.js";
-import type { AlarmNotification, DeathNotification, PairingNotification } from "./types.js";
+import type {
+  AlarmNotification,
+  DeathNotification,
+  PairingNotification,
+  PushTiming,
+} from "./types.js";
+
+/** What a payload says, without the timing the service adds from the raw push. */
+export type Decoded<T extends PushTiming> = Omit<T, keyof PushTiming>;
 
 /** Discriminated decode result routed to the matching FcmService event. */
 export type DecodedPush =
-  | { kind: "serverPairing"; pairing: PairingNotification }
-  | { kind: "entityPairing"; pairing: PairingNotification }
-  | { kind: "alarm"; alarm: AlarmNotification }
-  | { kind: "death"; death: DeathNotification };
+  | { kind: "serverPairing"; pairing: Decoded<PairingNotification> }
+  | { kind: "entityPairing"; pairing: Decoded<PairingNotification> }
+  | { kind: "alarm"; alarm: Decoded<AlarmNotification> }
+  | { kind: "death"; death: Decoded<DeathNotification> };
 
 /** Pull the JSON `body` string out of a raw notification envelope. */
 function extractBody(notification: unknown): Record<string, unknown> {
@@ -166,7 +174,7 @@ export function decodePush(notification: unknown): DecodedPush {
     throw new PairingError(`unrecognised pairing payload type: ${type ?? "<missing>"}`);
   }
 
-  const pairing: PairingNotification = {
+  const pairing: Decoded<PairingNotification> = {
     type,
     // Absent on current servers (companion socket); kept when a server sends them.
     ip: optStr(body, "ip"),

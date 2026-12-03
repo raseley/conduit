@@ -203,6 +203,7 @@ describe("@conduit/bot-core", () => {
       id: "uuid-1",
       playerId: "765",
       playerToken: "ptok",
+      receivedAt: 1_000,
     };
     fcm.emit("serverPairing", push);
     await vi.waitFor(() => expect(seen).toHaveLength(1));
@@ -229,6 +230,7 @@ describe("@conduit/bot-core", () => {
       playerToken: SERVER.playerToken,
       entityId: 9090,
       entityType: 1,
+      receivedAt: 1_000,
     };
     fcm.emit("entityPairing", push);
     await vi.waitFor(() => expect(seen).toHaveLength(1));
@@ -492,7 +494,7 @@ describe("@conduit/bot-core", () => {
     await core.start();
     const seen: AlarmNotification[] = [];
     core.on("alarmTriggered", (a) => seen.push(a));
-    const alarm: AlarmNotification = { title: "Raid", message: "incoming" };
+    const alarm: AlarmNotification = { title: "Raid", message: "incoming", receivedAt: 1_000 };
     fcm.emit("alarm", alarm);
     expect(seen).toEqual([alarm]);
   });
@@ -825,6 +827,7 @@ describe("@conduit/bot-core", () => {
       playerToken: SERVER.playerToken,
       entityId: 5,
       entityType: 1, // switch
+      receivedAt: 1_000,
     };
     fcm.emit("entityPairing", pairing);
     await vi.waitFor(() => expect(core.listEntities(SERVER.id)[0]?.autoAction).toBe("on"));
@@ -843,6 +846,7 @@ describe("@conduit/bot-core", () => {
     const death: DeathNotification = {
       name: "Survivor",
       message: "was killed by a bear",
+      receivedAt: 1_000,
     };
     fcm.emit("death", death);
     expect(seen).toEqual([death]);
