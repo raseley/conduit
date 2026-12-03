@@ -440,9 +440,10 @@ export class FcmService extends EventEmitter {
    *
    * This keeps ids per device only within one service. The host's persisted
    * list (every `pushHandled` id, newest 500) has no device, and is handed
-   * back here whole for whichever device is current, so after a restart the
-   * new device's first login also carries the old device's ids. Ids per device
-   * end to end need the host to clear its list when it registers a new device.
+   * back here whole for whichever device is current. So the host (bot-core)
+   * clears that list when it saves a new device's credentials, which keeps ids
+   * per device end to end: a new device's first login carries none of the old
+   * device's ids, also after a restart.
    */
   private rememberIdsFor(device: DeviceKey, ids: readonly string[]): void {
     if (this.seenIdsDevice !== undefined && !sameDevice(this.seenIdsDevice, device)) {
@@ -471,8 +472,9 @@ export class FcmService extends EventEmitter {
    * the device whose connection carried it. A push from a replaced connection
    * for another device (which the real driver never sends) is still routed,
    * but its id is not added to the service's ids for the current device. It is
-   * still reported as `pushHandled`, so the host's list, which has no device,
-   * keeps it (see {@link rememberIdsFor}).
+   * still reported as `pushHandled`, so the host's list, which has no device
+   * and is cleared only when a new device's credentials are saved, keeps it
+   * (see {@link rememberIdsFor}).
    */
   private handlePush(push: RawPush, device: DeviceKey) {
     const { persistentId, notification } = push;
@@ -538,8 +540,10 @@ export class FcmService extends EventEmitter {
 
   /**
    * Refresh the ~2-week Steam token. Re-registers the existing Expo
-   * token with the Companion API and returns new {@link FcmCredentials}. Emits
-   * `credentialsRefreshed` so the desktop app can persist + reconnect.
+   * token with the Companion API and returns new {@link FcmCredentials}; the
+   * caller (bot-core, the credentials' only writer) persists them and reconnects.
+   * Also emits `credentialsRefreshed`, for information only: nothing persists
+   * from the event.
    */
   async refresh(credentials: FcmCredentials): Promise<FcmCredentials> {
     this.log.info({}, "fcm: refreshing Steam token");
@@ -567,7 +571,8 @@ export class FcmService extends EventEmitter {
    * exactly as in {@link register}: the host's `onSteamLogin` opens the login
    * page and hands the captured token to {@link submitSteamToken}.
    *
-   * Emits `credentialsRefreshed`, like {@link refresh}.
+   * Returns the new credentials for the caller (bot-core) to persist, and emits
+   * `credentialsRefreshed`, like {@link refresh}.
    */
   async renew(credentials: FcmCredentials, opts: FcmRegisterOptions): Promise<FcmCredentials> {
     this.log.info({}, "fcm: renewing the Steam sign-in");

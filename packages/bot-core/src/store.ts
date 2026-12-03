@@ -79,6 +79,11 @@ export interface StateStore {
    * the oldest first (see {@link capPersistentIds}).
    */
   addPersistentIds(ids: string[]): Promise<void>;
+  /**
+   * Forget every handled push id. An id belongs to the push device that received
+   * it, so bot-core clears the list when it saves a new device's credentials.
+   */
+  clearPersistentIds(): Promise<void>;
 }
 
 /** Composite key for an entity within a server. */
@@ -191,5 +196,9 @@ export class InMemoryStateStore implements StateStore {
 
   async addPersistentIds(ids: string[]): Promise<void> {
     this.persistentIds = capPersistentIds(this.persistentIds, ids);
+  }
+
+  async clearPersistentIds(): Promise<void> {
+    this.persistentIds = [];
   }
 }

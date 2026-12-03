@@ -3,6 +3,7 @@ import { describe, it, expect } from "vitest";
 import {
   SteamSignInError,
   classifySteamConnectError,
+  refuseWrongSteamAccount,
   steamFailureCopy,
   steamFailureEvent,
   steamRenewalResult,
@@ -47,6 +48,7 @@ const ALL_FAILURES: SteamSignInFailure[] = [
   { kind: "flow-changed", reason: "/app answered HTTP 200 instead of the sign-in redirect" },
   { kind: "registration-failed" },
   { kind: "unreachable" },
+  { kind: "wrong-account" },
 ];
 
 describe("classifySteamConnectError", () => {
@@ -134,6 +136,80 @@ describe("steamFailureCopy", () => {
 
   it("an unreachable service says to check the connection", () => {
     expect(steamFailureCopy({ kind: "unreachable" }).message).toMatch(/internet connection/);
+  });
+});
+
+describe("refuseWrongSteamAccount (before a renewal's token reaches fcm)", () => {
+  const PAIRED = "76561198000000000";
+
+  /** A logger that records each line's level and message. */
+  function recordingLog() {
+    const lines: { level: "info" | "warn"; msg?: string; obj: unknown }[] = [];
+    return {
+      lines,
+      info: (obj: unknown, msg?: string) => lines.push({ level: "info", msg, obj }),
+      warn: (obj: unknown, msg?: string) => lines.push({ level: "warn", msg, obj }),
+    };
+  }
+
+  it("refuses a sign-in with a different account from the paired servers'", () => {
+    const log = recordingLog();
+    const refusal = refuseWrongSteamAccount(
+      { token: "T", steamId: "76561198999999999" },
+      [PAIRED, PAIRED],
+      log,
+    );
+
+    expect(refusal).toBeInstanceOf(SteamSignInError);
+    expect(refusal?.failure).toEqual({ kind: "wrong-account" });
+    // Never the ids or the token, only the outcome.
+    expect(JSON.stringify(log.lines)).not.toMatch(/7656|"T"/);
+    expect(log.lines).toEqual([
+      {
+        level: "warn",
+        msg: "steam sign-in refused: a different account from the paired servers'",
+        obj: { servers: 2 },
+      },
+    ]);
+  });
+
+  it("the refusal reaches the status window as the wrong-account copy, through fcm's wrapper", () => {
+    const refusal = refuseWrongSteamAccount({ token: "T", steamId: "1" }, [PAIRED], recordingLog());
+    const err = new FakeAuthError("Steam login was cancelled or failed", { cause: refusal });
+    const failure = classifySteamConnectError(err, { tokenCaptured: true });
+
+    expect(failure).toEqual({ kind: "wrong-account" });
+    expect(steamRenewalResult(failure)).toEqual({
+      ok: false,
+      message:
+        "You signed in with a different Steam account from the one your servers are paired with. " +
+        "Sign in with the account you use in Rust.",
+    });
+  });
+
+  it("lets the paired account through", () => {
+    const log = recordingLog();
+    expect(refuseWrongSteamAccount({ token: "T", steamId: PAIRED }, [PAIRED], log)).toBeUndefined();
+    expect(log.lines.map((l) => l.level)).toEqual(["info"]);
+  });
+
+  it("compares nothing when no server is paired", () => {
+    const log = recordingLog();
+    expect(refuseWrongSteamAccount({ token: "T", steamId: "1" }, [], log)).toBeUndefined();
+    expect(refuseWrongSteamAccount({ token: "T" }, [], log)).toBeUndefined();
+    expect(log.lines).toEqual([]);
+  });
+
+  it("skips the check, and logs that it did, when the redirect carried no Steam id", () => {
+    const log = recordingLog();
+    expect(refuseWrongSteamAccount({ token: "T" }, [PAIRED], log)).toBeUndefined();
+    expect(log.lines).toEqual([
+      {
+        level: "warn",
+        msg: "steam sign-in: account check skipped, the redirect carried no Steam id",
+        obj: { servers: 1 },
+      },
+    ]);
   });
 });
 

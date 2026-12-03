@@ -46,10 +46,11 @@ export const IPC_WIZARD_SUBMIT_SERVER_ID = "invoke:wizard:submitServerId";
 export const IPC_WIZARD_SETUP_CHANNELS = "invoke:wizard:setupChannels";
 /** Kick off FCM registration + Steam login (opens the Steam BrowserWindow). */
 export const IPC_WIZARD_CONNECT_STEAM = "invoke:wizard:connectSteam";
-/** Arm pairing (fcm.startListening) and wait for the first server pairing. */
+/**
+ * Wait for the first server pairing (bot-core arms the push listener if the
+ * runtime has not; nothing in the wizard disarms it).
+ */
 export const IPC_WIZARD_BEGIN_PAIRING = "invoke:wizard:beginPairing";
-/** Cancel an in-flight pairing wait. */
-export const IPC_WIZARD_CANCEL_PAIRING = "invoke:wizard:cancelPairing";
 /** Finish the wizard: persist final state and drop to the tray. */
 export const IPC_WIZARD_FINISH = "invoke:wizard:finish";
 /** Read the current wizard machine state (e.g. on window open). */
@@ -161,7 +162,6 @@ export interface ConduitBridge {
   setupChannels(create: boolean): Promise<WizardSnapshot>;
   connectSteam(): Promise<WizardSnapshot>;
   beginPairing(): Promise<BeginPairingResult>;
-  cancelPairing(): Promise<void>;
   finishWizard(): Promise<void>;
   onWizardState(cb: (snapshot: WizardSnapshot) => void): () => void;
 

@@ -194,24 +194,73 @@ describe("wizard state machine", () => {
     expect(s.message).toBeUndefined();
   });
 
-  it("pair.cancel steps back to active but keeps a completed pair done", () => {
-    let s = reduceAll([...TO_PAIR, { type: "pair.start" }, { type: "pair.cancel" }]);
-    expect(s.steps.pair).toBe("active");
-    expect(s.current).toBe("pair");
-
-    s = wizardReduce(s, { type: "pair.received", serverName: "X" });
-    s = wizardReduce(s, { type: "pair.cancel" });
-    expect(s.steps.pair).toBe("done");
-    // Already paired: cancel is a no-op and we stay on the finish step.
-    expect(s.current).toBe("finish");
-  });
-
   it("does not mutate the input snapshot", () => {
     const s = reduceAll(TO_INVITE);
     const frozen = JSON.stringify(s);
     wizardReduce(s, { type: "bot.submit" });
     wizardReduce(s, { type: "invite.choose", servers: [makeServer(SERVER_ID)] });
     expect(JSON.stringify(s)).toBe(frozen);
+  });
+});
+
+// Done brings the runtime online, which can take half a minute. Clicked again
+// meanwhile, it used to run that again: a second adapter, every panel twice.
+describe("the finish step while Done runs", () => {
+  const TO_FINISH: WizardEvent[] = [...TO_PAIR, { type: "pair.received", serverName: "My Server" }];
+
+  it("is busy while the finish runs, which disables Done", () => {
+    const idle = reduceAll(TO_FINISH);
+    expect(idle.steps.finish).toBe("active");
+
+    const busy = wizardReduce(idle, { type: "finish.start" });
+
+    expect(busy.current).toBe("finish");
+    expect(busy.steps.finish).toBe("busy");
+    // Nothing else moves: the copy, the paired server and the earlier steps stay.
+    expect({ ...busy, steps: { ...busy.steps, finish: "active" } }).toEqual(idle);
+  });
+
+  it("goes back to idle when the finish ends, so Done works again", () => {
+    const idle = reduceAll(TO_FINISH);
+    const busy = wizardReduce(idle, { type: "finish.start" });
+    expect(busy.steps.finish).toBe("busy");
+
+    const ended = wizardReduce(busy, { type: "finish.end" });
+
+    expect(ended).toEqual(idle);
+    // The reducer is pure: the busy snapshot it was given is not changed.
+    expect(busy.steps.finish).toBe("busy");
+  });
+
+  it("a second start while busy, and an end with nothing running, change nothing", () => {
+    const idle = reduceAll(TO_FINISH);
+    const busy = wizardReduce(idle, { type: "finish.start" });
+    expect(busy.steps.finish).toBe("busy");
+
+    expect(wizardReduce(busy, { type: "finish.start" })).toBe(busy);
+    expect(wizardReduce(idle, { type: "finish.end" })).toBe(idle);
+  });
+
+  // A reset while the finish ran rebuilds the wizard from its first step; the
+  // finish's end arrives after that and must not disturb it.
+  it("acts on the finish step only: every other state is left as it is", () => {
+    // The events do something where they apply (or this test would say nothing).
+    expect(reduceAll([...TO_FINISH, { type: "finish.start" }]).steps.finish).toBe("busy");
+
+    const others: WizardEvent[][] = [
+      [], // a wizard just rebuilt by a reset
+      [...TO_STEAM, { type: "steam.start" }],
+      [...TO_PAIR, { type: "pair.start" }],
+      [...TO_PAIR, { type: "pair.error", message: "Pairing failed." }],
+    ];
+    for (const events of others) {
+      const state = reduceAll(events);
+      const frozen = JSON.stringify(state);
+
+      expect(wizardReduce(state, { type: "finish.start" })).toBe(state);
+      expect(wizardReduce(state, { type: "finish.end" })).toBe(state);
+      expect(JSON.stringify(state)).toBe(frozen);
+    }
   });
 });
 

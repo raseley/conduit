@@ -26,16 +26,17 @@
  * The window runs in its own in-memory session partition, so these request hooks
  * touch no other window, and no Steam cookie outlives the app.
  *
- * The captured token is handed to `fcm.submitSteamToken(...)` by the caller via
- * the `onToken` callback, then the window closes. We never persist or log the
- * token here.
+ * The captured token, with the redirect's `steamId` (which account signed in),
+ * is handed to the caller via the `onToken` callback, then the window closes;
+ * the caller passes the token to `fcm.submitSteamToken(...)`. We never persist
+ * or log the token here.
  */
 
 import { BrowserWindow } from "electron";
 
 import { APP_ICON_PATH } from "../asset-paths.js";
 import { FACEPUNCH_LOGIN_HOST } from "../constants.js";
-import type { SteamWindowFailure } from "../steam-sign-in.js";
+import type { SteamSignIn, SteamWindowFailure } from "../steam-sign-in.js";
 
 /** In-memory (no `persist:` prefix) session partition for the login window. */
 const STEAM_LOGIN_PARTITION = "conduit-steam-login";
@@ -55,8 +56,11 @@ export interface SteamLoginOptions {
   url: string;
   /** Parent window to modal-attach to (the wizard). */
   parent?: BrowserWindow;
-  /** Invoked once with the captured Steam auth token. */
-  onToken: (token: string) => void;
+  /**
+   * Invoked once with the captured Steam auth token and, when the redirect
+   * carried one, the Steam id of the account that signed in.
+   */
+  onToken: (signIn: SteamSignIn) => void;
   /** Invoked if the user closes the window without completing login. */
   onCancelled?: () => void;
   /**
@@ -105,7 +109,7 @@ export function openSteamLoginWindow(opts: SteamLoginOptions): BrowserWindow {
     if (settled) return;
     settled = true;
     detachHooks();
-    if (outcome.kind === "token") opts.onToken(outcome.token);
+    if (outcome.kind === "token") opts.onToken(signInOf(outcome));
     else opts.onFailed?.(outcome);
     if (!win.isDestroyed()) win.close();
   };
@@ -172,10 +176,21 @@ export function openSteamLoginWindow(opts: SteamLoginOptions): BrowserWindow {
 // ── Pure helpers (unit-tested in steam-window.test.ts) ─────────────────────────
 
 /**
- * How a login ended: with a token, or with a typed, token-free failure
- * (`refused` by Facepunch's Login Failed page, or `flow-changed`).
+ * How a login ended: with a token (and, when Facepunch said, which account
+ * signed in), or with a typed, token-free failure (`refused` by Facepunch's
+ * Login Failed page, or `flow-changed`).
  */
-export type SteamAuthOutcome = { kind: "token"; token: string } | SteamWindowFailure;
+export type SteamAuthOutcome = ({ kind: "token" } & SteamSignIn) | SteamWindowFailure;
+
+/** A SteamID64: a decimal 64-bit number. Anything else is treated as no id. */
+const STEAM_ID = /^[0-9]{1,20}$/;
+
+/** The sign-in a token outcome carries, without its `kind`. */
+function signInOf(outcome: { kind: "token" } & SteamSignIn): SteamSignIn {
+  return outcome.steamId === undefined
+    ? { token: outcome.token }
+    : { token: outcome.token, steamId: outcome.steamId };
+}
 
 /** Read a query parameter case-insensitively (Facepunch has used `Token` and `token`). */
 function queryParam(params: URLSearchParams, name: string): string | undefined {
@@ -190,7 +205,9 @@ function queryParam(params: URLSearchParams, name: string): string | undefined {
  * Parse Facepunch's final `rust-plus://rust-auth-session?token=…&steamId=…`
  * redirect. Any `rust-plus:` URL ends the login (it must never be followed);
  * anything else returns `undefined`. An `error` parameter, a missing token, or an
- * unparseable URL is a failure.
+ * unparseable URL is a failure. The `steamId` (which account signed in, so a
+ * renewal can be checked against the paired servers) is kept only when it reads
+ * as a SteamID64; a missing or malformed one is left out, never a failure.
  */
 export function parseAuthRedirect(location: string): SteamAuthOutcome | undefined {
   if (!location.toLowerCase().startsWith(RUST_PLUS_SCHEME)) return undefined;
@@ -201,7 +218,12 @@ export function parseAuthRedirect(location: string): SteamAuthOutcome | undefine
     return { kind: "flow-changed", reason: "unreadable rust-plus redirect" };
   }
   const token = queryParam(parsed.searchParams, "token")?.trim();
-  if (token) return { kind: "token", token };
+  if (token) {
+    const steamId = queryParam(parsed.searchParams, "steamId")?.trim();
+    return steamId !== undefined && STEAM_ID.test(steamId)
+      ? { kind: "token", token, steamId }
+      : { kind: "token", token };
+  }
   return {
     kind: "flow-changed",
     reason: `redirect without token (${queryParam(parsed.searchParams, "error") ?? "no error given"})`,

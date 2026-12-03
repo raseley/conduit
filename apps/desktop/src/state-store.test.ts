@@ -119,6 +119,40 @@ describe("PersistentStateStore", { timeout: REAL_FS_TIMEOUT_MS }, () => {
     expect(kept).toEqual(ids.slice(2));
   });
 
+  // bot-core clears them when it saves a new push device: they were the old one's.
+  it("clearPersistentIds empties the list, and the empty list survives a reload", async () => {
+    const s1 = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+    await s1.load();
+    await s1.upsertServer(makeServer("srv-a"));
+    await s1.setCredentials(makeCreds());
+    await s1.addPersistentIds(["id1", "id2"]);
+
+    await s1.clearPersistentIds();
+
+    expect(await s1.getPersistentIds()).toEqual([]);
+    const s2 = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+    await s2.load();
+    expect(await s2.getPersistentIds()).toEqual([]);
+    // Only the ids: everything else is as it was.
+    expect(s2.listServers().map((x) => x.id)).toEqual(["srv-a"]);
+    expect(await s2.getCredentials()).toEqual(makeCreds());
+  });
+
+  it("keeps the ids added after a clear, across a reload", async () => {
+    const s1 = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+    await s1.load();
+    await s1.addPersistentIds(["old-1", "old-2"]);
+
+    // Not awaited one by one: the clear and the add queue their saves in order.
+    await Promise.all([s1.clearPersistentIds(), s1.addPersistentIds(["new-1"])]);
+    await s1.addPersistentIds(["new-2"]);
+
+    expect(await s1.getPersistentIds()).toEqual(["new-1", "new-2"]);
+    const s2 = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+    await s2.load();
+    expect(await s2.getPersistentIds()).toEqual(["new-1", "new-2"]);
+  });
+
   it("keeps an entity id above 2^32 exactly across a reload", async () => {
     const big = 2 ** 32 + 5;
     const s1 = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });

@@ -27,6 +27,7 @@ export {
   type BotCoreOptions,
   type BotCoreEventMap,
   type ClientFactory,
+  type CredentialsChange,
   type Logger,
   type PushoverMessage,
   type PushoverNotifier,
