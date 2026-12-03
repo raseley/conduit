@@ -85,9 +85,17 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   `EntityNotFoundError`). Entity ids are JS numbers, converted at the wire by
   `entityIdToWire`/`entityIdFromWire`. Imports only `rustplus-proto` and `ws`.
   Publishable; no Discord/Electron/FCM.
-- **`packages/fcm`** — Google push delivery + Rust+ pairing/registration. The one fragile
-  dependency (`@liamcottle/push-receiver`) is **quarantined** behind `PushReceiverDriver`
-  (`driver/pushReceiverDriver.ts`); everything else depends only on that interface.
+- **`packages/fcm`** — Google push delivery + Rust+ pairing/registration, on its **own push
+  client** (`src/push/`: hand-rolled protobuf codec, GCM check-in, device registration and
+  the MCS connection, `mcs-client.ts`); **no third-party push library**, and no protobufjs
+  or `Long` (lint forbids both). The service reaches Google only through the `PushDriver`
+  seam (`driver/pushDriver.ts`; `createMcsDriver` is the real one). `startListening`
+  **settles at once**: it resolves once the connection loop is armed, without waiting for
+  Google, and rejects only for unusable stored device ids; connectivity flows through the
+  `pushStatusChanged` event (`pushStatus` getter; `stopListening` emits "stopped" itself;
+  a generation number drops status from a replaced connection). A same-device
+  `startListening` while listening only merges persistent ids; `reconnectNow()` skips
+  any backoff wait (never a check-in `Retry-After`). Decoded pushes carry `receivedAt` and, when plausible, `sentAt`.
   Network calls (`net/expo.ts`, `net/companion.ts`) are injectable seams. Emits typed
   events, including `pushHandled` (the id to persist so a restart does not replay it).
   Current pairing pushes carry **no `ip`/`port`**; a payload that fails to decode is

@@ -11,12 +11,11 @@ export const RUSTPLUS_FCM_SENDER_ID = "976529667804";
 
 /**
  * Full Firebase/GCM app identity for the Rust+ companion app, as driven by the
- * community `rustplus.js` `fcm-register` tooling. These are passed to the push
- * library's modern `AndroidFCM.register(...)` path, which performs an anonymous
- * GCM check-in (so Google mints the `androidId`/`securityToken`) followed by a
- * Firebase installation + FCM registration. The legacy `register(senderId)`
- * path is unusable here — it feeds the app id into a numeric `Long`, throwing
- * "interior hyphen" on the UUID it generates.
+ * community `rustplus.js` `fcm-register` tooling. Device registration
+ * (`push/register.ts`, through the `PushDriver`) uses them for a Firebase
+ * installation, an anonymous GCM check-in (so Google mints the
+ * `androidId`/`securityToken`) and the `register3` call that yields the FCM
+ * token, the same three calls push-receiver's `AndroidFCM.register` made.
  *
  * All values are public client identifiers of the shipped Rust+ Android app.
  */

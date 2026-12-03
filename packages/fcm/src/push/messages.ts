@@ -325,11 +325,16 @@ export interface DataMessageStanza {
   /** The push's key/value data, in wire order. */
   appData: { key: string; value: string }[];
   /**
-   * When the sender sent it: `sent`, an int64 in SECONDS per mcs.proto, as a
-   * decimal string.
+   * When the sender sent it: `sent`, an int64 as a decimal string. Google sends
+   * milliseconds since the epoch, not the seconds mcs.proto documents (seen on
+   * every live push); `plausibleSentAt` in `mcs-client.ts` reads it.
    */
   sent?: string;
-  /** `queued`: how long Google held it before this flush, in seconds. */
+  /**
+   * `queued`: how long Google held it before this flush, in seconds per
+   * mcs.proto. Absent on every live push seen so far (none had been held), so
+   * the unit is not yet confirmed against the live service.
+   */
   queued?: number;
   /**
    * Whether `raw_data` (a binary, normally encrypted, payload) is present. The
@@ -379,6 +384,27 @@ export function decodeDataMessageStanza(bytes: Uint8Array): DataMessageStanza {
     }
   }
   return out;
+}
+
+/**
+ * The `persistent_id` of a `DataMessageStanza` that {@link decodeDataMessageStanza}
+ * rejected, read leniently: the top-level fields are walked and only field 9 is
+ * read, so a bad `app_data` entry or an ill-typed field elsewhere does not hide
+ * it. Undefined when the id is absent or itself unreadable (the walk stops at
+ * the first field it cannot step over). Never throws.
+ */
+export function salvagePersistentId(bytes: Uint8Array): string | undefined {
+  const r = new Reader(bytes);
+  try {
+    while (!r.done) {
+      const { field, wireType } = r.tag();
+      if (field === 9 && wireType === WireType.LengthDelimited) return r.string();
+      r.skip(wireType);
+    }
+  } catch {
+    // Unreadable from here on: no id to salvage.
+  }
+  return undefined;
 }
 
 /** `mcs_proto.AppData`: both `key` and `value` are required. */

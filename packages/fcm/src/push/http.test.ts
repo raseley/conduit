@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import { ConnectionError } from "../errors.js";
 import { checkIn } from "./checkin.js";
 import { CHECKIN_REQUESTS, CHECKIN_RESPONSES } from "./fixtures/checkin.js";
+import { PUSH_RECEIVER_IDENTITY } from "./fixtures/identity.js";
 import {
   createNodeHttpsRequest,
   DEFAULT_REQUEST_TIMEOUT_MS,
@@ -367,6 +368,8 @@ describe("what Node actually writes (loopback)", () => {
       try {
         const device = await checkIn({
           httpsRequest: server.httpsRequest,
+          // The fixtures hold push-receiver's bytes, so check in as it did.
+          identity: PUSH_RECEIVER_IDENTITY,
           androidId: fixture.androidId ?? undefined,
           securityToken: fixture.securityToken ?? undefined,
         });

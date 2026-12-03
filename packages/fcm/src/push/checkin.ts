@@ -38,7 +38,7 @@ export interface CheckInOptions {
   /** The stored device, for a re-check-in; omit both for a first-run check-in. */
   androidId?: string;
   securityToken?: string;
-  /** Who to present as; defaults to the shipped profile. */
+  /** Who to present as; defaults to the shipped identity. */
   identity?: PushIdentity;
   /** Clock for an HTTP-date `Retry-After`; defaults to `Date.now`. */
   now?: () => number;
