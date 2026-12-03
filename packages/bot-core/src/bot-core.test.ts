@@ -1075,6 +1075,133 @@ describe("BotCore handled push id persistence", () => {
   });
 });
 
+// A handled push id belongs to the device that received it. The stored list
+// names no device and was handed back whole at every listener start, so a newly
+// registered device logged in with the old device's ids.
+describe("BotCore handled push ids on a new device", () => {
+  const CLEARED = "handled push ids cleared: a new push device was saved";
+
+  it("registering a new device over stored credentials clears the ids, and the re-opened listener gets none", async () => {
+    const { core, fcm, store, logger } = setup({
+      credentials: makeStoredCreds(),
+      persistentIds: ["old-1", "old-2"],
+    });
+    await core.start();
+    await core.startPushListener();
+    expect(fcm.startListening).toHaveBeenLastCalledWith(makeFcmCreds(), ["old-1", "old-2"]);
+
+    const creds = await core.registerCredentials({ onSteamLogin: async () => {} });
+
+    expect(await store.getPersistentIds()).toEqual([]);
+    expect(fcm.startListening).toHaveBeenCalledTimes(2);
+    expect(fcm.startListening).toHaveBeenLastCalledWith(creds, []);
+    // The count only, never the ids.
+    expect(logger.logged("info", CLEARED)).toEqual([{ job: "register", cleared: 2 }]);
+  });
+
+  it("a first registration, with no credentials stored, also ends with no ids", async () => {
+    const { core, fcm, store } = setup({ persistentIds: ["stray-1"] });
+    await core.start();
+
+    const creds = await core.registerCredentials(
+      { onSteamLogin: async () => {} },
+      { discordBotToken: "bot" },
+    );
+
+    expect(await store.getPersistentIds()).toEqual([]);
+    await core.startPushListener();
+    expect(fcm.startListening).toHaveBeenCalledWith(creds, []);
+  });
+
+  it("ids handled on the new device are kept from then on", async () => {
+    const { core, fcm, store } = setup({
+      credentials: makeStoredCreds(),
+      persistentIds: ["old-1"],
+    });
+    await core.start();
+    await core.registerCredentials({ onSteamLogin: async () => {} });
+
+    fcm.emit("pushHandled", "new-1");
+    await flushMicrotasks();
+    // A write that keeps the device keeps them.
+    await core.refreshCredentials();
+
+    expect(await store.getPersistentIds()).toEqual(["new-1"]);
+  });
+
+  it("only a new device clears them: a refresh, a renewal and a bot token save keep the ids", async () => {
+    const { core, store, logger } = setup({
+      credentials: makeStoredCreds(),
+      persistentIds: ["old-1", "old-2"],
+    });
+    const clear = vi.spyOn(store, "clearPersistentIds");
+    await core.start();
+
+    await core.refreshCredentials();
+    await core.renewCredentials({ onSteamLogin: async () => {} });
+    await core.saveDiscordBotToken("bot-2");
+
+    expect(clear).not.toHaveBeenCalled();
+    expect(await store.getPersistentIds()).toEqual(["old-1", "old-2"]);
+    expect(logger.logged("info", CLEARED)).toEqual([]);
+
+    // The same store, once a write does change the device.
+    await core.registerCredentials({ onSteamLogin: async () => {} });
+    expect(clear).toHaveBeenCalledTimes(1);
+    expect(await store.getPersistentIds()).toEqual([]);
+  });
+
+  // Credentials first: a crash between the two then leaves the new device with
+  // the old ids (harmless), never the old device with its ids forgotten.
+  it("saves the credentials before it clears the ids, and clears nothing when the save fails", async () => {
+    const { core, store } = setup({ credentials: makeStoredCreds(), persistentIds: ["old-1"] });
+    await core.start();
+    const save = vi.spyOn(store, "setCredentials");
+    /** The Steam token stored at the moment the ids are cleared. */
+    const storedAtClear: (string | undefined)[] = [];
+    const clearIds = store.clearPersistentIds.bind(store);
+    const clear = vi.spyOn(store, "clearPersistentIds").mockImplementation(async () => {
+      storedAtClear.push((await store.getCredentials())?.fcm.steamAuthToken);
+      await clearIds();
+    });
+
+    save.mockRejectedValueOnce(new Error("disk full"));
+    await expect(core.registerCredentials({ onSteamLogin: async () => {} })).rejects.toThrow(
+      "disk full",
+    );
+    expect(clear).not.toHaveBeenCalled();
+    expect(await store.getPersistentIds()).toEqual(["old-1"]);
+
+    await core.registerCredentials({ onSteamLogin: async () => {} });
+
+    expect(clear).toHaveBeenCalledTimes(1);
+    expect(save.mock.invocationCallOrder[1]!).toBeLessThan(clear.mock.invocationCallOrder[0]!);
+    expect(storedAtClear).toEqual(["registered"]);
+    expect(await store.getPersistentIds()).toEqual([]);
+  });
+
+  it("a failing clear is logged and does not fail the registration", async () => {
+    const { core, fcm, store, logger } = setup({
+      credentials: makeStoredCreds(),
+      persistentIds: ["old-1"],
+    });
+    vi.spyOn(store, "clearPersistentIds").mockRejectedValue(new Error("disk full"));
+    await core.start();
+    await core.startPushListener();
+    const changes: unknown[] = [];
+    core.on("credentialsChanged", (c) => changes.push(c));
+
+    const creds = await core.registerCredentials({ onSteamLogin: async () => {} });
+
+    expect(logger.warned("clearing the handled push ids for a new push device failed")).toBe(true);
+    // The job went on as if it had worked: saved, re-opened, announced.
+    expect((await store.getCredentials())?.fcm).toEqual(creds);
+    expect(fcm.startListening).toHaveBeenLastCalledWith(creds, ["old-1"]);
+    expect(changes).toEqual([{ steamTokenChanged: true, deviceChanged: true }]);
+    expect(core.credentialJobRunning).toBe(false);
+  });
+});
+
 // ── pairing wait ─────────────────────────────────────────────────────────────
 
 describe("BotCore pairing wait", () => {
@@ -1473,7 +1600,8 @@ describe("BotCore credential queue", () => {
     const creds = await core.registerCredentials({ onSteamLogin: async () => {} });
 
     expect(fcm.startListening).toHaveBeenCalledTimes(2);
-    expect(fcm.startListening).toHaveBeenLastCalledWith(creds, ["p1"]);
+    // With none of the old device's handled push ids.
+    expect(fcm.startListening).toHaveBeenLastCalledWith(creds, []);
   });
 
   it("a refresh or renewal leaves the listener alone (same device)", async () => {
@@ -1793,7 +1921,7 @@ describe("BotCore push listener overlaps", () => {
 
     await core.startPushListener();
     expect(fcm.startListening).toHaveBeenCalledTimes(3);
-    expect(fcm.startListening).toHaveBeenLastCalledWith(creds, ["p1"]);
+    expect(fcm.startListening).toHaveBeenLastCalledWith(creds, []);
     // Still the runtime's, and open: a further arm changes nothing.
     expect(logger.logged("info", "push listener re-opened on the stored device")).toEqual([
       { by: "runtime" },

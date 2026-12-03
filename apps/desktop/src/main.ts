@@ -771,10 +771,23 @@ export class DesktopApp {
     });
 
     ipcMain.handle(IPC_WIZARD_FINISH, async () => {
-      const stored = await this.store.getCredentials();
-      if (stored?.fcm && stored.discordBotToken) {
-        await this.coordinator.bringOnline(stored.discordBotToken);
+      // The finish step is busy for as long as the runtime is coming online
+      // (Discord's ready alone can take 30 s), which disables Done. A click that
+      // still gets through joins the same run: the coordinator runs bringOnline
+      // once at a time.
+      this.applyWizardEvent({ type: "finish.start" });
+      try {
+        const stored = await this.store.getCredentials();
+        if (stored?.fcm && stored.discordBotToken) {
+          await this.coordinator.bringOnline(stored.discordBotToken);
+        }
+      } finally {
+        // However it ended, a window that is still open gets its button back.
+        this.applyWizardEvent({ type: "finish.end" });
       }
+      // A reset while the finish ran has put the wizard back on its first step
+      // for a fresh run: that window stays open.
+      if (this.wizardState.current !== "finish") return;
       if (this.wizardWindow && !this.wizardWindow.isDestroyed()) {
         this.wizardWindow.close();
       }

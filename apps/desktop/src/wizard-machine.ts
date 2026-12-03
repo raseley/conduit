@@ -24,7 +24,9 @@
  *                            and make the channels by hand.
  *   4. Connect with Steam  → Rust+ registration
  *   5. Pair your server    → catch the in-game pairing
- *   6. Finish in Discord   → (instructional) /conduit setup next steps
+ *   6. Finish in Discord   → (instructional) /conduit setup next steps. Done
+ *                            brings the runtime online, then closes the window;
+ *                            the step is busy meanwhile, so Done runs once.
  *
  * The token and intents steps both live on the Discord Developer Portal's Bot
  * tab, ordered top-to-bottom as they appear there (token above intents).
@@ -170,7 +172,9 @@ export type WizardEvent =
   | { type: "steam.error"; message: string; offerDiagnostics?: boolean }
   | { type: "pair.start" } // beginPairing armed
   | { type: "pair.received"; serverName: string }
-  | { type: "pair.error"; message: string };
+  | { type: "pair.error"; message: string }
+  | { type: "finish.start" } // Done clicked: the runtime is coming online
+  | { type: "finish.end" }; // that ended, however it went
 
 /** The initial snapshot: the bot step active, the rest pending. */
 export function initialWizardSnapshot(): WizardSnapshot {
@@ -409,6 +413,22 @@ export function wizardReduce(state: WizardSnapshot, event: WizardEvent): WizardS
     case "pair.error":
       steps.pair = "error";
       return { ...state, current: "pair", steps, message: event.message };
+
+    case "finish.start":
+      // Bringing the runtime online can take half a minute. Busy disables Done
+      // meanwhile, so it cannot be clicked again. Only from the idle finish
+      // step: anywhere else there is no Done to run.
+      if (state.current !== "finish" || steps.finish !== "active") return state;
+      steps.finish = "busy";
+      return { ...state, steps };
+
+    case "finish.end":
+      // Back to idle however the finish went, so Done works again in a window
+      // that is still open. A wizard rebuilt by a reset meanwhile has no busy
+      // finish step, and is left as it is.
+      if (state.current !== "finish" || steps.finish !== "busy") return state;
+      steps.finish = "active";
+      return { ...state, steps };
 
     default:
       return state;

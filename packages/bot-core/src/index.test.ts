@@ -994,6 +994,26 @@ describe("@conduit/bot-core", () => {
     expect(changes).toEqual([{ steamTokenChanged: true, deviceChanged: true }]);
   });
 
+  // A handled push id belongs to the device that received it.
+  it("registerCredentials starts the new device with no handled push ids", async () => {
+    const { store, fcm, core } = setup({
+      credentials: makeStoredCreds(),
+      persistentIds: ["old-1", "old-2"],
+    });
+    await core.start();
+    await core.startPushListener();
+
+    const creds = await core.registerCredentials({ onSteamLogin: async () => {} });
+
+    expect(await store.getPersistentIds()).toEqual([]);
+    expect(fcm.startListening).toHaveBeenLastCalledWith(creds, []);
+
+    // What the new device handles is kept, also across a refresh of its token.
+    fcm.emit("pushHandled", "new-1");
+    await core.refreshCredentials();
+    expect(await store.getPersistentIds()).toEqual(["new-1"]);
+  });
+
   it("saveDiscordBotToken updates only the bot token of the stored credentials", async () => {
     const { store, core } = setup({ credentials: makeStoredCreds() });
     await core.start();

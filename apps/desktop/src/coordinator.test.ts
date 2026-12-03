@@ -10,11 +10,22 @@ import type { StatusSnapshot } from "./ipc-contract.js";
 class FakeCore extends EventEmitter {
   servers: { id: string; name: string }[] = [];
   start = vi.fn().mockResolvedValue(undefined);
-  stop = vi.fn().mockResolvedValue(undefined);
+  /** Whether the push listener is armed: by `startPushListener`, until `stop`. */
+  armed = false;
+  /** The servers with a connection: made by `connectServer`, dropped by `stop`. */
+  readonly connected = new Set<string>();
+  stop = vi.fn(async (): Promise<void> => {
+    this.armed = false;
+    this.connected.clear();
+  });
   /** Wired to the test's store in `makeCoordinator`, as bot-core wipes it. */
   reset = vi.fn().mockResolvedValue(undefined);
-  startPushListener = vi.fn().mockResolvedValue(undefined);
-  connectServer = vi.fn().mockResolvedValue(undefined);
+  startPushListener = vi.fn(async (): Promise<void> => {
+    this.armed = true;
+  });
+  connectServer = vi.fn(async (serverId: string): Promise<void> => {
+    this.connected.add(serverId);
+  });
   refreshCredentials = vi.fn().mockResolvedValue(undefined);
   renewCredentials = vi.fn().mockResolvedValue(undefined);
   checkAuthToken = vi.fn().mockResolvedValue("ok");
@@ -41,11 +52,63 @@ function creds(steamExpiry: string): StoredCredentials {
   };
 }
 
+/** A promise the test settles by hand. */
+function deferred(): { promise: Promise<void>; resolve: () => void; reject: (e: Error) => void } {
+  let resolve!: () => void;
+  let reject!: (e: Error) => void;
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+/**
+ * A fake discord adapter that is faithful where the lifecycle tests look: it
+ * subscribes to bot-core as its start begins (the real one wires its domain
+ * events before logging in), runs once its start has resolved, and detaches on
+ * `stop()` or when the start fails.
+ */
+class FakeAdapter {
+  /** Started and not stopped since. */
+  running = false;
+  /** Whether it was running each time `deleteAllPanels` was called. */
+  readonly runningAtDelete: boolean[] = [];
+  private readonly onEntityChanged = (): void => {};
+
+  constructor(
+    private readonly core: FakeCore,
+    /** Called as the start begins; what it returns settles the start. */
+    private readonly onStart: () => Promise<void> | void = () => {},
+  ) {}
+
+  start = vi.fn(async (): Promise<void> => {
+    this.core.on("entityChanged", this.onEntityChanged);
+    try {
+      await this.onStart();
+    } catch (err) {
+      this.core.off("entityChanged", this.onEntityChanged);
+      throw err;
+    }
+    this.running = true;
+  });
+  stop = vi.fn(async (): Promise<void> => {
+    this.core.off("entityChanged", this.onEntityChanged);
+    this.running = false;
+  });
+  deleteAllPanels = vi.fn(async (): Promise<number> => {
+    this.runningAtDelete.push(this.running);
+    return 0;
+  });
+}
+
 function makeCoordinator(
   opts: {
     store?: InMemoryStateStore;
     core?: FakeCore;
     now?: number;
+    /** Builds the adapter for each `createDiscordAdapter` call (default: one shared stub). */
+    createAdapter?: (token: string) => unknown;
     /** Overrides the recording start-on-login seam (e.g. one that throws). */
     applyStartOnLogin?: (enabled: boolean) => void;
     /**
@@ -63,7 +126,7 @@ function makeCoordinator(
     stop: vi.fn().mockResolvedValue(undefined),
     deleteAllPanels: vi.fn().mockResolvedValue(0),
   };
-  const createDiscordAdapter = vi.fn(() => adapter);
+  const createDiscordAdapter = vi.fn(opts.createAdapter ?? (() => adapter));
   /** Every value handed to the OS login-item seam, in order. */
   const loginItem: boolean[] = [];
   const coordinator = new Coordinator({
@@ -210,6 +273,310 @@ describe("Coordinator Steam sign-in renewal", () => {
 
     expect(coordinator.snapshot().steamSignInNeeded).toBe(true);
   });
+});
+
+// The wizard's Done button, clicked again while it worked, ran bringOnline again:
+// a second armed listener and a second adapter, so every panel and log line went
+// out once per click, and a reset could leave one of those adapters behind.
+describe("Coordinator bringOnline runs once", () => {
+  const SERVERS = [
+    { id: "srv-1", name: "Server One" },
+    { id: "srv-2", name: "Server Two" },
+  ];
+
+  /**
+   * A coordinator with two paired servers whose adapters are {@link FakeAdapter}s,
+   * one per `createDiscordAdapter` call; `onStart[n]` settles the nth one's start.
+   * `bootstrapped` stores credentials, so `start()` itself brings the runtime online.
+   */
+  function setup(opts: { bootstrapped?: boolean; onStart?: (() => Promise<void> | void)[] } = {}) {
+    const store = new InMemoryStateStore(
+      opts.bootstrapped ? { credentials: creds("2099-01-01T00:00:00.000Z") } : {},
+    );
+    const core = new FakeCore();
+    core.servers = [...SERVERS];
+    const adapters: FakeAdapter[] = [];
+    const made = makeCoordinator({
+      store,
+      core,
+      createAdapter: () => {
+        const adapter = new FakeAdapter(core, opts.onStart?.[adapters.length]);
+        adapters.push(adapter);
+        return adapter;
+      },
+    });
+    return { ...made, adapters };
+  }
+
+  /** Nothing the runtime makes is left: no adapter, no listener, no connection. */
+  function expectNothingRunning(core: FakeCore, adapters: FakeAdapter[]): void {
+    expect(adapters.map((a) => a.running)).toEqual(adapters.map(() => false));
+    expect(core.listenerCount("entityChanged")).toBe(0);
+    expect(core.armed).toBe(false);
+    expect([...core.connected]).toEqual([]);
+  }
+
+  it("two overlapping calls create one adapter, arm the listener once and connect each server once", async () => {
+    const began = deferred();
+    const ready = deferred();
+    const { coordinator, core, adapters, createDiscordAdapter } = setup({
+      onStart: [
+        () => {
+          began.resolve();
+          return ready.promise;
+        },
+      ],
+    });
+    await coordinator.start(); // not bootstrapped: idle, as when the wizard runs
+
+    const first = coordinator.bringOnline("tok");
+    await began.promise; // the first run is waiting for Discord's ready
+    const second = coordinator.bringOnline("tok");
+    const third = coordinator.bringOnline("tok");
+    ready.resolve();
+    await Promise.all([first, second, third]);
+
+    expect(createDiscordAdapter).toHaveBeenCalledTimes(1);
+    expect(adapters[0]!.start).toHaveBeenCalledTimes(1);
+    expect(core.startPushListener).toHaveBeenCalledTimes(1);
+    expect(core.connectServer.mock.calls).toEqual([["srv-1"], ["srv-2"]]);
+    expect(core.listenerCount("entityChanged")).toBe(1);
+    expect(coordinator.snapshot().rows.find((r) => r.id === "discord")?.level).toBe("online");
+    await coordinator.stop();
+  });
+
+  it("a call made in the same turn as the first joins it too", async () => {
+    const { coordinator, core, createDiscordAdapter } = setup();
+    await coordinator.start();
+
+    await Promise.all([coordinator.bringOnline("tok"), coordinator.bringOnline("tok")]);
+
+    expect(createDiscordAdapter).toHaveBeenCalledTimes(1);
+    expect(core.startPushListener).toHaveBeenCalledTimes(1);
+    expect(core.connectServer).toHaveBeenCalledTimes(SERVERS.length);
+    await coordinator.stop();
+  });
+
+  it("a call once the runtime is online creates nothing", async () => {
+    // Bootstrapped, so start() brings the runtime online by the same path.
+    const { coordinator, core, adapters, createDiscordAdapter } = setup({ bootstrapped: true });
+    await coordinator.start();
+    expect(adapters[0]!.running).toBe(true);
+
+    await coordinator.bringOnline("tok");
+
+    expect(createDiscordAdapter).toHaveBeenCalledTimes(1);
+    expect(adapters[0]!.stop).not.toHaveBeenCalled();
+    expect(core.startPushListener).toHaveBeenCalledTimes(1);
+    expect(core.connectServer).toHaveBeenCalledTimes(SERVERS.length);
+    await coordinator.stop();
+  });
+
+  it("a call while start() is bringing the runtime online joins that run", async () => {
+    const began = deferred();
+    const ready = deferred();
+    const { coordinator, core, createDiscordAdapter } = setup({
+      bootstrapped: true,
+      onStart: [
+        () => {
+          began.resolve();
+          return ready.promise;
+        },
+      ],
+    });
+
+    const starting = coordinator.start();
+    await began.promise;
+    const finish = coordinator.bringOnline("tok");
+    ready.resolve();
+    await Promise.all([starting, finish]);
+
+    expect(createDiscordAdapter).toHaveBeenCalledTimes(1);
+    expect(core.startPushListener).toHaveBeenCalledTimes(1);
+    expect(core.connectServer).toHaveBeenCalledTimes(SERVERS.length);
+    await coordinator.stop();
+  });
+
+  it("stops an adapter held from a failed start before it creates the next", async () => {
+    const { coordinator, core, adapters, createDiscordAdapter } = setup({
+      onStart: [() => Promise.reject(new Error("login refused"))],
+    });
+    await coordinator.start();
+
+    await coordinator.bringOnline("tok");
+    // The failed start left the runtime not online, so the next call tries again.
+    expect(coordinator.snapshot().rows.find((r) => r.id === "discord")?.level).toBe("down");
+    expect(core.listenerCount("entityChanged")).toBe(0);
+    await coordinator.bringOnline("tok");
+
+    expect(createDiscordAdapter).toHaveBeenCalledTimes(2);
+    expect(adapters[0]!.stop).toHaveBeenCalledTimes(1);
+    expect(adapters[0]!.stop.mock.invocationCallOrder[0]!).toBeLessThan(
+      createDiscordAdapter.mock.invocationCallOrder[1]!,
+    );
+    expect(adapters.map((a) => a.running)).toEqual([false, true]);
+    expect(core.listenerCount("entityChanged")).toBe(1);
+    expect(coordinator.snapshot().rows.find((r) => r.id === "discord")?.level).toBe("online");
+    // The listener, already armed, is asked for again (bot-core keeps it), and
+    // the servers, already connected, likewise (connectServer is idempotent).
+    expect(core.armed).toBe(true);
+    await coordinator.stop();
+  });
+
+  it("a failed stop of the adapter held does not keep the next from starting", async () => {
+    const { coordinator, adapters } = setup({
+      onStart: [() => Promise.reject(new Error("login refused"))],
+    });
+    await coordinator.start();
+    await coordinator.bringOnline("tok");
+    adapters[0]!.stop.mockRejectedValueOnce(new Error("destroy failed"));
+
+    await coordinator.bringOnline("tok");
+
+    expect(adapters[0]!.stop).toHaveBeenCalledTimes(1);
+    expect(adapters).toHaveLength(2);
+    expect(adapters[1]!.running).toBe(true);
+    await coordinator.stop();
+  });
+
+  // Where the run is when the stop or reset arrives: each step it waits on.
+  const STEPS = [
+    "arming the push listener",
+    "starting the adapter",
+    "connecting a server",
+  ] as const;
+
+  /** A not-yet-online coordinator whose bringOnline run is held at `step`. */
+  async function heldAt(step: (typeof STEPS)[number]) {
+    const began = deferred();
+    const release = deferred();
+    const hold = async (): Promise<void> => {
+      began.resolve();
+      await release.promise;
+    };
+    const made = setup({ onStart: step === "starting the adapter" ? [hold] : [] });
+    const { core } = made;
+    if (step === "arming the push listener") {
+      core.startPushListener.mockImplementationOnce(async () => {
+        await hold();
+        core.armed = true;
+      });
+    }
+    if (step === "connecting a server") {
+      core.connectServer.mockImplementationOnce(async (serverId: string) => {
+        await hold();
+        core.connected.add(serverId);
+      });
+    }
+    await made.coordinator.start();
+    const run = made.coordinator.bringOnline("tok");
+    await began.promise;
+    return { ...made, run, release };
+  }
+
+  it.each(STEPS)("a stop() while the run is %s leaves nothing running", async (step) => {
+    const { coordinator, core, adapters, createDiscordAdapter, run, release } = await heldAt(step);
+
+    const stopped = coordinator.stop();
+    release.resolve();
+    await Promise.all([run, stopped]);
+
+    expectNothingRunning(core, adapters);
+    // The run made nothing more once the stop was asked for.
+    const stopOrder = core.stop.mock.invocationCallOrder[0]!;
+    for (const order of [
+      ...createDiscordAdapter.mock.invocationCallOrder,
+      ...adapters.flatMap((a) => a.start.mock.invocationCallOrder),
+      ...core.connectServer.mock.invocationCallOrder,
+    ]) {
+      expect(order).toBeLessThan(stopOrder);
+    }
+    if (step === "arming the push listener") expect(createDiscordAdapter).not.toHaveBeenCalled();
+    if (step === "starting the adapter") expect(core.connectServer).not.toHaveBeenCalled();
+    if (step === "connecting a server") {
+      expect(core.connectServer.mock.calls).toEqual([["srv-1"]]);
+    }
+  });
+
+  it.each(STEPS)("a resetAll() while the run is %s leaves nothing running", async (step) => {
+    const { coordinator, core, adapters, store, run, release } = await heldAt(step);
+    await store.setCredentials(creds("2099-01-01T00:00:00.000Z"));
+
+    const reset = coordinator.resetAll();
+    release.resolve();
+    await Promise.all([run, reset]);
+
+    expectNothingRunning(core, adapters);
+    expect(core.reset).toHaveBeenCalledTimes(1);
+    expect(await store.getCredentials()).toBeUndefined();
+    // The panels were deleted through an adapter whose start had finished,
+    // never one still logging in.
+    expect(adapters.flatMap((a) => a.runningAtDelete)).toEqual(adapters.map(() => true));
+    expect(coordinator.snapshot().rows.find((r) => r.id === "discord")?.level).toBe("down");
+  });
+
+  it("a reset that fails after stopping the adapter still lets the next call bring it up", async () => {
+    const { coordinator, core, adapters, createDiscordAdapter } = setup({ bootstrapped: true });
+    await coordinator.start();
+    await coordinator.bringOnline("tok"); // online already: creates nothing
+    expect(createDiscordAdapter).toHaveBeenCalledTimes(1);
+    core.stop.mockRejectedValueOnce(new Error("disconnect failed"));
+
+    await expect(coordinator.resetAll()).rejects.toThrow("disconnect failed");
+    await coordinator.bringOnline("tok");
+
+    expect(createDiscordAdapter).toHaveBeenCalledTimes(2);
+    expect(adapters.map((a) => a.running)).toEqual([false, true]);
+    await coordinator.stop();
+  });
+
+  it("a bringOnline asked for while a reset is in flight is dropped", async () => {
+    const { coordinator, core, adapters, store, createDiscordAdapter } = setup({
+      bootstrapped: true,
+    });
+    await coordinator.start();
+    const wiping = deferred();
+    const wipe = deferred();
+    core.reset.mockImplementationOnce(async () => {
+      wiping.resolve();
+      await wipe.promise;
+      await store.clear();
+    });
+
+    const reset = coordinator.resetAll();
+    await wiping.promise;
+    // Its bot token was read before the wipe.
+    const late = coordinator.bringOnline("tok");
+    wipe.resolve();
+    await Promise.all([reset, late]);
+
+    expect(createDiscordAdapter).toHaveBeenCalledTimes(1);
+    expect(core.startPushListener).toHaveBeenCalledTimes(1);
+    expectNothingRunning(core, adapters);
+  });
+
+  it.each(["stop", "resetAll"] as const)(
+    "after a %s() the next call brings the runtime online again",
+    async (teardown) => {
+      const { coordinator, core, adapters, createDiscordAdapter } = setup({ bootstrapped: true });
+      await coordinator.start();
+      await coordinator.bringOnline("tok"); // online already: creates nothing
+      expect(createDiscordAdapter).toHaveBeenCalledTimes(1);
+
+      await coordinator[teardown]();
+      expectNothingRunning(core, adapters);
+      await coordinator.bringOnline("tok-2");
+
+      expect(createDiscordAdapter).toHaveBeenCalledTimes(2);
+      expect(createDiscordAdapter).toHaveBeenLastCalledWith("tok-2");
+      expect(adapters.map((a) => a.running)).toEqual([false, true]);
+      expect(core.listenerCount("entityChanged")).toBe(1);
+      expect(core.armed).toBe(true);
+      expect([...core.connected]).toEqual(["srv-1", "srv-2"]);
+      expect(coordinator.snapshot().rows.find((r) => r.id === "discord")?.level).toBe("online");
+      await coordinator.stop();
+    },
+  );
 });
 
 describe("Coordinator", () => {

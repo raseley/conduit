@@ -681,7 +681,12 @@ export class BotCore extends EventEmitter {
       owned.open = true;
       this.log.info({ by: owned.by }, "push listener re-opened on the stored device");
     } catch (err) {
-      // fcm closes the old connection before it opens the new one.
+      // Nothing is open on the stored device, and whatever was running still
+      // is: fcm rejects only device ids it cannot use, and checks them before
+      // it touches a running listener (with nothing stored, it is not asked at
+      // all). So after a failed re-open on a new device the old device's
+      // connection is still up, until the next arm gets through (fcm replaces
+      // it then) or a stop closes it.
       owned.open = false;
       this.log.error(
         { err, by: owned.by },
@@ -1686,6 +1691,8 @@ export class BotCore extends EventEmitter {
    * and returns the bundle to store, or `undefined` to write nothing. A job that
    * signs in (every one but the bot token save) adopts its Steam token at once,
    * on the queue, so the token clients are offered always matches the last write.
+   * A write that changes the push device also clears the handled push ids, which
+   * were the old device's (see {@link clearHandledPushIds}).
    * Throws a `StateError`, writing nothing, if a {@link reset} has happened since
    * the job started (`epoch`). The caller finishes with {@link afterCredentialWrite},
    * off the queue.
@@ -1710,6 +1717,10 @@ export class BotCore extends EventEmitter {
       }
       await this.store.setCredentials(next);
       const change = credentialsChange(stored, next);
+      // After the credentials, on purpose: a crash between the two leaves the
+      // new device with the old ids (harmless, and how it always was), never
+      // the old device with its ids forgotten, which would replay its pushes.
+      if (change.deviceChanged) await this.clearHandledPushIds(job);
       // Clients read the token at every reconnect, so an unchanged one needs no
       // reconnect, unless the companion socket had refused it and the clients
       // stopped offering it.
@@ -1719,6 +1730,31 @@ export class BotCore extends EventEmitter {
       this.log.info({ job, ...change, reconnect }, "credentials saved");
       return { ...change, reconnect, fcm: next.fcm };
     });
+  }
+
+  /**
+   * Forget the handled push ids, for a credential write that saved a new push
+   * device: an id belongs to the device that received it, and a browser wipes
+   * its own list when its registration changes. This is the only place they are
+   * cleared (a reset wipes the whole store); a refresh, a renewal and a bot
+   * token save keep the device and so the ids. Never throws: the credentials
+   * are saved, and ids left behind are only sent along with the new device's
+   * login, as they all were before.
+   *
+   * The listener is re-opened on the new device after this, off the queue (see
+   * {@link afterCredentialWrite}). Until then the old device's connection is
+   * still up, and a push it handles in that moment puts its id in the cleared
+   * list. Nothing guards against that: such an id is as harmless as the ones
+   * just cleared, and it ages out of the list like any other.
+   */
+  private async clearHandledPushIds(job: CredentialJob): Promise<void> {
+    try {
+      const cleared = (await this.store.getPersistentIds()).length;
+      await this.store.clearPersistentIds();
+      this.log.info({ job, cleared }, "handled push ids cleared: a new push device was saved");
+    } catch (err) {
+      this.log.warn({ err, job }, "clearing the handled push ids for a new push device failed");
+    }
   }
 
   /**

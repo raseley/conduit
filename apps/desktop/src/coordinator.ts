@@ -7,7 +7,8 @@
  * {@link DiscordAdapter}, and owns the runtime lifecycle:
  *  - on `start()`, if credentials exist, it starts bot-core, has it arm the push
  *    listener (`startPushListener`), connects every paired server, and starts
- *    the discord adapter with the stored bot token;
+ *    the discord adapter with the stored bot token (`bringOnline`, which runs
+ *    once at a time and never alongside a `stop()` or `resetAll()`);
  *  - it schedules the credential-refresh check (bot-core saves the result);
  *  - it mirrors the start-on-login preference into the OS login item, at startup
  *    and whenever bot-core reports it changed (the Setup hub toggle);
@@ -113,6 +114,33 @@ export class Coordinator {
   private readonly statusListeners = new Set<StatusListener>();
   private started = false;
 
+  /**
+   * Tail of the lifecycle queue. A `bringOnline` run, a `stop()` and a
+   * `resetAll()` each run alone on it, in the order they were asked for. So a
+   * stop or reset never tears down around a run in flight: it waits for the
+   * step that run is on, and then finds everything the run made (the adapter,
+   * the armed listener, the server connections) in place to take down. Chosen
+   * over letting them overlap and having the run undo its own work: that needs
+   * an undo for every step, and an adapter stopped in the middle of its start.
+   */
+  private lifecycle: Promise<void> = Promise.resolve();
+  /**
+   * Bumped when a `stop()` or `resetAll()` is asked for, and again when a reset
+   * has finished. A `bringOnline` run records it when it is asked for: once it
+   * has moved, the run makes nothing more (the stop or reset queued behind it
+   * takes down what it made), and a run asked for while a reset was in flight
+   * never starts, since its bot token is from before the wipe.
+   */
+  private teardownEpoch = 0;
+  /** The `bringOnline` asked for and not yet settled, shared by overlapping calls. */
+  private bringingOnline: { epoch: number; run: Promise<void> } | undefined;
+  /**
+   * Set once a `bringOnline` run has started the discord adapter, and cleared by
+   * `stop()` and `resetAll()`. While set, `bringOnline` is a no-op: a second
+   * adapter would post every panel and log line twice.
+   */
+  private online = false;
+
   constructor(deps: CoordinatorDeps) {
     this.store = deps.store;
     this.core = deps.core;
@@ -169,8 +197,44 @@ export class Coordinator {
   /**
    * Bring the runtime online. Called by `start()` when already bootstrapped, and
    * by the wizard's `finish` once bootstrap completes.
+   *
+   * It runs once at a time: a call while one is in progress joins it and gets
+   * the same outcome (the wizard's Done button clicked twice must not arm the
+   * listener twice or start a second adapter). Once a run has started the
+   * adapter, a later call does nothing. A run whose adapter failed to start
+   * leaves the runtime not online, so a later call tries again.
    */
-  async bringOnline(discordToken: string): Promise<void> {
+  bringOnline(discordToken: string): Promise<void> {
+    const asked = this.bringingOnline;
+    // Only a run no stop or reset has overtaken: that one is being abandoned.
+    if (asked && asked.epoch === this.teardownEpoch) {
+      this.log.info({}, "coordinator: already coming online; joining the run in progress");
+      return asked.run;
+    }
+    const epoch = this.teardownEpoch;
+    const run = this.inLifecycle(() => this.runBringOnline(discordToken, epoch)).finally(() => {
+      if (this.bringingOnline?.run === run) this.bringingOnline = undefined;
+    });
+    this.bringingOnline = { epoch, run };
+    return run;
+  }
+
+  /** One `bringOnline` run, alone on the lifecycle queue. Never throws. */
+  private async runBringOnline(discordToken: string, epoch: number): Promise<void> {
+    // Checked when the run's turn comes and after every step. No undo is needed
+    // on the way out: the stop or reset that moved the epoch is queued behind
+    // this run and takes down whatever it made.
+    const overtaken = (at: string): boolean => {
+      if (epoch === this.teardownEpoch) return false;
+      this.log.info({ at }, "coordinator: coming online abandoned; a stop or reset was asked for");
+      return true;
+    };
+    if (overtaken("before starting")) return;
+    if (this.online) {
+      this.log.info({}, "coordinator: already online; nothing to bring up");
+      return;
+    }
+
     // 1. Have bot-core arm the push listener (with the stored credentials and
     // persistent ids). Already armed by the wizard's pairing step, it is kept.
     try {
@@ -180,15 +244,21 @@ export class Coordinator {
       this.fcmHealth = "down";
       this.log.error({ err }, "coordinator: starting the push listener failed");
     }
+    if (overtaken("after arming the push listener")) return;
 
     // 2. Start the discord adapter BEFORE connecting servers, so it subscribes to
     // serverStatusChanged first and never misses the connect event fired in step 3.
     // (The onReady reconcile reads live state too, so this is belt-and-suspenders.)
+    // An adapter is still held only when an earlier run's start failed; it is
+    // stopped first, so two adapters are never alive at once.
+    await this.stopDiscord("left by a failed start");
+    if (overtaken("before starting the discord adapter")) return;
     try {
       this.discord = this.createDiscordAdapter(discordToken);
       await this.discord.start();
       this.discordHealth = "online";
       this.discordPostError = undefined;
+      this.online = true;
     } catch (err) {
       this.discordHealth = "down";
       this.log.error({ err }, "coordinator: discord adapter start failed");
@@ -196,26 +266,56 @@ export class Coordinator {
 
     // 3. Connect every paired server.
     for (const server of this.core.listServers()) {
+      if (overtaken("before connecting a server")) return;
       await this.connectPairedServer(server.id);
     }
+    if (overtaken("after connecting the servers")) return;
 
     this.log.info({ servers: this.core.listServers().length }, "coordinator: online");
     this.emitStatus();
   }
 
-  /** Graceful shutdown: stop discord, the scheduler, and bot-core (+fcm). */
+  /**
+   * Graceful shutdown: stop discord, the scheduler, and bot-core (+fcm). It waits
+   * for a `bringOnline` run in flight (which stops at its next step), so nothing
+   * that run makes outlives the stop.
+   */
   async stop(): Promise<void> {
+    this.teardownEpoch += 1;
+    await this.inLifecycle(() => this.teardown());
+  }
+
+  /** The body of `stop()`, for the lifecycle queue. */
+  private async teardown(): Promise<void> {
     this.scheduler?.stop();
-    if (this.discord) {
-      try {
-        await this.discord.stop();
-      } catch (err) {
-        this.log.warn({ err }, "coordinator: discord stop failed");
-      }
-      this.discord = undefined;
-    }
+    await this.stopDiscord("coordinator stopping");
+    // Cleared with the adapter it stands for, whatever bot-core's stop does.
+    this.online = false;
     await this.core.stop();
     this.started = false;
+  }
+
+  /** Stop the discord adapter held, if any, and let go of it. Never throws. */
+  private async stopDiscord(why: string): Promise<void> {
+    const held = this.discord;
+    if (!held) return;
+    this.discord = undefined;
+    try {
+      await held.stop();
+      this.log.info({ why }, "coordinator: discord adapter stopped");
+    } catch (err) {
+      this.log.warn({ err, why }, "coordinator: discord stop failed");
+    }
+  }
+
+  /** Run `op` alone on the lifecycle queue, after everything queued before it. */
+  private inLifecycle<T>(op: () => Promise<T>): Promise<T> {
+    const run = this.lifecycle.then(op);
+    this.lifecycle = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   /**
@@ -224,8 +324,25 @@ export class Coordinator {
    * wipes all persisted state + credentials, and drops the tray to its empty
    * "down" snapshot. After this the app is no longer bootstrapped, so the caller
    * (`main.ts`) reopens the wizard — same path as a fresh install.
+   *
+   * Like `stop()`, it waits for a `bringOnline` run in flight, then takes down
+   * what that run made. A `bringOnline` asked for while the reset runs is dropped.
    */
   async resetAll(): Promise<void> {
+    this.teardownEpoch += 1;
+    await this.inLifecycle(async () => {
+      try {
+        await this.runReset();
+      } finally {
+        // A bringOnline asked for during the reset holds a bot token from before
+        // the wipe. It is queued behind the reset; this keeps it from starting.
+        this.teardownEpoch += 1;
+      }
+    });
+  }
+
+  /** The body of `resetAll()`, for the lifecycle queue. */
+  private async runReset(): Promise<void> {
     // 1. Delete panels first — needs the live, logged-in adapter. Best-effort:
     // a Discord outage must not block the local wipe.
     if (this.discord) {
@@ -239,7 +356,7 @@ export class Coordinator {
 
     // 2. Tear down the live runtime: discord adapter (old bot token), the
     // scheduler, and bot-core's clients + fcm listener (old credentials).
-    await this.stop();
+    await this.teardown();
 
     // 3. Wipe persisted state + credentials back to vanilla, through bot-core
     // (the credentials' only writer, so no credential job writes after it).

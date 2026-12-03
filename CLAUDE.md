@@ -119,7 +119,8 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   it is not armed yet, and once armed only `stop()` or `reset()` disarms it; nothing outside
   bot-core calls `fcm.startListening`/`stopListening`. Opens (an arm, or the re-open on a
   new device) share one slot that a stop waits for, and an arm that arrives during a stop
-  waits for the stop. A failed re-open keeps the listener owned but closed, and the next
+  waits for the stop. A failed re-open (fcm rejects only unusable device ids, and then
+  leaves the old device's connection running) keeps the listener owned but not open, and the next
   `startPushListener()`/`beginPairing()` opens it again (no retry timer). **bot-core is the
   single writer of the stored credentials**: refresh, renewal, the wizard's first
   registration (`registerCredentials`), the Discord bot token save (`saveDiscordBotToken`)
@@ -129,7 +130,9 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   first, off the queue, then on the queue re-reads the stored bundle and writes only the
   fields it produced (a refresh whose starting token was replaced meanwhile is dropped), so
   the queue is never held while a person signs in. A job that started before a `reset()` is
-  refused its write with a `StateError` (a reset epoch). After a write, off the queue,
+  refused its write with a `StateError` (a reset epoch). A write that changes the device
+  also clears the handled push ids (`StateStore.clearPersistentIds`, right after the
+  credentials are saved): an id belongs to the device that received it. After a write, off the queue,
   game servers reconnect only when the Steam token changed or had been refused, an armed
   listener is re-opened when the device changed, and then `credentialsChanged`
   (`{ steamTokenChanged, deviceChanged }`, no secrets) is emitted; a throwing listener is
@@ -175,7 +178,8 @@ unit-test without an Electron binary:
 
 - **`Coordinator`** (`coordinator.ts`) — the headless runtime that composes `StateStore` +
   `BotCore` + `DiscordAdapter`, owns the lifecycle (`start()` has bot-core arm the push
-  listener, connects paired servers and starts the adapter), schedules the
+  listener, connects paired servers and starts the adapter; `bringOnline` runs once at a
+  time and is a no-op once online, on one queue with `stop()` and `resetAll()`), schedules the
   credential-refresh check (bot-core saves the result; the coordinator never writes
   credentials, and clears its Steam row after a successful refresh or renewal, or on
   bot-core's `credentialsChanged` with a new Steam token), mirrors the start-on-login preference into the OS (at startup,
