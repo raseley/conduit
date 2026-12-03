@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { EventEmitter } from "node:events";
 
-import { InMemoryStateStore, type StoredCredentials } from "@conduit/bot-core";
+import { InMemoryStateStore, defaultAppConfig, type StoredCredentials } from "@conduit/bot-core";
 
 import { Coordinator } from "./coordinator.js";
 import type { StatusSnapshot } from "./ipc-contract.js";
@@ -50,6 +50,17 @@ function creds(steamExpiry: string): StoredCredentials {
     discordBotToken: "tok",
     steamTokenExpiresAt: steamExpiry,
   };
+}
+
+/**
+ * A store as a finished wizard leaves it: the credentials, plus the Discord
+ * application and server ids, without which the runtime stays idle at start.
+ */
+function bootstrappedStore(steamExpiry: string): InMemoryStateStore {
+  return new InMemoryStateStore({
+    credentials: creds(steamExpiry),
+    config: { ...defaultAppConfig(), discordAppId: "app-1", discordGuildId: "guild-1" },
+  });
 }
 
 /** A promise the test settles by hand. */
@@ -148,7 +159,7 @@ function makeCoordinator(
 // Facepunch refuses to refresh an expired one.
 describe("Coordinator Steam sign-in renewal", () => {
   it("asks bot-core whether a renewal is needed on each refresh check", async () => {
-    const store = new InMemoryStateStore({ credentials: creds("2099-01-01T00:00:00.000Z") });
+    const store = bootstrappedStore("2099-01-01T00:00:00.000Z");
     const { coordinator, core } = makeCoordinator({ store });
     await coordinator.start();
     await vi.waitFor(() => expect(core.checkAuthToken).toHaveBeenCalled());
@@ -207,7 +218,7 @@ describe("Coordinator Steam sign-in renewal", () => {
   });
 
   it("bot-core saving a new Steam token clears the prompt", async () => {
-    const store = new InMemoryStateStore({ credentials: creds("2099-01-01T00:00:00.000Z") });
+    const store = bootstrappedStore("2099-01-01T00:00:00.000Z");
     const { coordinator, core } = makeCoordinator({ store });
     await coordinator.start();
     core.emit("authRenewalNeeded", { reason: "expiring" });
@@ -224,7 +235,7 @@ describe("Coordinator Steam sign-in renewal", () => {
   // Facepunch can answer a refresh with the same token and a later expiry.
   it("a successful refresh that keeps the same token still clears the prompt", async () => {
     const now = Date.parse("2026-06-13T00:00:00.000Z");
-    const store = new InMemoryStateStore({ credentials: creds("2026-06-13T01:00:00.000Z") });
+    const store = bootstrappedStore("2026-06-13T01:00:00.000Z");
     const core = new FakeCore();
     let answer!: () => void;
     core.refreshCredentials.mockImplementationOnce(async () => {
@@ -245,7 +256,7 @@ describe("Coordinator Steam sign-in renewal", () => {
 
   it("a failed refresh keeps the prompt", async () => {
     const now = Date.parse("2026-06-13T00:00:00.000Z");
-    const store = new InMemoryStateStore({ credentials: creds("2026-06-13T01:00:00.000Z") });
+    const store = bootstrappedStore("2026-06-13T01:00:00.000Z");
     const core = new FakeCore();
     let fail!: () => void;
     core.refreshCredentials.mockImplementationOnce(
@@ -287,12 +298,12 @@ describe("Coordinator bringOnline runs once", () => {
   /**
    * A coordinator with two paired servers whose adapters are {@link FakeAdapter}s,
    * one per `createDiscordAdapter` call; `onStart[n]` settles the nth one's start.
-   * `bootstrapped` stores credentials, so `start()` itself brings the runtime online.
+   * `bootstrapped` stores a finished setup, so `start()` itself brings the runtime online.
    */
   function setup(opts: { bootstrapped?: boolean; onStart?: (() => Promise<void> | void)[] } = {}) {
-    const store = new InMemoryStateStore(
-      opts.bootstrapped ? { credentials: creds("2099-01-01T00:00:00.000Z") } : {},
-    );
+    const store = opts.bootstrapped
+      ? bootstrappedStore("2099-01-01T00:00:00.000Z")
+      : new InMemoryStateStore();
     const core = new FakeCore();
     core.servers = [...SERVERS];
     const adapters: FakeAdapter[] = [];
@@ -653,9 +664,55 @@ describe("Coordinator", () => {
     expect(createDiscordAdapter).not.toHaveBeenCalled();
   });
 
+  // Credentials alone are not a finished setup: without the Discord application
+  // and server ids the wizard reopens, and its finish must be what brings the
+  // runtime online. An adapter started at launch would make that finish a no-op.
+  it.each([
+    ["no Discord application id", { discordGuildId: "guild-1" }],
+    ["no Discord server id", { discordAppId: "app-1" }],
+  ])("stays idle at start with credentials but %s", async (_missing, ids) => {
+    const store = new InMemoryStateStore({
+      credentials: creds("2099-01-01T00:00:00.000Z"),
+      config: { ...defaultAppConfig(), ...ids },
+    });
+    const core = new FakeCore();
+    core.servers = [{ id: "srv-1", name: "Server One" }];
+    const { coordinator, createDiscordAdapter } = makeCoordinator({ store, core });
+
+    await coordinator.start();
+
+    expect(await coordinator.isBootstrapped()).toBe(false);
+    expect(core.startPushListener).not.toHaveBeenCalled();
+    expect(core.connectServer).not.toHaveBeenCalled();
+    expect(createDiscordAdapter).not.toHaveBeenCalled();
+    expect(coordinator.snapshot().rows.find((r) => r.id === "discord")?.level).toBe("down");
+  });
+
+  it("the wizard's finish brings a runtime left idle by an incomplete setup online", async () => {
+    const store = new InMemoryStateStore({ credentials: creds("2099-01-01T00:00:00.000Z") });
+    const core = new FakeCore();
+    core.servers = [{ id: "srv-1", name: "Server One" }];
+    const { coordinator, createDiscordAdapter, adapter } = makeCoordinator({ store, core });
+    await coordinator.start();
+    expect(createDiscordAdapter).not.toHaveBeenCalled();
+
+    // The wizard saves the ids, then its finish asks for the runtime.
+    await store.setConfig({
+      ...store.getConfig(),
+      discordAppId: "app-1",
+      discordGuildId: "guild-1",
+    });
+    await coordinator.bringOnline("tok");
+
+    expect(createDiscordAdapter).toHaveBeenCalledTimes(1);
+    expect(adapter.start).toHaveBeenCalledTimes(1);
+    expect(core.startPushListener).toHaveBeenCalledTimes(1);
+    expect(core.connectServer).toHaveBeenCalledWith("srv-1");
+    expect(coordinator.snapshot().rows.find((r) => r.id === "discord")?.level).toBe("online");
+  });
+
   it("brings the runtime online when bootstrapped on start()", async () => {
-    const store = new InMemoryStateStore();
-    await store.setCredentials(creds("2099-01-01T00:00:00.000Z"));
+    const store = bootstrappedStore("2099-01-01T00:00:00.000Z");
     const core = new FakeCore();
     core.servers = [{ id: "srv-1", name: "Server One" }];
     const { coordinator, createDiscordAdapter, adapter } = makeCoordinator({
@@ -681,8 +738,7 @@ describe("Coordinator", () => {
   // Regression (live test 2026-11-16): a server paired while the coordinator ran
   // stayed idle until the next app start, because only start() connected servers.
   it("connects a server paired while it runs", async () => {
-    const store = new InMemoryStateStore();
-    await store.setCredentials(creds("2099-01-01T00:00:00.000Z"));
+    const store = bootstrappedStore("2099-01-01T00:00:00.000Z");
     const { coordinator, core } = makeCoordinator({ store });
     await coordinator.start();
     expect(core.connectServer).not.toHaveBeenCalled();
@@ -692,8 +748,7 @@ describe("Coordinator", () => {
   });
 
   it("survives a failed connect for a newly paired server", async () => {
-    const store = new InMemoryStateStore();
-    await store.setCredentials(creds("2099-01-01T00:00:00.000Z"));
+    const store = bootstrappedStore("2099-01-01T00:00:00.000Z");
     const core = new FakeCore();
     core.connectServer.mockRejectedValueOnce(new Error("handshake refused"));
     const { coordinator } = makeCoordinator({ store, core });
@@ -706,7 +761,7 @@ describe("Coordinator", () => {
   });
 
   it("a failed push-listener start marks the push row down and still brings the rest online", async () => {
-    const store = new InMemoryStateStore({ credentials: creds("2099-01-01T00:00:00.000Z") });
+    const store = bootstrappedStore("2099-01-01T00:00:00.000Z");
     const core = new FakeCore();
     core.servers = [{ id: "srv-1", name: "Server One" }];
     core.startPushListener.mockRejectedValueOnce(new Error("push service unreachable"));
@@ -723,7 +778,7 @@ describe("Coordinator", () => {
   it("never writes the stored credentials itself", async () => {
     const now = Date.parse("2026-06-13T00:00:00.000Z");
     // Due for a refresh, so the scheduler's first check runs one.
-    const store = new InMemoryStateStore({ credentials: creds("2026-06-13T01:00:00.000Z") });
+    const store = bootstrappedStore("2026-06-13T01:00:00.000Z");
     // The fake core never touches the store, so every write recorded here would
     // be the coordinator's own.
     const set = vi.spyOn(store, "setCredentials");
@@ -807,7 +862,7 @@ describe("Coordinator", () => {
   });
 
   it("notes that panels were rebuilt after the edit cap, without degrading the row", async () => {
-    const store = new InMemoryStateStore({ credentials: creds("2099-01-01T00:00:00.000Z") });
+    const store = bootstrappedStore("2099-01-01T00:00:00.000Z");
     const { coordinator } = makeCoordinator({ store });
     await coordinator.start();
     expect(coordinator.snapshot().rows.find((r) => r.id === "discord")?.level).toBe("online");
@@ -839,8 +894,7 @@ describe("Coordinator", () => {
   });
 
   it("resetAll deletes panels, tears down, wipes state, and goes idle", async () => {
-    const store = new InMemoryStateStore();
-    await store.setCredentials(creds("2099-01-01T00:00:00.000Z"));
+    const store = bootstrappedStore("2099-01-01T00:00:00.000Z");
     await store.upsertServer({
       id: "srv-1",
       name: "Server One",

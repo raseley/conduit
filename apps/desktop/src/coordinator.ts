@@ -177,8 +177,8 @@ export class Coordinator {
 
   /**
    * Start the runtime. Loads state, wires health tracking, and — only if
-   * bootstrapped — brings the full coordinator online (push listener, server
-   * connections, discord adapter). Idempotent.
+   * bootstrapped ({@link isBootstrapped}) — brings the full coordinator online
+   * (push listener, server connections, discord adapter). Idempotent.
    */
   async start(): Promise<void> {
     if (this.started) return;
@@ -194,9 +194,17 @@ export class Coordinator {
     this.scheduler = new RefreshScheduler(this.refreshDeps());
     this.scheduler.start();
 
+    // Setup must be complete, not just signed in. Credentials without the
+    // Discord application and server ids (a lost state file, or a crash between
+    // two of the wizard's saves) reopen the wizard; an adapter started now would
+    // run without its slash commands, and the wizard's finish, which does
+    // nothing once the runtime is online, could not put that right.
     const stored = await this.store.getCredentials();
-    if (!stored?.fcm || !stored.discordBotToken) {
-      this.log.info({}, "coordinator: not bootstrapped yet; staying idle");
+    if (!stored?.discordBotToken || !(await this.isBootstrapped())) {
+      this.log.info(
+        { signedIn: Boolean(stored?.fcm && stored.discordBotToken) },
+        "coordinator: setup is not complete; staying idle until the wizard finishes",
+      );
       this.emitStatus();
       return;
     }
