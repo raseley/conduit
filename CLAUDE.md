@@ -43,6 +43,12 @@ build, launch). Secrets (Steam, Discord bot token, server pairing) are entered i
 in-app wizard, not on the command line. Package a real `.exe` with
 `pnpm --filter @conduit/desktop dist` (electron-builder).
 
+The root `package.json`'s `pnpm.overrides` lifts `minimatch` under `app-builder-lib` and
+`@electron/universal` (electron-builder's packaging code, a dev dependency that is not in
+the shipped app) to 11.0.8 or later, because the 10.x and 9.x ranges those two declare hold
+only versions with open security advisories; remove both entries once electron-builder
+declares a patched range itself.
+
 Tests use **vitest**: each package has its own `vitest.config.ts` (it limits discovery to
 `src/`, since the build also compiles tests into `dist/`), and the root `vitest.config.ts`
 lists the packages as `projects` for running everything from the root. Codegen uses
