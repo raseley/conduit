@@ -50,6 +50,16 @@ const noopLogger: Logger = {
 /** Health level shared with the tray (status tokens). */
 type Level = "online" | "idle" | "down";
 
+/**
+ * How long a quit waits for the graceful stop ({@link Coordinator.stopForQuit}).
+ * A stop with nothing ahead of it is local work (destroy the Discord client,
+ * close the sockets). One queued behind a `bringOnline` run waits for the step
+ * that run is on: Discord's ready can take 30 s, and a game server that never
+ * answers its handshake has no limit at all. The process is exiting, which
+ * ends whatever that run made, so Quit does not sit out that wait.
+ */
+export const QUIT_GRACE_MS = 3_000;
+
 /** Dependencies injected into {@link Coordinator} (all swappable in tests). */
 export interface CoordinatorDeps {
   /** Read-only here: bot-core is the only writer of the stored credentials. */
@@ -278,11 +288,34 @@ export class Coordinator {
   /**
    * Graceful shutdown: stop discord, the scheduler, and bot-core (+fcm). It waits
    * for a `bringOnline` run in flight (which stops at its next step), so nothing
-   * that run makes outlives the stop.
+   * that run makes outlives the stop. A quit calls {@link stopForQuit} instead,
+   * which does not hold the process exit behind that wait.
    */
   async stop(): Promise<void> {
     this.teardownEpoch += 1;
     await this.inLifecycle(() => this.teardown());
+  }
+
+  /**
+   * `stop()` for a quit: it resolves when the stop has finished or after
+   * `graceMs`, whichever comes first, so the caller can exit the process. The
+   * stop stays queued behind a `bringOnline` run in flight and is never run
+   * around it; when the grace runs out, the process exit is what ends the run.
+   * Only for a caller that exits next: after a timeout the runtime is still up.
+   */
+  async stopForQuit(graceMs: number = QUIT_GRACE_MS): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outOfTime = new Promise<"out of time">((resolve) => {
+      timer = setTimeout(() => resolve("out of time"), graceMs);
+    });
+    try {
+      const outcome = await Promise.race([this.stop().then(() => "stopped" as const), outOfTime]);
+      if (outcome === "out of time") {
+        this.log.warn({ graceMs }, "coordinator: quitting before the stop has finished");
+      }
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** The body of `stop()`, for the lifecycle queue. */

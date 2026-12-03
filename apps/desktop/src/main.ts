@@ -235,9 +235,14 @@ export class DesktopApp {
     showStatusNearTray(this.statusWindow);
   }
 
-  /** Graceful shutdown. */
+  /**
+   * Graceful shutdown, for a quit. It waits for the coordinator's stop only for
+   * a short grace: a stop queued behind a run that is still coming online (the
+   * wizard's Done, waiting on Discord or a game server) would otherwise keep
+   * the tray's Quit from quitting until that step ended.
+   */
   async shutdown(): Promise<void> {
-    await this.coordinator.stop();
+    await this.coordinator.stopForQuit();
     this.tray?.destroy();
   }
 

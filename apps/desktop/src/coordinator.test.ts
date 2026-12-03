@@ -498,6 +498,71 @@ describe("Coordinator bringOnline runs once", () => {
     }
   });
 
+  // The tray's Quit exits the process once the stop resolves. A stop queued
+  // behind a run waiting on Discord's ready (up to 30 s) or on a game server
+  // that never answers kept Quit from quitting until that step ended.
+  it.each(STEPS)("a quit while the run is %s waits only for the grace period", async (step) => {
+    vi.useFakeTimers();
+    try {
+      const { coordinator, core, adapters, run, release } = await heldAt(step);
+      let resolved = false;
+      const quitting = coordinator.stopForQuit(3_000).then(() => {
+        resolved = true;
+      });
+
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(resolved).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await quitting;
+
+      // The run is still on its step, and nothing was torn down around it.
+      expect(core.stop).not.toHaveBeenCalled();
+      expect(adapters.flatMap((a) => a.stop.mock.calls)).toEqual([]);
+
+      // Had the process lived on: the stop is still queued behind the run, and
+      // takes down what the run made once its step ends.
+      release.resolve();
+      await run;
+      await vi.waitFor(() => expect(core.stop).toHaveBeenCalledTimes(1));
+      expectNothingRunning(core, adapters);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a quit with nothing in its way stops the runtime without waiting out the grace", async () => {
+    vi.useFakeTimers();
+    try {
+      const { coordinator, core, adapters } = setup({ bootstrapped: true });
+      await coordinator.start();
+      expect(adapters[0]!.running).toBe(true);
+
+      // No timer is advanced: the stop itself settles the quit.
+      await coordinator.stopForQuit(3_000);
+
+      expect(core.stop).toHaveBeenCalledTimes(1);
+      expectNothingRunning(core, adapters);
+      // The grace timer is not left running.
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a quit whose stop fails rejects at once, as stop() does", async () => {
+    vi.useFakeTimers();
+    try {
+      const { coordinator, core } = setup({ bootstrapped: true });
+      await coordinator.start();
+      core.stop.mockRejectedValueOnce(new Error("disconnect failed"));
+
+      await expect(coordinator.stopForQuit(3_000)).rejects.toThrow("disconnect failed");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each(STEPS)("a resetAll() while the run is %s leaves nothing running", async (step) => {
     const { coordinator, core, adapters, store, run, release } = await heldAt(step);
     await store.setCredentials(creds("2099-01-01T00:00:00.000Z"));

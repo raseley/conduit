@@ -179,7 +179,8 @@ unit-test without an Electron binary:
 - **`Coordinator`** (`coordinator.ts`) — the headless runtime that composes `StateStore` +
   `BotCore` + `DiscordAdapter`, owns the lifecycle (`start()` has bot-core arm the push
   listener, connects paired servers and starts the adapter; `bringOnline` runs once at a
-  time and is a no-op once online, on one queue with `stop()` and `resetAll()`), schedules the
+  time and is a no-op once online, on one queue with `stop()` and `resetAll()`; a quit uses
+  `stopForQuit()`, which waits for that queue only for a short grace), schedules the
   credential-refresh check (bot-core saves the result; the coordinator never writes
   credentials, and clears its Steam row after a successful refresh or renewal, or on
   bot-core's `credentialsChanged` with a new Steam token), mirrors the start-on-login preference into the OS (at startup,
