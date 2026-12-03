@@ -22,7 +22,8 @@ import {
 } from "./fixtures/server-frames.js";
 import { createFramer, type Frame } from "./framer.js";
 import type { HttpsRequest, HttpsRequestInit, HttpsResponse } from "./http.js";
-import { LEGACY_IDENTITY, type PushIdentity } from "./identity.js";
+import { PUSH_RECEIVER_IDENTITY } from "./fixtures/identity.js";
+import type { PushIdentity } from "./identity.js";
 import {
   checkDeviceCredentials,
   DEFAULT_MCS_TIMING,
@@ -55,12 +56,11 @@ function wallClockJump(ms: number): void {
 /** A DataMessageStanza that does not decode: an app_data entry with a key and no value. */
 const UNDECODABLE_APP_DATA = Uint8Array.of(0x3a, 0x03, 0x0a, 0x01, 0x6b);
 
-/** Pinned here so the login fixtures stay valid whichever profile ships. */
+/** Pinned here so the login fixtures stay valid whatever identity ships. */
 const PINNED_LEGACY: PushIdentity = {
-  name: "legacy",
   checkin: { deviceType: 3, chromePlatform: 2, chromeVersion: "63.0.3234.0", chromeChannel: 1 },
   login: { id: "chrome-63.0.3234.0", networkType: 1 },
-  registration: LEGACY_IDENTITY.registration,
+  registration: PUSH_RECEIVER_IDENTITY.registration,
 };
 
 const CREDENTIALS = {

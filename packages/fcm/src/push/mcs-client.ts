@@ -258,7 +258,7 @@ export interface McsClientOptions {
   random?: () => number;
   /** Defaults to the no-op logger. */
   log?: Logger;
-  /** Who to present as at check-in and login; defaults to the shipped profile. */
+  /** Who to present as at check-in and login; defaults to the shipped identity. */
   identity?: PushIdentity;
   /** Overrides for the timing values; for tests (the mock-server test shortens them). */
   timing?: Partial<McsTiming>;

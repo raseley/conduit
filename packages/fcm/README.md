@@ -97,11 +97,13 @@ give the detail and the reasons for each value.
 
 ### Known weak spots
 
-- **The identity.** At check-in and login Conduit presents as Chrome 63 on a Mac,
-  while registration presents as the Rust+ Android app on an Android phone:
-  exactly what push-receiver always sent, so devices registered under it keep
-  working. Google could start rejecting the mismatch or the old version at any
-  time. Every value sent lives in `push/identity.ts`.
+- **The identity.** At check-in and login Conduit presents as Chrome stable on a
+  Mac, while registration presents as the Rust+ Android app on a current Samsung
+  phone. push-receiver sent the same split with 2017 versions (Chrome 63); the
+  versions are now current, and devices registered under the old values keep
+  working. Google could start rejecting the mismatch at any time, and the
+  versions age, so they need refreshing now and then. Every value sent lives in
+  `push/identity.ts`, each with its source.
 - **An undocumented protocol.** Google publishes nothing about MCS or check-in;
   the behaviour comes from Chromium's source and from push-receiver. A change on
   Google's side shows up as `refused` or `credentials` failures in the push

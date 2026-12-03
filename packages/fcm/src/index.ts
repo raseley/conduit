@@ -34,15 +34,6 @@ export {
   type RawPush,
 } from "./driver/pushDriver.js";
 
-// Who the push client presents as to Google, for `McsDriverOptions.identity`.
-// Two profiles only while the identity experiment runs; the default is legacy.
-export {
-  DEFAULT_IDENTITY,
-  LEGACY_IDENTITY,
-  MODERN_IDENTITY,
-  type PushIdentity,
-} from "./push/identity.js";
-
 // Network seams (injectable; exported so callers can swap mocks in tests).
 export { createExpoExchange, exchangeExpoPushToken, type ExpoExchangeFn } from "./net/expo.js";
 export {

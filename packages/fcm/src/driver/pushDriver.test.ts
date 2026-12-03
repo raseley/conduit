@@ -13,7 +13,8 @@ import {
   SERVER_VERSION_BYTE,
 } from "../push/fixtures/server-frames.js";
 import type { HttpsRequest, HttpsRequestInit, HttpsResponse } from "../push/http.js";
-import { LEGACY_IDENTITY, MODERN_IDENTITY } from "../push/identity.js";
+import { PUSH_RECEIVER_IDENTITY } from "../push/fixtures/identity.js";
+import { DEFAULT_IDENTITY } from "../push/identity.js";
 import type { McsConnectOptions } from "../push/mcs-client.js";
 import {
   createMcsDriver,
@@ -81,8 +82,8 @@ describe("createMcsDriver.register", () => {
   });
 
   it.each([
-    ["the legacy profile by default", undefined, LEGACY_IDENTITY],
-    ["the modern profile when asked", MODERN_IDENTITY, MODERN_IDENTITY],
+    ["the shipped identity by default", undefined, DEFAULT_IDENTITY],
+    ["the identity it is given", PUSH_RECEIVER_IDENTITY, PUSH_RECEIVER_IDENTITY],
   ])("registers as %s", async (_, identity, expected) => {
     const google = fakeGoogle();
     const driver = createMcsDriver({
@@ -265,10 +266,10 @@ describe("createMcsDriver.listen", () => {
   });
 
   it.each([
-    ["the legacy profile by default", undefined, LEGACY_IDENTITY],
-    ["the modern profile when asked", MODERN_IDENTITY, MODERN_IDENTITY],
+    ["the shipped identity by default", undefined, DEFAULT_IDENTITY],
+    ["the identity it is given", PUSH_RECEIVER_IDENTITY, PUSH_RECEIVER_IDENTITY],
   ])("checks in and logs in as %s", async (_, identity, expected) => {
-    const other = expected === LEGACY_IDENTITY ? MODERN_IDENTITY : LEGACY_IDENTITY;
+    const other = expected === DEFAULT_IDENTITY ? PUSH_RECEIVER_IDENTITY : DEFAULT_IDENTITY;
     const h = makeListenHarness({ identity });
     const connection = await h.listen();
     await vi.advanceTimersByTimeAsync(0);

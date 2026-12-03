@@ -14,7 +14,7 @@ import {
   type HttpsResponse,
   type NodeRequestFn,
 } from "./http.js";
-import { LEGACY_IDENTITY, MODERN_IDENTITY, type PushIdentity } from "./identity.js";
+import { DEFAULT_IDENTITY, type PushIdentity } from "./identity.js";
 import {
   encodeForm,
   generateFid,
@@ -31,10 +31,9 @@ import {
 
 /**
  * The legacy identity, pinned here rather than imported, so the request
- * fixtures stay valid whichever profile `identity.ts` ships.
+ * fixtures stay valid whatever identity `identity.ts` ships.
  */
 const PINNED_LEGACY: PushIdentity = {
-  name: "legacy",
   checkin: { deviceType: 3, chromePlatform: 2, chromeVersion: "63.0.3234.0", chromeChannel: 1 },
   login: { id: "chrome-63.0.3234.0", networkType: 1 },
   registration: {
@@ -577,39 +576,39 @@ describe("registerDevice", () => {
   it("defaults to the shipped identity", async () => {
     const google = fakeGoogle();
     await run(options(google.httpsRequest, { identity: undefined }));
-    expect(google.requests[0]!.headers["User-Agent"]).toBe(LEGACY_IDENTITY.registration.userAgent);
+    expect(google.requests[0]!.headers["User-Agent"]).toBe(DEFAULT_IDENTITY.registration.userAgent);
   });
 
-  it("registers under the modern profile, sending its values in the same requests", async () => {
+  it("registers under the shipped identity, sending its values in the same requests", async () => {
     const google = fakeGoogle();
-    const { value, error } = await run(options(google.httpsRequest, { identity: MODERN_IDENTITY }));
+    const { value, error } = await run(options(google.httpsRequest, { identity: undefined }));
 
     expect(error).toBeUndefined();
     expect(value).toEqual(REGISTRATION.result);
     const [installation, checkin, register3] = google.requests;
-    const modern = MODERN_IDENTITY.registration;
+    const shipped = DEFAULT_IDENTITY.registration;
 
-    expect(installation!.headers["User-Agent"]).toBe(modern.userAgent);
-    expect(installation!.headers["x-firebase-client"]).toBe(modern.firebaseClient);
+    expect(installation!.headers["User-Agent"]).toBe(shipped.userAgent);
+    expect(installation!.headers["x-firebase-client"]).toBe(shipped.firebaseClient);
     const body = JSON.parse(text(installation!.body)) as { fid: string; sdkVersion: string };
     expect(body.sdkVersion).toBe("a:20.0.0");
-    expect(body.fid).toBe(generateFid(fixedRandom, modern));
+    expect(body.fid).toBe(generateFid(fixedRandom, shipped));
     expect(body.fid).toMatch(/^[A-Za-z0-9_-]{22}$/);
 
-    expect(Buffer.from(checkin!.body!).includes(MODERN_IDENTITY.checkin.chromeVersion)).toBe(true);
+    expect(Buffer.from(checkin!.body!).includes(DEFAULT_IDENTITY.checkin.chromeVersion)).toBe(true);
     expect(Buffer.from(checkin!.body!).includes("63.0.3234.0")).toBe(false);
 
     const form = new URLSearchParams(text(register3!.body));
-    expect(form.get("app_ver")).toBe(modern.register3.appVersion);
-    expect(form.get("X-app_ver")).toBe(modern.register3.appVersion);
+    expect(form.get("app_ver")).toBe(shipped.register3.appVersion);
+    expect(form.get("X-app_ver")).toBe(shipped.register3.appVersion);
     expect(form.get("X-app_ver_name")).toBe("0.0.38");
     expect(form.get("X-osv")).toBe("37");
     expect(form.get("X-cliv")).toBe("fcm-26.0.2");
     expect(form.get("X-gmsv")).toBe("264632035");
     expect(form.get("target_ver")).toBe("36");
-    expect(form.get("X-Firebase-Client")).toBe(modern.firebaseClient);
-    expect(form.get("X-Firebase-Client-Log-Type")).toBe(modern.register3LogType);
-    // What identifies Rust+ is the same under either profile.
+    expect(form.get("X-Firebase-Client")).toBe(shipped.firebaseClient);
+    expect(form.get("X-Firebase-Client-Log-Type")).toBe(shipped.register3LogType);
+    // What identifies Rust+ does not depend on the identity.
     expect(form.get("app")).toBe(REGISTRATION.config.androidPackageName);
     expect(form.get("cert")).toBe(REGISTRATION.config.androidPackageCert);
     expect(form.get("sender")).toBe(REGISTRATION.config.gcmSenderId);
@@ -646,7 +645,7 @@ describe("generateFid", () => {
     expect(bytes[0]).toBe(0xff);
   });
 
-  describe("base64url, as the Firebase SDK writes it (the modern profile)", () => {
+  describe("base64url, as the Firebase SDK writes it (the shipped identity)", () => {
     const base64url = { ...PINNED_LEGACY.registration, fidEncoding: "base64url" } as const;
 
     it("is push-receiver's FID in the URL-safe alphabet, cut to 22 characters", () => {

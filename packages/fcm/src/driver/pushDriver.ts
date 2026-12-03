@@ -101,7 +101,7 @@ export interface McsDriverOptions {
   log?: Logger;
   /**
    * Who to present as to Google at registration, check-in and login; defaults
-   * to `DEFAULT_IDENTITY`, the legacy profile.
+   * to `DEFAULT_IDENTITY`. Tests pass another to prove it is used.
    */
   identity?: PushIdentity;
 }

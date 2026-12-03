@@ -4,7 +4,8 @@ import { ProtocolError } from "../errors.js";
 import { CHECKIN_REQUESTS, CHECKIN_RESPONSES } from "./fixtures/checkin.js";
 import { HEARTBEATS, LOGIN_REQUESTS, SERVER_FRAMES, SERVER_STREAM } from "./fixtures/mcs.js";
 import { encodeFrame } from "./framer.js";
-import { LEGACY_IDENTITY, type PushIdentity } from "./identity.js";
+import { PUSH_RECEIVER_IDENTITY } from "./fixtures/identity.js";
+import type { PushIdentity } from "./identity.js";
 import {
   decodeCheckinResponse,
   decodeClose,
@@ -29,14 +30,13 @@ const toHex = (bytes: Uint8Array): string => Buffer.from(bytes).toString("hex");
 
 /**
  * The legacy identity, pinned here rather than imported, so these byte-for-byte
- * tests stay valid whichever profile `identity.ts` ships.
+ * tests stay valid whatever identity `identity.ts` ships.
  */
 const PINNED_LEGACY: PushIdentity = {
-  name: "legacy",
   checkin: { deviceType: 3, chromePlatform: 2, chromeVersion: "63.0.3234.0", chromeChannel: 1 },
   login: { id: "chrome-63.0.3234.0", networkType: 1 },
   // Not used by these encoders; the registration values are pinned in register.test.ts.
-  registration: LEGACY_IDENTITY.registration,
+  registration: PUSH_RECEIVER_IDENTITY.registration,
 };
 
 describe("check-in request encoding matches push-receiver byte for byte", () => {
@@ -137,10 +137,9 @@ describe("login request encoding matches push-receiver byte for byte", () => {
 
   it("writes the identity it is given, not a built-in one", () => {
     const other: PushIdentity = {
-      name: "test",
       checkin: { ...PINNED_LEGACY.checkin, chromeVersion: "999.0.0.0" },
       login: { id: "chrome-999.0.0.0", networkType: 1 },
-      registration: LEGACY_IDENTITY.registration,
+      registration: PUSH_RECEIVER_IDENTITY.registration,
     };
     const login = Buffer.from(
       encodeLoginRequest(other, { androidId: "1", securityToken: "2", persistentIds: [] }),
