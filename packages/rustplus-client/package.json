@@ -24,7 +24,7 @@
   "dependencies": {
     "@conduit/rustplus-proto": "workspace:*",
     "pngjs": "^7.0.0",
-    "ws": "^8.23.0"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/pngjs": "^6.0.5",
