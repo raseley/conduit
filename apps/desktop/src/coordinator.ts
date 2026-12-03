@@ -2,13 +2,14 @@
  * {@link Coordinator} — the headless runtime that wires the four workspace
  * packages together.
  *
- * It composes the persistent {@link StateStore}, {@link FcmService},
- * {@link BotCore}, and {@link DiscordAdapter}, and owns the runtime lifecycle:
- *  - on `start()`, if credentials exist, it starts bot-core, arms the fcm push
- *    listener with stored persistent ids, connects every paired server, and
- *    starts the discord adapter with the stored bot token;
- *  - it subscribes to fcm `credentialsRefreshed` so refreshed creds are persisted;
- *  - it schedules the credential-refresh check;
+ * It composes the persistent {@link StateStore}, {@link BotCore} (which owns
+ * the fcm push listener and is the only writer of the stored credentials), and
+ * {@link DiscordAdapter}, and owns the runtime lifecycle:
+ *  - on `start()`, if credentials exist, it starts bot-core, has it arm the push
+ *    listener (`startPushListener`), connects every paired server, and starts
+ *    the discord adapter with the stored bot token (`bringOnline`, which runs
+ *    once at a time and never alongside a `stop()` or `resetAll()`);
+ *  - it schedules the credential-refresh check (bot-core saves the result);
  *  - it mirrors the start-on-login preference into the OS login item, at startup
  *    and whenever bot-core reports it changed (the Setup hub toggle);
  *  - it tracks per-source health so the tray can render a {@link StatusSnapshot}.
@@ -24,7 +25,7 @@ import {
   type ServerConnectionStatus,
   type StateStore,
 } from "@conduit/bot-core";
-import { FcmService, redact, type FcmCredentials, type FcmRegisterOptions } from "@conduit/fcm";
+import type { FcmRegisterOptions } from "@conduit/fcm";
 import { DiscordAdapter, type PanelStore, type PostErrorInfo } from "@conduit/discord";
 
 import type { StatusRow, StatusSnapshot } from "./ipc-contract.js";
@@ -49,10 +50,20 @@ const noopLogger: Logger = {
 /** Health level shared with the tray (status tokens). */
 type Level = "online" | "idle" | "down";
 
+/**
+ * How long a quit waits for the graceful stop ({@link Coordinator.stopForQuit}).
+ * A stop with nothing ahead of it is local work (destroy the Discord client,
+ * close the sockets). One queued behind a `bringOnline` run waits for the step
+ * that run is on: Discord's ready can take 30 s, and a game server that never
+ * answers its handshake has no limit at all. The process is exiting, which
+ * ends whatever that run made, so Quit does not sit out that wait.
+ */
+export const QUIT_GRACE_MS = 3_000;
+
 /** Dependencies injected into {@link Coordinator} (all swappable in tests). */
 export interface CoordinatorDeps {
+  /** Read-only here: bot-core is the only writer of the stored credentials. */
   store: StateStore;
-  fcm: FcmService;
   core: BotCore;
   /** Panel-id persistence bridge (BotCorePanelStore in production). */
   panelStore: PanelStore;
@@ -80,7 +91,6 @@ export type StatusListener = (snapshot: StatusSnapshot) => void;
  */
 export class Coordinator {
   private readonly store: StateStore;
-  private readonly fcm: FcmService;
   private readonly core: BotCore;
   private readonly panelStore: PanelStore;
   private readonly createDiscordAdapter: (token: string) => DiscordAdapter;
@@ -114,9 +124,35 @@ export class Coordinator {
   private readonly statusListeners = new Set<StatusListener>();
   private started = false;
 
+  /**
+   * Tail of the lifecycle queue. A `bringOnline` run, a `stop()` and a
+   * `resetAll()` each run alone on it, in the order they were asked for. So a
+   * stop or reset never tears down around a run in flight: it waits for the
+   * step that run is on, and then finds everything the run made (the adapter,
+   * the armed listener, the server connections) in place to take down. Chosen
+   * over letting them overlap and having the run undo its own work: that needs
+   * an undo for every step, and an adapter stopped in the middle of its start.
+   */
+  private lifecycle: Promise<void> = Promise.resolve();
+  /**
+   * Bumped when a `stop()` or `resetAll()` is asked for, and again when a reset
+   * has finished. A `bringOnline` run records it when it is asked for: once it
+   * has moved, the run makes nothing more (the stop or reset queued behind it
+   * takes down what it made), and a run asked for while a reset was in flight
+   * never starts, since its bot token is from before the wipe.
+   */
+  private teardownEpoch = 0;
+  /** The `bringOnline` asked for and not yet settled, shared by overlapping calls. */
+  private bringingOnline: { epoch: number; run: Promise<void> } | undefined;
+  /**
+   * Set once a `bringOnline` run has started the discord adapter, and cleared by
+   * `stop()` and `resetAll()`. While set, `bringOnline` is a no-op: a second
+   * adapter would post every panel and log line twice.
+   */
+  private online = false;
+
   constructor(deps: CoordinatorDeps) {
     this.store = deps.store;
-    this.fcm = deps.fcm;
     this.core = deps.core;
     this.panelStore = deps.panelStore;
     this.createDiscordAdapter = deps.createDiscordAdapter;
@@ -140,8 +176,8 @@ export class Coordinator {
   }
 
   /**
-   * Start the runtime. Loads state, wires fcm credential persistence + health
-   * tracking, and — only if bootstrapped — brings the full coordinator online
+   * Start the runtime. Loads state, wires health tracking, and — only if
+   * bootstrapped ({@link isBootstrapped}) — brings the full coordinator online
    * (push listener, server connections, discord adapter). Idempotent.
    */
   async start(): Promise<void> {
@@ -150,7 +186,7 @@ export class Coordinator {
 
     await this.core.start();
     this.wireCoreHealth();
-    this.wireFcmCredentialPersistence();
+    this.wireCredentialChanges();
     this.wireStartOnLogin();
     // Reflect the persisted preference into the OS (state is loaded by now).
     this.reflectStartOnLogin(this.store.getConfig().startOnLogin);
@@ -158,39 +194,89 @@ export class Coordinator {
     this.scheduler = new RefreshScheduler(this.refreshDeps());
     this.scheduler.start();
 
+    // Setup must be complete, not just signed in. Credentials without the
+    // Discord application and server ids (a lost state file, or a crash between
+    // two of the wizard's saves) reopen the wizard; an adapter started now would
+    // run without its slash commands, and the wizard's finish, which does
+    // nothing once the runtime is online, could not put that right.
     const stored = await this.store.getCredentials();
-    if (!stored?.fcm || !stored.discordBotToken) {
-      this.log.info({}, "coordinator: not bootstrapped yet; staying idle");
+    if (!stored?.discordBotToken || !(await this.isBootstrapped())) {
+      this.log.info(
+        { signedIn: Boolean(stored?.fcm && stored.discordBotToken) },
+        "coordinator: setup is not complete; staying idle until the wizard finishes",
+      );
       this.emitStatus();
       return;
     }
 
-    await this.bringOnline(stored.fcm, stored.discordBotToken);
+    await this.bringOnline(stored.discordBotToken);
   }
 
   /**
-   * Bring the runtime online with concrete credentials. Called by `start()` when
-   * already bootstrapped, and by the wizard's `finish` once bootstrap completes.
+   * Bring the runtime online. Called by `start()` when already bootstrapped, and
+   * by the wizard's `finish` once bootstrap completes.
+   *
+   * It runs once at a time: a call while one is in progress joins it and gets
+   * the same outcome (the wizard's Done button clicked twice must not arm the
+   * listener twice or start a second adapter). Once a run has started the
+   * adapter, a later call does nothing. A run whose adapter failed to start
+   * leaves the runtime not online, so a later call tries again.
    */
-  async bringOnline(fcmCredentials: FcmCredentials, discordToken: string): Promise<void> {
-    // 1. Arm the push listener with stored persistent ids (replay suppression).
+  bringOnline(discordToken: string): Promise<void> {
+    const asked = this.bringingOnline;
+    // Only a run no stop or reset has overtaken: that one is being abandoned.
+    if (asked && asked.epoch === this.teardownEpoch) {
+      this.log.info({}, "coordinator: already coming online; joining the run in progress");
+      return asked.run;
+    }
+    const epoch = this.teardownEpoch;
+    const run = this.inLifecycle(() => this.runBringOnline(discordToken, epoch)).finally(() => {
+      if (this.bringingOnline?.run === run) this.bringingOnline = undefined;
+    });
+    this.bringingOnline = { epoch, run };
+    return run;
+  }
+
+  /** One `bringOnline` run, alone on the lifecycle queue. Never throws. */
+  private async runBringOnline(discordToken: string, epoch: number): Promise<void> {
+    // Checked when the run's turn comes and after every step. No undo is needed
+    // on the way out: the stop or reset that moved the epoch is queued behind
+    // this run and takes down whatever it made.
+    const overtaken = (at: string): boolean => {
+      if (epoch === this.teardownEpoch) return false;
+      this.log.info({ at }, "coordinator: coming online abandoned; a stop or reset was asked for");
+      return true;
+    };
+    if (overtaken("before starting")) return;
+    if (this.online) {
+      this.log.info({}, "coordinator: already online; nothing to bring up");
+      return;
+    }
+
+    // 1. Have bot-core arm the push listener (with the stored credentials and
+    // persistent ids). Already armed by the wizard's pairing step, it is kept.
     try {
-      const persistentIds = await this.store.getPersistentIds();
-      await this.fcm.startListening(fcmCredentials, persistentIds);
+      await this.core.startPushListener();
       this.fcmHealth = "online";
     } catch (err) {
       this.fcmHealth = "down";
-      this.log.error({ err }, "coordinator: fcm.startListening failed");
+      this.log.error({ err }, "coordinator: starting the push listener failed");
     }
+    if (overtaken("after arming the push listener")) return;
 
     // 2. Start the discord adapter BEFORE connecting servers, so it subscribes to
     // serverStatusChanged first and never misses the connect event fired in step 3.
     // (The onReady reconcile reads live state too, so this is belt-and-suspenders.)
+    // An adapter is still held only when an earlier run's start failed; it is
+    // stopped first, so two adapters are never alive at once.
+    await this.stopDiscord("left by a failed start");
+    if (overtaken("before starting the discord adapter")) return;
     try {
       this.discord = this.createDiscordAdapter(discordToken);
       await this.discord.start();
       this.discordHealth = "online";
       this.discordPostError = undefined;
+      this.online = true;
     } catch (err) {
       this.discordHealth = "down";
       this.log.error({ err }, "coordinator: discord adapter start failed");
@@ -198,26 +284,79 @@ export class Coordinator {
 
     // 3. Connect every paired server.
     for (const server of this.core.listServers()) {
+      if (overtaken("before connecting a server")) return;
       await this.connectPairedServer(server.id);
     }
+    if (overtaken("after connecting the servers")) return;
 
     this.log.info({ servers: this.core.listServers().length }, "coordinator: online");
     this.emitStatus();
   }
 
-  /** Graceful shutdown: stop discord, the scheduler, and bot-core (+fcm). */
+  /**
+   * Graceful shutdown: stop discord, the scheduler, and bot-core (+fcm). It waits
+   * for a `bringOnline` run in flight (which stops at its next step), so nothing
+   * that run makes outlives the stop. A quit calls {@link stopForQuit} instead,
+   * which does not hold the process exit behind that wait.
+   */
   async stop(): Promise<void> {
-    this.scheduler?.stop();
-    if (this.discord) {
-      try {
-        await this.discord.stop();
-      } catch (err) {
-        this.log.warn({ err }, "coordinator: discord stop failed");
+    this.teardownEpoch += 1;
+    await this.inLifecycle(() => this.teardown());
+  }
+
+  /**
+   * `stop()` for a quit: it resolves when the stop has finished or after
+   * `graceMs`, whichever comes first, so the caller can exit the process. The
+   * stop stays queued behind a `bringOnline` run in flight and is never run
+   * around it; when the grace runs out, the process exit is what ends the run.
+   * Only for a caller that exits next: after a timeout the runtime is still up.
+   */
+  async stopForQuit(graceMs: number = QUIT_GRACE_MS): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outOfTime = new Promise<"out of time">((resolve) => {
+      timer = setTimeout(() => resolve("out of time"), graceMs);
+    });
+    try {
+      const outcome = await Promise.race([this.stop().then(() => "stopped" as const), outOfTime]);
+      if (outcome === "out of time") {
+        this.log.warn({ graceMs }, "coordinator: quitting before the stop has finished");
       }
-      this.discord = undefined;
+    } finally {
+      clearTimeout(timer);
     }
+  }
+
+  /** The body of `stop()`, for the lifecycle queue. */
+  private async teardown(): Promise<void> {
+    this.scheduler?.stop();
+    await this.stopDiscord("coordinator stopping");
+    // Cleared with the adapter it stands for, whatever bot-core's stop does.
+    this.online = false;
     await this.core.stop();
     this.started = false;
+  }
+
+  /** Stop the discord adapter held, if any, and let go of it. Never throws. */
+  private async stopDiscord(why: string): Promise<void> {
+    const held = this.discord;
+    if (!held) return;
+    this.discord = undefined;
+    try {
+      await held.stop();
+      this.log.info({ why }, "coordinator: discord adapter stopped");
+    } catch (err) {
+      this.log.warn({ err, why }, "coordinator: discord stop failed");
+    }
+  }
+
+  /** Run `op` alone on the lifecycle queue, after everything queued before it. */
+  private inLifecycle<T>(op: () => Promise<T>): Promise<T> {
+    const run = this.lifecycle.then(op);
+    this.lifecycle = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   /**
@@ -226,8 +365,25 @@ export class Coordinator {
    * wipes all persisted state + credentials, and drops the tray to its empty
    * "down" snapshot. After this the app is no longer bootstrapped, so the caller
    * (`main.ts`) reopens the wizard — same path as a fresh install.
+   *
+   * Like `stop()`, it waits for a `bringOnline` run in flight, then takes down
+   * what that run made. A `bringOnline` asked for while the reset runs is dropped.
    */
   async resetAll(): Promise<void> {
+    this.teardownEpoch += 1;
+    await this.inLifecycle(async () => {
+      try {
+        await this.runReset();
+      } finally {
+        // A bringOnline asked for during the reset holds a bot token from before
+        // the wipe. It is queued behind the reset; this keeps it from starting.
+        this.teardownEpoch += 1;
+      }
+    });
+  }
+
+  /** The body of `resetAll()`, for the lifecycle queue. */
+  private async runReset(): Promise<void> {
     // 1. Delete panels first — needs the live, logged-in adapter. Best-effort:
     // a Discord outage must not block the local wipe.
     if (this.discord) {
@@ -241,10 +397,11 @@ export class Coordinator {
 
     // 2. Tear down the live runtime: discord adapter (old bot token), the
     // scheduler, and bot-core's clients + fcm listener (old credentials).
-    await this.stop();
+    await this.teardown();
 
-    // 3. Wipe persisted state + credentials back to vanilla.
-    await this.store.clear();
+    // 3. Wipe persisted state + credentials back to vanilla, through bot-core
+    // (the credentials' only writer, so no credential job writes after it).
+    await this.core.reset();
     // The wiped config no longer asks to start on login; take the OS login item
     // back with it, or a reset app would keep launching itself at sign-in.
     this.reflectStartOnLogin(this.store.getConfig().startOnLogin);
@@ -369,9 +526,9 @@ export class Coordinator {
 
   /**
    * Sign in with Steam again, outside the wizard: `opts.onSteamLogin` opens the
-   * Steam window (main.ts) and hands the token to `fcm.submitSteamToken`.
-   * bot-core persists the new token and reconnects every server with it.
-   * Throws whatever the sign-in or registration threw.
+   * Steam window (main.ts), checks the account, and hands the token to
+   * `fcm.submitSteamToken`. bot-core saves the new token and reconnects every
+   * server with it. Throws whatever the sign-in or registration threw.
    */
   async renewSteamSignIn(opts: FcmRegisterOptions): Promise<void> {
     await this.core.renewCredentials(opts);
@@ -463,29 +620,22 @@ export class Coordinator {
     }
   }
 
-  /** Persist refreshed credentials whenever fcm emits them. */
-  private wireFcmCredentialPersistence(): void {
-    this.fcm.on("credentialsRefreshed", (creds: FcmCredentials) => {
-      // A new token answers any pending "sign in again".
-      if (this.steamRenewal) {
-        this.steamRenewal = undefined;
-        this.emitStatus();
-      }
-      void (async () => {
-        try {
-          const stored = await this.store.getCredentials();
-          if (!stored) return;
-          await this.store.setCredentials({
-            ...stored,
-            fcm: creds,
-            steamTokenExpiresAt: creds.steamTokenExpiresAt,
-          });
-          this.log.info({ creds: redact(creds) }, "coordinator: persisted refreshed credentials");
-        } catch (err) {
-          this.log.error({ err }, "coordinator: persisting refreshed creds failed");
-        }
-      })();
+  /**
+   * Follow bot-core's credential writes (it saves them; the coordinator never
+   * does): a new Steam token answers any pending "sign in again".
+   */
+  private wireCredentialChanges(): void {
+    this.core.on("credentialsChanged", ({ steamTokenChanged }) => {
+      if (steamTokenChanged) this.clearSteamRenewal("new Steam token saved");
     });
+  }
+
+  /** Drop the "Steam sign-in" row, if shown, and refresh the tray. */
+  private clearSteamRenewal(why: string): void {
+    if (!this.steamRenewal) return;
+    this.steamRenewal = undefined;
+    this.log.info({ why }, "coordinator: steam sign-in prompt cleared");
+    this.emitStatus();
   }
 
   private refreshDeps(): RefreshSchedulerDeps {
@@ -493,6 +643,9 @@ export class Coordinator {
       getExpiry: async () => (await this.store.getCredentials())?.steamTokenExpiresAt,
       refresh: async () => {
         await this.core.refreshCredentials();
+        // A refresh that went through answers "sign in again", even when
+        // Facepunch kept the same token and only moved its expiry.
+        this.clearSteamRenewal("credential refresh succeeded");
       },
       // After the automatic refresh (which Facepunch refuses once the token has
       // expired): tell the operator if they must sign in again.

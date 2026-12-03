@@ -340,6 +340,11 @@ export class PersistentStateStore implements StateStore {
     await this.save();
   }
 
+  async clearPersistentIds(): Promise<void> {
+    this.doc.persistentIds = [];
+    await this.save();
+  }
+
   // ── internals ───────────────────────────────────────────────────────────────
 
   /**

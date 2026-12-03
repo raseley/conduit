@@ -25,17 +25,32 @@ const APP =
   "https://companion-rust.facepunch.com/app?returnUrl=rust-plus%3A%2F%2Frust-auth-session";
 
 describe("parseAuthRedirect", () => {
-  it("reads the token from the rust-plus redirect", () => {
+  it("reads the token and the signed-in account's Steam id from the rust-plus redirect", () => {
     expect(
       parseAuthRedirect("rust-plus://rust-auth-session?token=TOK-42&steamId=76561198000000000"),
-    ).toEqual({ kind: "token", token: "TOK-42" });
+    ).toEqual({ kind: "token", token: "TOK-42", steamId: "76561198000000000" });
   });
 
   it("accepts a trailing slash and Facepunch's capitalised parameter names", () => {
     expect(parseAuthRedirect("rust-plus://rust-auth-session/?SteamId=1&Token=TOK")).toEqual({
       kind: "token",
       token: "TOK",
+      steamId: "1",
     });
+  });
+
+  it("leaves out a missing or malformed Steam id, keeping the token", () => {
+    for (const query of [
+      "token=T",
+      "token=T&steamId=",
+      "token=T&steamId=7656x",
+      "token=T&steamId=-1",
+    ]) {
+      expect(parseAuthRedirect(`rust-plus://rust-auth-session?${query}`), query).toEqual({
+        kind: "token",
+        token: "T",
+      });
+    }
   });
 
   it("decodes a URL-encoded token", () => {
@@ -138,7 +153,7 @@ describe("judgeFacepunchResponse", () => {
       judgeFacepunchResponse(APP, 302, {
         Location: ["rust-plus://rust-auth-session?token=TOK&steamId=7656"],
       }),
-    ).toEqual({ kind: "token", token: "TOK" });
+    ).toEqual({ kind: "token", token: "TOK", steamId: "7656" });
   });
 
   it("captures a rust-plus redirect whichever Facepunch path issues it", () => {

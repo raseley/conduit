@@ -73,6 +73,10 @@ function initWizard() {
   // The bot was already in a server, but the user wants to invite it to another
   // one: show the instructions in place of what Conduit found (a local view toggle).
   let inviteElsewhere = false;
+  // Set while a finish is in flight. The busy state that disables Done takes a
+  // round trip through the main process to arrive, so a fast double click is
+  // stopped here first.
+  let finishing = false;
 
   manualToggle.addEventListener("click", (e) => {
     e.preventDefault();
@@ -320,7 +324,13 @@ function initWizard() {
       // Pairing is armed automatically; this button re-arms after an error.
       await api.beginPairing();
     } else if (state.current === "finish") {
-      await api.finishWizard();
+      if (finishing) return;
+      finishing = true;
+      try {
+        await api.finishWizard();
+      } finally {
+        finishing = false;
+      }
     }
   });
 

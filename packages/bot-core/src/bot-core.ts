@@ -265,6 +265,23 @@ export interface BotCoreEventMap {
    * not repeat a reminder already sent.
    */
   authRenewalNeeded: [AuthRenewalNotice];
+  /**
+   * bot-core wrote the stored credentials (it is their only writer): a refresh,
+   * a Steam sign-in renewal, the first registration, or a Discord bot token
+   * save. Carries no secrets, only what changed; see {@link CredentialsChange}.
+   */
+  credentialsChanged: [CredentialsChange];
+}
+
+/** What a credential write changed; see `BotCoreEventMap.credentialsChanged`. */
+export interface CredentialsChange {
+  /** The Steam (companion auth) token differs from the one stored before. */
+  steamTokenChanged: boolean;
+  /**
+   * The push device registration (FCM/GCM keys, Expo token) differs from the one
+   * stored before, as after a first registration.
+   */
+  deviceChanged: boolean;
 }
 
 /** Why the Steam sign-in needs renewing; see `BotCoreEventMap.authRenewalNeeded`. */
@@ -369,6 +386,53 @@ interface ManagedClient {
 
 const defaultClientFactory: ClientFactory = (opts) => new RustPlusClient(opts);
 
+/** Who armed the push listener; see `BotCore.pushListener`. */
+type PushListenerOwner = "runtime" | "wizard";
+
+/** The jobs that write the stored credentials, for the log. */
+type CredentialJob = "refresh" | "renew" | "register" | "discordBotToken";
+
+/** The outcome of one credential write. */
+interface CredentialWrite extends CredentialsChange {
+  /** The game servers must reconnect to pick up the adopted Steam token. */
+  reconnect: boolean;
+  /** The fcm credentials as written. */
+  fcm: FcmCredentials;
+}
+
+/** `stored` with a refreshed or renewed Steam token and its expiry; nothing else changes. */
+function withSteamToken(stored: StoredCredentials, fresh: FcmCredentials): StoredCredentials {
+  return {
+    ...stored,
+    fcm: {
+      ...stored.fcm,
+      steamAuthToken: fresh.steamAuthToken,
+      steamTokenExpiresAt: fresh.steamTokenExpiresAt,
+    },
+    steamTokenExpiresAt: fresh.steamTokenExpiresAt,
+  };
+}
+
+/** What changed between two stored bundles (no secrets in the result). */
+function credentialsChange(
+  before: StoredCredentials | undefined,
+  after: StoredCredentials,
+): CredentialsChange {
+  return {
+    steamTokenChanged: before?.fcm.steamAuthToken !== after.fcm.steamAuthToken,
+    deviceChanged:
+      before === undefined ||
+      before.fcm.expoPushToken !== after.fcm.expoPushToken ||
+      !sameJson(before.fcm.fcm, after.fcm.fcm) ||
+      !sameJson(before.fcm.gcm, after.fcm.gcm),
+  };
+}
+
+/** Whether two JSON-serializable values (the opaque FCM/GCM blobs) are the same. */
+function sameJson(a: unknown, b: unknown): boolean {
+  return a === b || JSON.stringify(a) === JSON.stringify(b);
+}
+
 /**
  * The coordinator core. See the class-level docs for the full
  * contract; every Discord interaction resolves to a method here.
@@ -418,6 +482,41 @@ export class BotCore extends EventEmitter {
 
   private started = false;
 
+  /**
+   * The push listener while it is armed: who armed it, the runtime
+   * ({@link startPushListener}) or the wizard's pairing step ({@link beginPairing}),
+   * and whether its connection is open. bot-core is the listener's only owner;
+   * once armed, only {@link stop} or {@link reset} disarms it. `open` is false
+   * only after a re-open on a new device failed: it is still meant to be armed,
+   * and the next arm opens it again.
+   */
+  private pushListener: { by: PushListenerOwner; open: boolean } | undefined;
+  /**
+   * The open or re-open in flight (an arm, or a restart on a new device), shared
+   * by overlapping calls; a stop waits for it.
+   */
+  private pushListenerArming: Promise<void> | undefined;
+  /** The stop in flight; an arm that arrives meanwhile waits for it. */
+  private pushListenerStopping: Promise<void> | undefined;
+
+  /**
+   * Tail of the credential queue. bot-core is the only writer of the stored
+   * credentials, and every write runs on this queue, one at a time, reading the
+   * stored bundle afresh when its turn comes (see {@link writeCredentials}).
+   */
+  private credentialQueue: Promise<void> = Promise.resolve();
+  /**
+   * Credential jobs in flight, from their start to their end, their Steam
+   * window and network steps included (see {@link runCredentialJob}).
+   */
+  private credentialJobs = 0;
+  /**
+   * Bumped by every {@link reset}. A credential job records it when it starts,
+   * and its write is refused if a reset has happened since: what the job
+   * produced belongs to the state the reset wiped.
+   */
+  private resetEpoch = 0;
+
   constructor(store: StateStore, fcm: FcmService, opts: BotCoreOptions = {}) {
     super();
     this.store = store;
@@ -447,9 +546,10 @@ export class BotCore extends EventEmitter {
   /**
    * Rehydrate state from the store and wire up fcm pairing/alarm listeners. Does
    * NOT auto-connect servers (the desktop scheduler / adapter decides when to
-   * `connectServer`) and does NOT arm the push listener: the host does that once
-   * it is bootstrapped and keeps it armed, so every in-game pairing reaches
-   * `onServerPairing`/`onEntityPairing` without `beginPairing`.
+   * `connectServer`) and does NOT arm the push listener: the host calls
+   * {@link startPushListener} once it is bootstrapped, and the listener stays
+   * armed, so every in-game pairing reaches `onServerPairing`/`onEntityPairing`
+   * without `beginPairing`.
    */
   async start(): Promise<void> {
     if (this.started) return;
@@ -474,12 +574,149 @@ export class BotCore extends EventEmitter {
       }
     }
     this.clients.clear();
+    await this.stopPushListener();
+    this.started = false;
+  }
+
+  /**
+   * Wipe every persisted record, credentials included, back to a fresh install,
+   * after stopping the push listener (the desktop host's "Reset configuration").
+   * The wipe runs on the credential queue: a credential write already queued
+   * lands first, and a credential job still in flight (a refresh, a renewal, the
+   * wizard's registration or a bot token save) is refused its write with a
+   * `StateError`, so nothing from before the reset is written back.
+   */
+  async reset(): Promise<void> {
+    this.resetEpoch += 1;
+    await this.stopPushListener();
+    await this.enqueueCredentialJob(() => this.store.clear());
+    this.companionAuthToken = undefined;
+    this.authTokenRejected = false;
+    this.lastRenewalNotice = undefined;
+    this.log.info({}, "bot-core: state reset");
+  }
+
+  // ── push listener (bot-core is its only owner) ─────────────────────────────
+
+  /**
+   * Arm the push listener with the stored credentials and the handled push ids
+   * (so nothing is replayed): the runtime's only way to start it. A no-op when
+   * it is already armed; one the wizard armed is taken over as is. Pairings,
+   * alarms and death notices all arrive on it, so once armed it stays armed until
+   * {@link stop} or {@link reset}. Rejects with `AuthError` when nothing is
+   * stored, or with whatever the push service threw.
+   */
+  async startPushListener(): Promise<void> {
+    await this.armPushListener("runtime");
+  }
+
+  private async armPushListener(by: PushListenerOwner): Promise<void> {
+    // Wait, then check and claim the slot with no await in between, so two
+    // callers that waited on the same open never both open.
+    for (let busy = this.pushListenerBusy(); busy; busy = this.pushListenerBusy()) {
+      await busy.catch(() => {});
+    }
+    const owned = this.pushListener;
+    if (owned) {
+      if (by === "runtime" && owned.by === "wizard") {
+        owned.by = "runtime";
+        this.log.info({}, "push listener: the runtime takes over the one the wizard armed");
+      }
+      if (owned.open) return;
+      // Its re-open on a new device failed: it is still armed, so open it again.
+      return this.inPushListenerSlot(() => this.reopenPushListener(owned, true));
+    }
+    return this.inPushListenerSlot(() => this.openPushListener(by));
+  }
+
+  /** The stop, or else the open or re-open, of the push listener in flight, if any. */
+  private pushListenerBusy(): Promise<void> | undefined {
+    return this.pushListenerStopping ?? this.pushListenerArming;
+  }
+
+  /** Run an open or re-open as the one in flight, so overlapping calls and stops wait for it. */
+  private inPushListenerSlot(open: () => Promise<void>): Promise<void> {
+    const run = open().finally(() => {
+      this.pushListenerArming = undefined;
+    });
+    this.pushListenerArming = run;
+    return run;
+  }
+
+  private async openPushListener(by: PushListenerOwner): Promise<void> {
+    const credentials = await this.requireFcmCredentials();
+    const persistentIds = await this.store.getPersistentIds();
+    await this.fcm.startListening(credentials, persistentIds);
+    this.pushListener = { by, open: true };
+    this.log.info({ by, persistentIds: persistentIds.length }, "push listener armed");
+  }
+
+  /**
+   * Re-open an armed push listener on the stored device registration, after a
+   * write replaced it: the old connection belongs to a device Facepunch no
+   * longer sends to. A no-op while the listener is not armed.
+   */
+  private async restartPushListener(): Promise<void> {
+    for (let busy = this.pushListenerBusy(); busy; busy = this.pushListenerBusy()) {
+      await busy.catch(() => {});
+    }
+    const owned = this.pushListener;
+    if (!owned) return;
+    await this.inPushListenerSlot(() => this.reopenPushListener(owned, false));
+  }
+
+  /**
+   * Open `owned`'s connection again on the stored credentials. A failure keeps
+   * the ownership (the listener is still meant to be armed) but marks it closed,
+   * so the next {@link startPushListener} or {@link beginPairing} opens it; it
+   * rejects only when an arm asked (`rethrow`), so that caller hears why.
+   */
+  private async reopenPushListener(
+    owned: { by: PushListenerOwner; open: boolean },
+    rethrow: boolean,
+  ): Promise<void> {
+    try {
+      const credentials = await this.requireFcmCredentials();
+      await this.fcm.startListening(credentials, await this.store.getPersistentIds());
+      owned.open = true;
+      this.log.info({ by: owned.by }, "push listener re-opened on the stored device");
+    } catch (err) {
+      // Nothing is open on the stored device, and whatever was running still
+      // is: fcm rejects only device ids it cannot use, and checks them before
+      // it touches a running listener (with nothing stored, it is not asked at
+      // all). So after a failed re-open on a new device the old device's
+      // connection is still up, until the next arm gets through (fcm replaces
+      // it then) or a stop closes it.
+      owned.open = false;
+      this.log.error(
+        { err, by: owned.by },
+        "push listener re-open failed; the next arm opens it again",
+      );
+      if (rethrow) throw err;
+    }
+  }
+
+  private stopPushListener(): Promise<void> {
+    if (!this.pushListenerStopping) {
+      this.pushListenerStopping = this.closePushListener().finally(() => {
+        this.pushListenerStopping = undefined;
+      });
+    }
+    return this.pushListenerStopping;
+  }
+
+  private async closePushListener(): Promise<void> {
+    // An open in flight would leave its new connection behind: let it land first.
+    if (this.pushListenerArming) await this.pushListenerArming.catch(() => {});
+    // Disarmed before the connection closes, so nothing reads as armed meanwhile.
+    const owned = this.pushListener;
+    this.pushListener = undefined;
     try {
       await this.fcm.stopListening();
     } catch (err) {
       this.log.warn({ err }, "fcm.stopListening failed");
     }
-    this.started = false;
+    if (owned) this.log.info({ by: owned.by }, "push listener stopped");
   }
 
   // ── server & entity management ─────────────────────────────────────────────
@@ -1217,17 +1454,15 @@ export class BotCore extends EventEmitter {
   // ── pairing ────────────────────────────────────────────────────────────────
 
   /**
-   * Arm the fcm listener with stored credentials and resolve on the next pairing
-   * event (server or entity), or after the pairing-timeout window. Persisted
-   * persistentIds are passed so old notifications aren't replayed. For the
-   * desktop setup wizard's "pair your server" step; once bootstrapped, the host
-   * keeps the listener armed and pairings need no call here. Nothing in bot-core
-   * stops the listener except {@link stop}: alarm and death pushes ride on it too.
+   * Resolve on the next pairing event (server or entity), or after the
+   * pairing-timeout window, arming the push listener first if the runtime has
+   * not ({@link startPushListener}). For the desktop setup wizard's "pair your
+   * server" step; once bootstrapped, the listener stays armed and pairings need
+   * no call here. Settling the wait never disarms the listener: only
+   * {@link stop} and {@link reset} do, since alarm and death pushes ride on it too.
    */
   async beginPairing(): Promise<void> {
-    const credentials = await this.requireFcmCredentials();
-    const persistentIds = await this.store.getPersistentIds();
-    await this.fcm.startListening(credentials, persistentIds);
+    await this.armPushListener("wizard");
 
     await new Promise<void>((resolve) => {
       let settled = false;
@@ -1245,29 +1480,116 @@ export class BotCore extends EventEmitter {
     });
   }
 
-  // ── credential refresh hook ────────────────────────────────────────────────
+  // ── credentials (bot-core is their only writer) ────────────────────────────
+  //
+  // Every job that changes the stored credentials (refresh, renewal, the
+  // wizard's first registration, the Discord bot token save) runs through
+  // runCredentialJob, which counts it from start to end. It does its human and
+  // network steps first, then writes through the credential queue: one write at
+  // a time, each re-reading the stored bundle when its turn comes and changing
+  // only the fields it produced. So a refresh in flight across a renewal cannot
+  // write the older token back, and the queue is never held while a person
+  // signs in with Steam. A reset since the job started refuses its write.
 
   /**
-   * Refresh a near-expiry Steam token via fcm, persist the new credentials, and
-   * reconnect every currently-connected client (the playerToken used for the WS
-   * handshake may have rotated). The *scheduling* of this call is the desktop
-   * app's job; bot-core provides the mechanism.
+   * Whether a credential job (refresh, renewal, the wizard's registration, a
+   * bot token save) is in flight, its Steam window and network steps included.
+   */
+  get credentialJobRunning(): boolean {
+    return this.credentialJobs > 0;
+  }
+
+  /**
+   * Refresh a near-expiry Steam token via fcm and save it. Game servers are
+   * reconnected only if the token actually changed (or had been refused): the
+   * clients read it at every reconnect. If another job saved a different Steam
+   * token while this refresh was in flight, this refresh's result is the older
+   * one and is dropped; the stored credentials are returned instead. The
+   * *scheduling* of this call is the desktop app's job; bot-core provides the
+   * mechanism.
    */
   async refreshCredentials(): Promise<FcmCredentials> {
-    const stored = await this.requireStoredCredentials();
-    return this.adoptCredentials(stored, await this.fcm.refresh(stored.fcm));
+    return this.runCredentialJob("refresh", async (epoch) => {
+      const before = await this.requireStoredCredentials();
+      const fresh = await this.fcm.refresh(before.fcm);
+      const outcome: { superseded?: StoredCredentials } = {};
+      const write = await this.writeCredentials("refresh", epoch, (stored) => {
+        if (!stored) throw new StateError("The stored credentials were cleared during the refresh");
+        if (stored.fcm.steamAuthToken !== before.fcm.steamAuthToken) {
+          outcome.superseded = stored;
+          return undefined;
+        }
+        return withSteamToken(stored, fresh);
+      });
+      if (outcome.superseded) {
+        this.log.info({}, "credential refresh dropped: a newer Steam token was saved meanwhile");
+        return outcome.superseded.fcm;
+      }
+      await this.afterCredentialWrite(write);
+      return write?.fcm ?? fresh;
+    });
   }
 
   /**
    * Sign in with Steam again (the host opens the login window through
    * `opts.onSteamLogin` and hands the token to `fcm.submitSteamToken`), then
-   * persist the new token and reconnect every server with it. This is how an
+   * save the new token and reconnect every server with it. This is how an
    * expired or rejected auth token is replaced: Facepunch refuses to refresh
-   * an expired one.
+   * an expired one. The sign-in runs before the credential queue is joined.
    */
   async renewCredentials(opts: FcmRegisterOptions): Promise<FcmCredentials> {
-    const stored = await this.requireStoredCredentials();
-    return this.adoptCredentials(stored, await this.fcm.renew(stored.fcm, opts));
+    return this.runCredentialJob("renew", async (epoch) => {
+      const before = await this.requireStoredCredentials();
+      const fresh = await this.fcm.renew(before.fcm, opts);
+      const write = await this.writeCredentials("renew", epoch, (stored) => {
+        if (!stored) {
+          throw new StateError("The stored credentials were cleared during the Steam sign-in");
+        }
+        return withSteamToken(stored, fresh);
+      });
+      await this.afterCredentialWrite(write);
+      return write?.fcm ?? fresh;
+    });
+  }
+
+  /**
+   * First-run registration for the setup wizard: register this device with
+   * Google's push service and Rust+ (fcm opens the Steam window through
+   * `opts.onSteamLogin`), then save the new credentials. `discordBotToken` is the
+   * bot token the wizard holds when nothing was stored yet to save it to; without
+   * it the stored one is kept. If the push listener is already armed, it is
+   * re-opened on the new device.
+   */
+  async registerCredentials(
+    opts: FcmRegisterOptions,
+    extra: { discordBotToken?: string } = {},
+  ): Promise<FcmCredentials> {
+    return this.runCredentialJob("register", async (epoch) => {
+      const fresh = await this.fcm.register(opts);
+      const write = await this.writeCredentials("register", epoch, (stored) => ({
+        fcm: fresh,
+        discordBotToken: extra.discordBotToken ?? stored?.discordBotToken ?? "",
+        steamTokenExpiresAt: fresh.steamTokenExpiresAt,
+      }));
+      await this.afterCredentialWrite(write);
+      return fresh;
+    });
+  }
+
+  /**
+   * Save the Discord bot token into the stored credentials. Resolves `false`,
+   * writing nothing, when no credentials are stored yet (the wizard asks for the
+   * bot token before the Steam step and hands it to {@link registerCredentials}).
+   */
+  async saveDiscordBotToken(token: string): Promise<boolean> {
+    if (!token) throw new ValidationError("saveDiscordBotToken: the bot token must not be empty");
+    return this.runCredentialJob("discordBotToken", async (epoch) => {
+      const write = await this.writeCredentials("discordBotToken", epoch, (stored) =>
+        stored ? { ...stored, discordBotToken: token } : undefined,
+      );
+      await this.afterCredentialWrite(write);
+      return write !== undefined;
+    });
   }
 
   /**
@@ -1335,18 +1657,129 @@ export class BotCore extends EventEmitter {
     return true;
   }
 
-  /** Persist new credentials and reconnect every server with the new token. */
-  private async adoptCredentials(
-    stored: StoredCredentials,
-    fresh: FcmCredentials,
-  ): Promise<FcmCredentials> {
-    await this.store.setCredentials({
-      ...stored,
-      fcm: fresh,
-      steamTokenExpiresAt: fresh.steamTokenExpiresAt,
-    });
-    this.acceptAuthToken(fresh.steamAuthToken);
+  /**
+   * Run one credential job, counted in {@link credentialJobRunning} from its
+   * start to its end, its Steam window and network steps included. `job`
+   * receives the reset epoch at its start, for {@link writeCredentials}.
+   */
+  private async runCredentialJob<T>(
+    job: CredentialJob,
+    run: (epoch: number) => Promise<T>,
+  ): Promise<T> {
+    this.credentialJobs += 1;
+    this.log.debug({ job, running: this.credentialJobs }, "credentials: job started");
+    try {
+      return await run(this.resetEpoch);
+    } finally {
+      this.credentialJobs -= 1;
+    }
+  }
 
+  /** Run `job` alone on the credential queue, after every job queued before it. */
+  private enqueueCredentialJob<T>(job: () => Promise<T>): Promise<T> {
+    const run = this.credentialQueue.then(job);
+    this.credentialQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /**
+   * Write the stored credentials on the credential queue. `produce` receives the
+   * bundle as stored when this job's turn comes, never a copy read before a wait,
+   * and returns the bundle to store, or `undefined` to write nothing. A job that
+   * signs in (every one but the bot token save) adopts its Steam token at once,
+   * on the queue, so the token clients are offered always matches the last write.
+   * A write that changes the push device also clears the handled push ids, which
+   * were the old device's (see {@link clearHandledPushIds}).
+   * Throws a `StateError`, writing nothing, if a {@link reset} has happened since
+   * the job started (`epoch`). The caller finishes with {@link afterCredentialWrite},
+   * off the queue.
+   */
+  private writeCredentials(
+    job: CredentialJob,
+    epoch: number,
+    produce: (stored: StoredCredentials | undefined) => StoredCredentials | undefined,
+  ): Promise<CredentialWrite | undefined> {
+    return this.enqueueCredentialJob(async () => {
+      if (epoch !== this.resetEpoch) {
+        this.log.info({ job }, "credentials: job refused, Conduit was reset while it ran");
+        throw new StateError(
+          `Conduit was reset during the ${job} credential job; nothing was saved`,
+        );
+      }
+      const stored = await this.store.getCredentials();
+      const next = produce(stored);
+      if (!next) {
+        this.log.info({ job }, "credentials: nothing to save");
+        return undefined;
+      }
+      await this.store.setCredentials(next);
+      const change = credentialsChange(stored, next);
+      // After the credentials, on purpose: a crash between the two leaves the
+      // new device with the old ids (harmless, and how it always was), never
+      // the old device with its ids forgotten, which would replay its pushes.
+      if (change.deviceChanged) await this.clearHandledPushIds(job);
+      // Clients read the token at every reconnect, so an unchanged one needs no
+      // reconnect, unless the companion socket had refused it and the clients
+      // stopped offering it.
+      const reconnect =
+        job !== "discordBotToken" && (change.steamTokenChanged || this.authTokenRejected);
+      if (reconnect) this.acceptAuthToken(next.fcm.steamAuthToken);
+      this.log.info({ job, ...change, reconnect }, "credentials saved");
+      return { ...change, reconnect, fcm: next.fcm };
+    });
+  }
+
+  /**
+   * Forget the handled push ids, for a credential write that saved a new push
+   * device: an id belongs to the device that received it, and a browser wipes
+   * its own list when its registration changes. This is the only place they are
+   * cleared (a reset wipes the whole store); a refresh, a renewal and a bot
+   * token save keep the device and so the ids. Never throws: the credentials
+   * are saved, and ids left behind are only sent along with the new device's
+   * login, as they all were before.
+   *
+   * The listener is re-opened on the new device after this, off the queue (see
+   * {@link afterCredentialWrite}). Until then the old device's connection is
+   * still up, and a push it handles in that moment puts its id in the cleared
+   * list. Nothing guards against that: such an id is as harmless as the ones
+   * just cleared, and it ages out of the list like any other.
+   */
+  private async clearHandledPushIds(job: CredentialJob): Promise<void> {
+    try {
+      const cleared = (await this.store.getPersistentIds()).length;
+      await this.store.clearPersistentIds();
+      this.log.info({ job, cleared }, "handled push ids cleared: a new push device was saved");
+    } catch (err) {
+      this.log.warn({ err, job }, "clearing the handled push ids for a new push device failed");
+    }
+  }
+
+  /**
+   * Act on a credential write, off the queue: re-open the push listener on a
+   * new device, reconnect the game servers when the Steam token changed, then
+   * emit `credentialsChanged`. A listener that throws is logged: the write has
+   * landed and its job succeeded.
+   */
+  private async afterCredentialWrite(write: CredentialWrite | undefined): Promise<void> {
+    if (!write) return;
+    if (write.deviceChanged) await this.restartPushListener();
+    if (write.reconnect) await this.reconnectAllServers();
+    const change: CredentialsChange = {
+      steamTokenChanged: write.steamTokenChanged,
+      deviceChanged: write.deviceChanged,
+    };
+    try {
+      this.emitEvent("credentialsChanged", change);
+    } catch (err) {
+      this.log.warn({ err }, "a credentialsChanged listener threw");
+    }
+  }
+
+  /** Replace every server's client, so each reconnects with the adopted Steam token. */
+  private async reconnectAllServers(): Promise<void> {
     for (const serverId of [...this.clients.keys()]) {
       try {
         await this.clients.get(serverId)!.client.disconnect();
@@ -1363,7 +1796,6 @@ export class BotCore extends EventEmitter {
         this.log.warn({ err, serverId }, "reconnect after refresh failed");
       }
     }
-    return fresh;
   }
 
   /**
@@ -1529,9 +1961,8 @@ export class BotCore extends EventEmitter {
     this.fcm.on("death", (d) => {
       this.emitEvent("playerDeath", d);
     });
-    this.fcm.on("credentialsRefreshed", (creds) => {
-      void this.onCredentialsRefreshed(creds);
-    });
+    // fcm's `credentialsRefreshed` is deliberately not handled: refreshes and
+    // renewals are bot-core's own jobs, saved through the credential queue.
     // Persist each handled push id so the next startListening seeds it and a
     // restart never replays an old pairing or alarm.
     this.fcm.on("pushHandled", (persistentId: string) => {
@@ -1616,17 +2047,6 @@ export class BotCore extends EventEmitter {
       "device paired",
     );
     this.emitEvent("entityPaired", entity);
-  }
-
-  private async onCredentialsRefreshed(creds: FcmCredentials): Promise<void> {
-    this.acceptAuthToken(creds.steamAuthToken);
-    const stored = await this.store.getCredentials();
-    if (!stored) return;
-    await this.store.setCredentials({
-      ...stored,
-      fcm: creds,
-      steamTokenExpiresAt: creds.steamTokenExpiresAt,
-    });
   }
 
   /**
