@@ -341,12 +341,16 @@ main entry directly. Note `.js` extensions on relative imports (NodeNext resolut
   Dependabot's `cooldown` in `.github/dependabot.yml` holds its version updates (npm and
   GitHub Actions) for seven days. That does not cover packages that a direct bump moves in
   the lockfile as transitive dependencies (Dependabot's documentation does not say the
-  cooldown reaches them, so treat them as not covered), nor updates made by hand. For those,
-  check the publish date by hand (e.g. `pnpm view <package> time`); pnpm's own release-age
-  setting would cover transitive packages, but it needs a newer pnpm than the one this repo
-  pins. The exception: a security fix may be taken younger when its change has been read, and
-  the pull request that takes it says so and says what was read. Dependabot's security
-  updates are not held back by the cooldown.
+  cooldown reaches them, so treat them as not covered), updates made by hand, or Dependabot's
+  security updates (the cooldown holds version updates only). For those, check the publish
+  date by hand: `pnpm view <package> time` for an npm package; for an action, which that
+  command prints nothing for, its release's date on GitHub
+  (`gh api repos/<owner>/<repo>/releases/tags/<tag> --jq .published_at`). pnpm's own
+  release-age setting would cover transitive packages, but it needs a newer pnpm than the one
+  this repo pins. The exception: a security fix may be taken younger when its change has been
+  read, and the pull request that takes it says so and says what was read. That goes for a
+  security update Dependabot opens too: when its release is younger than seven days, whoever
+  merges it reads the change first and writes that in the pull request.
 - TypeScript `strict` is on across the workspace (`tsconfig.base.json`); packages use
   project references (`composite: true`, build with `tsc -b`).
 - Prettier: 100 col, 2-space, double quotes, semicolons, trailing commas, LF line endings
