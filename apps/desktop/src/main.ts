@@ -243,8 +243,7 @@ export class DesktopApp {
    * server, and a PC that sleeps in the middle of that needs its wake too.
    */
   watchSleep(): void {
-    powerMonitor.on("suspend", () => this.coordinator.onSuspend());
-    powerMonitor.on("resume", () => this.coordinator.onResume());
+    relaySleep(powerMonitor, this.coordinator);
   }
 
   /**
@@ -898,6 +897,20 @@ export class DesktopApp {
       generatedAt: Date.now(),
     });
   }
+}
+
+/**
+ * Relay the PC's sleep and wake from `monitor` (Electron's `powerMonitor`) to
+ * the coordinator: `suspend` is the PC going to sleep, `resume` its waking.
+ * This is the only link between the OS and the reconnect on wake, so it stands
+ * apart from {@link DesktopApp}, where a test can drive it without Electron.
+ */
+export function relaySleep(
+  monitor: { on(event: "suspend" | "resume", listener: () => void): unknown },
+  coordinator: Pick<Coordinator, "onSuspend" | "onResume">,
+): void {
+  monitor.on("suspend", () => coordinator.onSuspend());
+  monitor.on("resume", () => coordinator.onResume());
 }
 
 /** A detected server as the wizard shows it (no permissions). */

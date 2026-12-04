@@ -544,6 +544,14 @@ export class BotCore extends EventEmitter {
    * produced belongs to the state the reset wiped.
    */
   private resetEpoch = 0;
+  /**
+   * Bumped by every {@link stop}. Work that connects servers across a wait (a
+   * {@link connectServer}, the reconnect after a credential write) records it
+   * and, once a stop has been asked for, builds no client and reconnects no
+   * server: the stop has taken every client down, and one built after it
+   * would stay connected with nothing left to stop it.
+   */
+  private stopEpoch = 0;
 
   constructor(store: StateStore, fcm: FcmService, opts: BotCoreOptions = {}) {
     super();
@@ -589,6 +597,7 @@ export class BotCore extends EventEmitter {
 
   /** Disconnect every client and stop the fcm listener. */
   async stop(): Promise<void> {
+    this.stopEpoch += 1;
     this.clearAllAutoTimers();
     for (const entry of this.connection.values()) {
       if (entry.graceTimer !== undefined) this.timers.clearTimer(entry.graceTimer);
@@ -599,7 +608,8 @@ export class BotCore extends EventEmitter {
     // is called). Closed one after another, a client still waiting its turn
     // could reconnect meanwhile, by its own backoff or because the PC woke
     // ({@link resumeFromSleep}), and report its server connected after the
-    // statuses above were cleared.
+    // statuses above were cleared. Nothing puts a client back while the closes
+    // are waited for: see {@link stopEpoch}.
     const closing = [...this.clients.values()].map(async (managed) => {
       try {
         await managed.client.disconnect();
@@ -956,6 +966,8 @@ export class BotCore extends EventEmitter {
    * Rejects if this attempt fails, so the caller can show why. The client then
    * keeps trying by itself (a server that is down when the app starts connects
    * once it is up); `serverStatusChanged` reports it when it gets through.
+   * The one exception: a {@link stop} asked for before this has built its
+   * client rejects it with a `StateError`, and nothing is built or retried.
    */
   async connectServer(serverId: string): Promise<void> {
     // Overlapping calls (the startup connect and a pairing push replayed during
@@ -976,7 +988,14 @@ export class BotCore extends EventEmitter {
     if (!server) throw new StateError(`Unknown server: ${serverId}`);
 
     // Refresh the cached companion auth token before (re)connecting.
-    this.companionAuthToken = (await this.store.getCredentials())?.fcm.steamAuthToken;
+    const epoch = this.stopEpoch;
+    const credentials = await this.store.getCredentials();
+    // A stop during that read has already disconnected every client; one built
+    // now would outlive it (see {@link stopEpoch}).
+    if (epoch !== this.stopEpoch) {
+      throw new StateError(`Conduit was stopped while connecting to server ${serverId}`);
+    }
+    this.companionAuthToken = credentials?.fcm.steamAuthToken;
 
     let managed = this.clients.get(serverId);
     if (!managed) {
@@ -1915,14 +1934,23 @@ export class BotCore extends EventEmitter {
     }
   }
 
-  /** Replace every server's client, so each reconnects with the adopted Steam token. */
+  /**
+   * Replace every server's client, so each reconnects with the adopted Steam
+   * token. It runs off the credential queue and waits on the network between
+   * servers, so a {@link stop} can land in the middle: it then ends where it
+   * is, leaving the servers it has not reached to the stop.
+   */
   private async reconnectAllServers(): Promise<void> {
+    const epoch = this.stopEpoch;
+    const stopped = (): boolean => epoch !== this.stopEpoch;
     for (const serverId of [...this.clients.keys()]) {
+      if (stopped()) return;
       try {
         await this.clients.get(serverId)!.client.disconnect();
       } catch (err) {
         this.log.warn({ err, serverId }, "reconnect: disconnect failed");
       }
+      if (stopped()) return;
       this.clients.delete(serverId);
       // A deliberate disconnect emits no `disconnected`; report the gap ourselves,
       // so a reconnect that fails turns `offline` after the grace period.
@@ -2257,7 +2285,7 @@ export class BotCore extends EventEmitter {
       // After the client dropped a silent line, an open socket proves nothing
       // (that one opened too, then said nothing): stay `reconnecting`, its
       // grace still running, until the server sends a frame. The re-requests
-      // below give it something to answer.
+      // below give it something to answer, or else the request for the time.
       const awaitingFrame = client.killsSinceLastFrame > 0;
       this.log.info(
         { serverId: server.id, route: client.route, ...(awaitingFrame ? { awaitingFrame } : {}) },
@@ -2272,6 +2300,15 @@ export class BotCore extends EventEmitter {
       if (managed.needsResync) {
         managed.needsResync = false;
         void this.resyncInterest(managed);
+      }
+      // A server with nothing to re-request (no device paired, or cameras
+      // only, which are not entities it broadcasts) would have nothing to
+      // answer until the client's own probe, 20 s after the open, and would
+      // show as reconnecting all that time though it is back. Ask it the
+      // time, the cheapest request there is. Only its frame matters; if none
+      // comes, the client drops the line as it would for any request.
+      if (awaitingFrame && managed.interest.size === 0) {
+        client.getTime().catch(() => {});
       }
     });
     client.on("frameReceived", () => {

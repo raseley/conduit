@@ -1036,10 +1036,17 @@ export class RustPlusClient extends EventEmitter {
    * not yet handled still counts, and only then drop the line. The re-check
    * also gives way when this deadline was disarmed or replaced in between, or
    * the socket is already being dropped (a {@link reconnectNow}).
+   *
+   * The immediate is the one timer here that is not `unref()`'d. Node runs an
+   * unref'd immediate only when something else next wakes the event loop, and
+   * on a dead line nothing may until the next idle check, `idleMs` after the
+   * last one: the line would be dropped up to `idleMs - timeoutMs` late (10 s
+   * with the defaults). Left as it is, it holds the process open for one turn
+   * of the loop and no longer.
    */
   private onDeadline(ws: WebSocket, timer: ReturnType<typeof setTimeout>): void {
     const frames = this.framesReceived;
-    const check = setImmediate(() => {
+    setImmediate(() => {
       if (this.deadlineTimer !== timer || this.forcedClose !== null) return;
       if (this.ws !== ws || this.state !== "connected" || this.framesReceived !== frames) return;
       this.deadlineTimer = null;
@@ -1050,7 +1057,6 @@ export class RustPlusClient extends EventEmitter {
       const delayMs = this.heartbeatKills === 1 ? 0 : this.computeBackoff(this.heartbeatKills - 2);
       this.forceReconnect("heartbeat timeout", delayMs);
     });
-    if (typeof check === "object" && check.unref) check.unref();
   }
 
   // ── Message handling ─────────────────────────────────────────────────────

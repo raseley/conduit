@@ -227,6 +227,20 @@ function rejection(p: Promise<unknown>): Promise<unknown> {
   );
 }
 
+/**
+ * Record every `setTimeout` from now on: its delay, and whether it would hold
+ * a host process open. Fake timers keep the `ref()`/`unref()` state of each
+ * timer as Node does, which is the only place a test can see it.
+ */
+function watchTimeouts(): () => { delayMs: number; holdsProcess: boolean }[] {
+  const spy = vi.spyOn(globalThis, "setTimeout");
+  return () =>
+    spy.mock.calls.map((call, i) => ({
+      delayMs: call[1] as number,
+      holdsProcess: (spy.mock.results[i]!.value as NodeJS.Timeout).hasRef(),
+    }));
+}
+
 // ── response fixture factories ──
 
 function infoResponse(seq: number, info: rustplus.IAppInfo = {}): rustplus.IAppMessage {
@@ -2615,6 +2629,22 @@ describe("RustPlusClient — connection check", () => {
     expect(drops).toEqual([{ code: 1006, reason: "heartbeat timeout" }]);
   });
 
+  it("its timers do not hold a host process open", async () => {
+    const timeouts = watchTimeouts();
+    const h = await checked();
+    void rejection(h.client.getInfo());
+    await flush();
+
+    // In the order they were armed: the handshake's limit, the silence timer
+    // at the open, the request's own timeout, and the deadline at its write.
+    expect(timeouts()).toEqual([
+      { delayMs: 15_000, holdsProcess: false },
+      { delayMs: 20_000, holdsProcess: false },
+      { delayMs: 30_000, holdsProcess: false },
+      { delayMs: 10_000, holdsProcess: false },
+    ]);
+  });
+
   describe("the re-check after setImmediate", () => {
     /** Hold the next setImmediate callback instead of scheduling it. */
     function holdImmediate(): { run(): void } {
@@ -2630,6 +2660,26 @@ describe("RustPlusClient — connection check", () => {
         },
       };
     }
+
+    // Node runs an unref'd immediate only when something else next wakes the
+    // event loop. On a dead line that is the next idle check, 10 s after the
+    // deadline, so the line would be dropped at about 40 s, not 30. Fake timers
+    // run an immediate whether or not it holds the loop, so its state is what
+    // a test can check.
+    it("is not unref'd, so it runs in the loop's next turn and not at its next wake-up", async () => {
+      const h = await checked();
+      const immediates = vi.spyOn(globalThis, "setImmediate");
+      void rejection(h.client.getInfo());
+
+      await vi.advanceTimersByTimeAsync(9_999);
+      immediates.mockClear();
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(immediates).toHaveBeenCalledTimes(1);
+      expect((immediates.mock.results[0]!.value as NodeJS.Immediate).hasRef()).toBe(true);
+      await settle();
+      expect(h.sockets[0]!.terminateCalls).toBe(1);
+    });
 
     it("drops the line only once the re-check has run", async () => {
       const h = await checked();
@@ -3021,6 +3071,23 @@ describe("RustPlusClient — handshake timeout", () => {
 
     expect(h.sockets[0]!.terminateCalls).toBe(1);
     expect(failure).toBeInstanceOf(ConnectionError);
+  });
+
+  it("its timer does not hold a host process open", async () => {
+    const timeouts = watchTimeouts();
+    const h = makeHarness();
+    void rejection(h.client.connect());
+
+    expect(timeouts()).toEqual([{ delayMs: TIMEOUT, holdsProcess: false }]);
+
+    // Nor does the one armed for the next socket, after the backoff's own timer.
+    await vi.advanceTimersByTimeAsync(TIMEOUT + 100);
+    expect(h.sockets).toHaveLength(2);
+    expect(timeouts()).toEqual([
+      { delayMs: TIMEOUT, holdsProcess: false },
+      { delayMs: 100, holdsProcess: false },
+      { delayMs: TIMEOUT, holdsProcess: false },
+    ]);
   });
 
   it("a first connect that never opens rejects with a ConnectionError and is reported as a failed connect", async () => {

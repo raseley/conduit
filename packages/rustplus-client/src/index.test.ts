@@ -7,11 +7,14 @@ import { WebSocket, WebSocketServer } from "ws";
 
 import {
   AuthError,
+  ConfigError,
   ConnectionError,
+  DEFAULT_HEARTBEAT,
   EntityNotFoundError,
   RustPlusClient,
   TokenBucket,
 } from "./index.js";
+import type { HeartbeatConfig } from "./index.js";
 
 /** Encode an AppMessage (response or broadcast) to the wire format. */
 function encodeMessage(msg: rustplus.IAppMessage): Uint8Array {
@@ -446,6 +449,139 @@ describe("RustPlusClient — reconnect & re-subscribe", () => {
 
     // Initial connect rejects.
     await expect(client.connect()).rejects.toBeTruthy();
+    await client.disconnect();
+  });
+});
+
+// The connection check and `reconnectNow` both end in `terminate()` on an open
+// socket. The focused suite models what `ws` does then (a close with 1006, a
+// little later); these run it against the real library, on real time.
+describe("RustPlusClient — connection check and reconnectNow over a real socket", () => {
+  let server: MockServer;
+  /** Every connection the server accepted, in order. */
+  let accepted: WebSocket[];
+  beforeEach(async () => {
+    server = await MockServer.start();
+    accepted = [];
+    server.wss.on("connection", (socket) => accepted.push(socket));
+  });
+  afterEach(async () => {
+    await server.close();
+  });
+
+  function timeReply(seq: number): rustplus.IAppMessage {
+    return {
+      response: {
+        seq,
+        time: { dayLengthMinutes: 60, timeScale: 1, sunrise: 6, sunset: 18, time: 12 },
+      },
+    };
+  }
+
+  it("is on by default, and refuses timings no timer can hold with a ConfigError", () => {
+    const defaults: HeartbeatConfig = DEFAULT_HEARTBEAT;
+    expect(defaults).toEqual({ idleMs: 20_000, timeoutMs: 10_000 });
+    expect(() => makeClient(server.port, { heartbeat: { idleMs: 0, timeoutMs: 10 } })).toThrow(
+      ConfigError,
+    );
+    expect(() => makeClient(server.port, { handshakeTimeoutMs: Number.NaN })).toThrow(ConfigError);
+  });
+
+  it("drops a server that stops answering, dials again, and counts the kill until a frame arrives", async () => {
+    // The first connection never answers; later ones answer the probe.
+    server.onRequest = (req, socket) => {
+      if (socket !== accepted[0] && req.getTime) server.send(socket, timeReply(req.seq));
+    };
+    const client = makeClient(server.port, {
+      heartbeat: { idleMs: 50, timeoutMs: 150 },
+      reconnect: { initialDelayMs: 20, maxDelayMs: 50, jitter: 0 },
+    });
+    const drops: { code: number; reason: string }[] = [];
+    client.on("disconnected", (d) => drops.push(d));
+    /** The kill count as each socket opened. */
+    const killsAtOpen: number[] = [];
+    client.on("connected", () => killsAtOpen.push(client.killsSinceLastFrame));
+    const frames: { at: number }[] = [];
+    client.on("frameReceived", (f) => frames.push(f));
+
+    await client.connect();
+
+    // Probed after the silence, dropped when nothing came back, redialled, and
+    // proven alive by the second connection's answer.
+    await vi.waitFor(
+      () => {
+        expect(frames.length).toBeGreaterThanOrEqual(1);
+        expect(client.killsSinceLastFrame).toBe(0);
+      },
+      { timeout: 3000 },
+    );
+    expect(drops[0]).toEqual({ code: 1006, reason: "heartbeat timeout" });
+    expect(killsAtOpen.slice(0, 2)).toEqual([0, 1]);
+    expect(accepted.length).toBeGreaterThanOrEqual(2);
+    expect(server.received.filter((r) => r.getTime).length).toBeGreaterThanOrEqual(2);
+    expect(client.connected).toBe(true);
+    await client.disconnect();
+  });
+
+  it("reconnectNow drops an open socket, fails what was pending, and re-subscribes on the new one", async () => {
+    const entityInfoReqs: number[] = [];
+    server.onRequest = (req, socket) => {
+      // getInfo is left unanswered, so it is pending at the reconnect.
+      if (!req.getEntityInfo) return;
+      entityInfoReqs.push(Number(req.entityId.toString()));
+      server.send(socket, {
+        response: { seq: req.seq, entityInfo: { type: 1, payload: { value: true } } },
+      });
+    };
+    const client = makeClient(server.port, {
+      reconnect: { initialDelayMs: 20, maxDelayMs: 50, jitter: 0 },
+    });
+    const events: string[] = [];
+    client.on("disconnected", (d) => events.push(`disconnected: ${d.code} ${d.reason}`));
+    client.on("reconnecting", (r) => events.push(`reconnecting in ${r.delayMs}`));
+    client.on("connected", () => events.push("connected"));
+    await client.connect();
+    await client.getEntityInfo(111);
+    const pending = client.getInfo().catch((e: unknown) => e);
+    await vi.waitFor(() => expect(server.received.some((r) => r.getInfo)).toBe(true));
+
+    client.reconnectNow("resume");
+    // A second call before the first socket has closed changes nothing.
+    client.reconnectNow("resume");
+
+    const err = await pending;
+    expect(err).toBeInstanceOf(ConnectionError);
+    expect((err as Error).message).toBe("connection restarted (resume)");
+    await vi.waitFor(() => expect(entityInfoReqs).toEqual([111, 111]), { timeout: 3000 });
+    // No backoff wait, and one new socket.
+    expect(events).toEqual([
+      "connected",
+      "disconnected: 1006 resume",
+      "reconnecting in 0",
+      "connected",
+    ]);
+    expect(accepted).toHaveLength(2);
+    expect(client.connected).toBe(true);
+    await client.disconnect();
+  });
+
+  it("emits frameReceived for every frame, stamped by the injected clock", async () => {
+    server.onRequest = (req, socket) => {
+      if (req.getTime) server.send(socket, timeReply(req.seq));
+    };
+    const client = makeClient(server.port, { now: () => 1_234 });
+    const frames: { at: number }[] = [];
+    client.on("frameReceived", (f) => frames.push(f));
+    await client.connect();
+
+    await client.getTime();
+    server.broadcast({
+      broadcast: {
+        entityChanged: { entityId: Long.fromNumber(5, true), payload: { value: true } },
+      },
+    });
+
+    await vi.waitFor(() => expect(frames).toEqual([{ at: 1_234 }, { at: 1_234 }]));
     await client.disconnect();
   });
 });
