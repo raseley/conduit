@@ -802,7 +802,8 @@ export class Coordinator {
     });
     // Push health lives in bot-core (its 60 s grace included); the row reads it.
     this.core.on("pushHealthChanged", ({ level, previous }) => {
-      this.log.info({ level, previous }, "coordinator: push health changed");
+      // Logged as "health", not "level": pino would overwrite the line's own log level.
+      this.log.info({ health: level, previous }, "coordinator: push health changed");
       this.emitStatus();
     });
     this.core.on("serverPaired", (server) => {

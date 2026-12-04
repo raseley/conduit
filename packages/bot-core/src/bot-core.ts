@@ -1204,7 +1204,8 @@ export class BotCore extends EventEmitter {
       const red = next.level !== "listening" && next.level !== "connecting";
       this.log[red ? "warn" : "info"](
         {
-          level: next.level,
+          // Not "level": pino would overwrite the line's own log level with it.
+          health: next.level,
           previous: previous.level,
           since: next.since,
           cause: next.needsAction?.cause,

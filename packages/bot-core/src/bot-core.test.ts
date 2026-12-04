@@ -4373,6 +4373,17 @@ describe("BotCore push health", () => {
     expect(h.core.getPushHealth()).toEqual({ level: "listening" });
   });
 
+  it("logs a health change without a level field, which would overwrite the log line's own level", async () => {
+    const h = await pushCore();
+    h.login();
+    h.advance(PUSH_HELD_MS - 1);
+    h.hold();
+
+    const lines = h.logger.logged("info", "push health changed");
+    expect(lines.at(-1)).toMatchObject({ health: "listening", previous: "connecting" });
+    for (const obj of lines) expect(obj).not.toHaveProperty("level");
+  });
+
   it("after the 60 s grace, a network failure is unreachable, since the drop", async () => {
     const h = await pushCore();
     h.emit({ consecutiveFailures: 1, lastFailure: "network" });
