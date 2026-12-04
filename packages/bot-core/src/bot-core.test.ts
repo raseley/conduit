@@ -10,7 +10,12 @@
 
 import { EventEmitter } from "node:events";
 
-import { AuthError, ConnectionError, EntityNotFoundError } from "@conduit/rustplus-client";
+import {
+  AuthError,
+  ConnectionError,
+  EntityNotFoundError,
+  RustPlusClient,
+} from "@conduit/rustplus-client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -70,6 +75,7 @@ class FakeClient extends EventEmitter {
   untrackEntity = vi.fn((entityId: number): void => {
     this.tracked.delete(entityId);
   });
+  reconnectNow = vi.fn((_reason: string): void => {});
   /** A dropped socket coming back by itself, as the real client's backoff does. */
   async simulateAutoReconnect(): Promise<void> {
     this.emit("disconnected", { code: 1006, reason: "" });
@@ -103,6 +109,7 @@ class FakeClient extends EventEmitter {
 class FakeFcm extends EventEmitter {
   startListening = vi.fn(async (_c: FcmCredentials, _ids?: string[]) => {});
   stopListening = vi.fn(async () => {});
+  reconnectNow = vi.fn((): void => {});
   refresh = vi.fn(async (c: FcmCredentials): Promise<FcmCredentials> => ({
     ...c,
     steamAuthToken: "rotated",
@@ -290,12 +297,22 @@ interface Seed {
 /** Build a BotCore over fakes. Every created client is recorded in `clients`. */
 function setup(
   seed: Seed = {},
-  opts: { pushover?: PushoverNotifier; offlineGraceMs?: number } = {},
+  opts: {
+    pushover?: PushoverNotifier;
+    offlineGraceMs?: number;
+    /** Use bot-core's default timers (`setTimeout`), for tests on `vi.useFakeTimers()`. */
+    defaultTimers?: boolean;
+    /** bot-core's clock; defaults to the fixed {@link CLOCK_NOW}. */
+    now?: () => number;
+    /** Build each client instead of a {@link FakeClient} (e.g. a real one over fake sockets). */
+    makeClient?: (options: ClientOptions) => unknown;
+  } = {},
 ) {
   const store = new InMemoryStateStore(seed);
   const fcm = new FakeFcm();
   const clients: FakeClient[] = [];
   const clientFactory = vi.fn((options: ClientOptions) => {
+    if (opts.makeClient) return opts.makeClient(options) as never;
     const client = new FakeClient(options);
     clients.push(client);
     return client as never;
@@ -304,12 +321,12 @@ function setup(
   const logger = new CapturingLogger();
   const core = new BotCore(store, fcm as never, {
     clientFactory,
-    timers,
+    timers: opts.defaultTimers ? undefined : timers,
     logger,
     pairingTimeoutMs: 50,
     pushover: opts.pushover,
     offlineGraceMs: opts.offlineGraceMs,
-    now: () => CLOCK_NOW,
+    now: opts.now ?? (() => CLOCK_NOW),
   });
   /** The most recently created client for a server (by its connection token). */
   const clientFor = (serverId: string): FakeClient => {
@@ -2031,6 +2048,109 @@ describe("BotCore automatic reconnect", () => {
     expect(client.getEntityInfo.mock.calls.map(([id]) => id)).toEqual([1, 2]);
   });
 
+  // The server broadcasts an entity's changes only on the socket that asked
+  // for it. A pass over many devices waits on the client's rate limit, so it
+  // can still be running when the line drops and comes back: the entities it
+  // had already done were asked for on the socket that is gone.
+  describe("a reconnect that lands while a re-subscription pass is still running", () => {
+    /** Server "a" with three switches, connected, then a pass held at entity 2. */
+    async function passHeldAtSecondEntity() {
+      const h = setup({
+        servers: [makeServer("a")],
+        entities: [makeEntity("a", 1), makeEntity("a", 2), makeEntity("a", 3)],
+      });
+      await h.core.start();
+      await h.core.connectServer("a");
+      const client = h.clientFor("a");
+      /** Every request, tagged with the socket it was answered on. */
+      const requests: string[] = [];
+      let socket = 1;
+      const hold = deferred();
+      let held = false;
+      client.getEntityInfo.mockImplementation(async (entityId: number) => {
+        if (entityId === 2 && !held) {
+          // As a request waiting in the client's rate limit does: it goes out
+          // once it is let through, on whichever socket is open by then.
+          held = true;
+          await hold.promise;
+        }
+        requests.push(`socket ${socket}: ${entityId}`);
+        return { entityId, type: "switch", value: false, items: [] };
+      });
+      const reconnect = (): void => {
+        client.emit("disconnected", { code: 1006, reason: "" });
+        socket += 1;
+        client.connected = true;
+        client.emit("connected");
+      };
+      // A drop and a reconnect start a pass, which stops at entity 2.
+      reconnect();
+      await flushMicrotasks();
+      expect(requests).toEqual(["socket 2: 1"]);
+      return { ...h, client, requests, reconnect, release: hold.resolve };
+    }
+
+    it("requests every entity on the new socket, also the ones the pass had done", async () => {
+      const h = await passHeldAtSecondEntity();
+      const refreshed: number[] = [];
+
+      h.reconnect();
+      h.core.on("entityRefreshed", (e) => refreshed.push(e.entityId));
+      h.release();
+      await flushMicrotasks();
+
+      // Entity 1 was last asked for on socket 2, which is gone.
+      expect(h.requests.filter((r) => r.startsWith("socket 3"))).toEqual([
+        "socket 3: 2", // the held request, let through after the reconnect
+        "socket 3: 1",
+        "socket 3: 2",
+        "socket 3: 3",
+      ]);
+      expect(refreshed).toEqual([2, 1, 2, 3]);
+      expect(
+        h.logger.logged(
+          "info",
+          "rust+ re-subscription overtaken by a new connection: starting over",
+        ),
+      ).toEqual([{ serverId: "a", requested: 3, done: 2 }]);
+      expect(h.logger.logged("info", "rust+ entities re-subscribed").at(-1)).toEqual({
+        serverId: "a",
+        requested: 3,
+        refreshed: 3,
+        failed: 0,
+      });
+    });
+
+    it("a connectServer that joins the pass resolves only after the full pass on the new socket", async () => {
+      const h = await passHeldAtSecondEntity();
+
+      h.reconnect();
+      let settled = false;
+      const joined = h.core.connectServer("a").then(() => (settled = true));
+      await flushMicrotasks();
+      expect(settled).toBe(false);
+      h.release();
+      await joined;
+
+      expect(h.requests.slice(-3)).toEqual(["socket 3: 1", "socket 3: 2", "socket 3: 3"]);
+    });
+
+    it("a pass no socket opened under runs once", async () => {
+      const h = await passHeldAtSecondEntity();
+
+      h.release();
+      await flushMicrotasks();
+
+      expect(h.requests).toEqual(["socket 2: 1", "socket 2: 2", "socket 2: 3"]);
+      expect(
+        h.logger.logged(
+          "info",
+          "rust+ re-subscription overtaken by a new connection: starting over",
+        ),
+      ).toEqual([]);
+    });
+  });
+
   it("a first connect does not re-subscribe from the connected event as well", async () => {
     const { core, clientFor } = setup({
       servers: [makeServer("a")],
@@ -2579,7 +2699,7 @@ describe("BotCore success-path logging", () => {
     clientFor("a").emit("reconnecting", { attempt: 1, delayMs: 1000 });
 
     expect(logger.logged("info", "rust+ disconnected")).toEqual([
-      { serverId: "a", code: 1006, reason: "" },
+      { serverId: "a", route: "companion", code: 1006, reason: "" },
     ]);
     expect(logger.logged("info", "rust+ reconnect scheduled")).toEqual([
       { serverId: "a", attempt: 1, delayMs: 1000 },
@@ -2988,6 +3108,920 @@ describe("BotCore server connection status", () => {
     h.timers.fire(SERVER_OFFLINE_GRACE_MS);
     expect(h.statuses()).toEqual(["connected", "reconnecting"]);
     expect(h.core.getServerStatus("a")).toEqual({ status: "offline" });
+  });
+});
+
+// ── wake from sleep ──────────────────────────────────────────────────────────
+
+describe("BotCore resumeFromSleep", () => {
+  type StatusEvent = BotCoreEventMap["serverStatusChanged"][0];
+  type ResumeEvent = BotCoreEventMap["systemResumed"][0];
+
+  async function twoServers(opts: Parameters<typeof setup>[1] = {}) {
+    const h = setup({ servers: [makeServer("a"), makeServer("b")] }, opts);
+    const statuses: StatusEvent[] = [];
+    const resumed: ResumeEvent[] = [];
+    h.core.on("serverStatusChanged", (e) => statuses.push(e));
+    h.core.on("systemResumed", (e) => resumed.push(e));
+    await h.core.start();
+    await h.core.connectServer("a");
+    await h.core.connectServer("b");
+    return { ...h, statuses, resumed };
+  }
+
+  it("reconnects every server's client at once, logs the count and emits systemResumed", async () => {
+    const h = await twoServers();
+
+    h.core.resumeFromSleep({ suspendedAt: CLOCK_NOW - 3_600_000 });
+
+    expect(h.clientFor("a").reconnectNow).toHaveBeenCalledWith("resume");
+    expect(h.clientFor("b").reconnectNow).toHaveBeenCalledWith("resume");
+    expect(h.logger.logged("info", "system resumed: reconnecting every server")).toEqual([
+      { servers: 2, pushListener: false, sleptMs: 3_600_000 },
+    ]);
+    expect(h.resumed).toEqual([{ suspendedAt: CLOCK_NOW - 3_600_000, resumedAt: CLOCK_NOW }]);
+  });
+
+  it("without a recorded suspend time, reports only when it resumed", async () => {
+    const h = await twoServers();
+
+    h.core.resumeFromSleep({});
+
+    expect(h.logger.logged("info", "system resumed: reconnecting every server")).toEqual([
+      { servers: 2, pushListener: false },
+    ]);
+    expect(h.resumed).toEqual([{ resumedAt: CLOCK_NOW }]);
+  });
+
+  it("emits systemResumed after every client was told to reconnect", async () => {
+    const h = await twoServers();
+    const calledBefore: number[] = [];
+    h.core.on("systemResumed", () => {
+      calledBefore.push(
+        h.clientFor("a").reconnectNow.mock.calls.length,
+        h.clientFor("b").reconnectNow.mock.calls.length,
+      );
+    });
+
+    h.core.resumeFromSleep({});
+
+    expect(calledBefore).toEqual([1, 1]);
+  });
+
+  it("restarts a pending grace period from the wake", async () => {
+    vi.useFakeTimers();
+    const h = await twoServers({ defaultTimers: true });
+    h.clientFor("a").emit("disconnected", { code: 1006, reason: "" });
+
+    // Asleep for most of the grace period (fake time stands in for the sleep).
+    await vi.advanceTimersByTimeAsync(50_000);
+    h.core.resumeFromSleep({});
+
+    // The timer armed before the sleep would have fired 10 s after the wake.
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(h.core.getServerStatus("a").status).toBe("reconnecting");
+    // A full grace period after the wake, it is offline.
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.core.getServerStatus("a")).toEqual({ status: "offline", lastSeenAt: CLOCK_NOW });
+    expect(h.statuses.filter((e) => e.serverId === "a").map((e) => e.status)).toEqual([
+      "connected",
+      "reconnecting",
+      "offline",
+    ]);
+  });
+
+  it("keeps one grace timer for a server the resume itself dropped", async () => {
+    const h = await twoServers();
+    // The real client terminates the socket; its close reports the drop.
+    h.clientFor("a").reconnectNow.mockImplementation((reason: string) => {
+      h.clientFor("a").emit("disconnected", { code: 1006, reason });
+    });
+
+    h.core.resumeFromSleep({});
+
+    expect(h.core.getServerStatus("a")).toEqual({ status: "reconnecting", lastSeenAt: CLOCK_NOW });
+    expect(h.statuses.at(-1)).toMatchObject({ serverId: "a", status: "reconnecting" });
+    const graces = [...h.timers.pending.values()].filter((t) => t.ms === SERVER_OFFLINE_GRACE_MS);
+    expect(graces).toHaveLength(1);
+    h.timers.fire(SERVER_OFFLINE_GRACE_MS);
+    expect(h.core.getServerStatus("a").status).toBe("offline");
+  });
+
+  it("leaves an offline server offline: its notice went out before the sleep", async () => {
+    const h = await twoServers();
+    h.clientFor("a").emit("disconnected", { code: 1006, reason: "" });
+    h.timers.fire(SERVER_OFFLINE_GRACE_MS);
+    expect(h.core.getServerStatus("a").status).toBe("offline");
+    const before = h.statuses.length;
+
+    h.core.resumeFromSleep({});
+
+    expect(h.core.getServerStatus("a")).toEqual({ status: "offline", lastSeenAt: CLOCK_NOW });
+    expect(h.statuses).toHaveLength(before);
+    expect([...h.timers.pending.values()].some((t) => t.ms === SERVER_OFFLINE_GRACE_MS)).toBe(
+      false,
+    );
+    // Its client is still told to reconnect: it may be back.
+    expect(h.clientFor("a").reconnectNow).toHaveBeenCalledWith("resume");
+  });
+
+  it("leaves a connected server's status alone", async () => {
+    const h = await twoServers();
+    const before = h.statuses.length;
+
+    h.core.resumeFromSleep({});
+
+    expect(h.core.getServerStatus("b")).toEqual({ status: "connected" });
+    expect(h.statuses).toHaveLength(before);
+  });
+
+  it("one client failing to reconnect does not stop the rest of the resume", async () => {
+    const h = await twoServers();
+    h.clientFor("b").emit("disconnected", { code: 1006, reason: "" });
+    h.clientFor("a").reconnectNow.mockImplementation(() => {
+      throw new Error("boom");
+    });
+    const gracesBefore = h.timers.armedDelays.filter((ms) => ms === SERVER_OFFLINE_GRACE_MS);
+
+    h.core.resumeFromSleep({});
+
+    expect(h.clientFor("b").reconnectNow).toHaveBeenCalledWith("resume");
+    expect(h.logger.warned("reconnect on resume failed")).toBe(true);
+    // b's grace was still restarted, and the wake still reported.
+    expect(h.timers.armedDelays.filter((ms) => ms === SERVER_OFFLINE_GRACE_MS)).toHaveLength(
+      gracesBefore.length + 1,
+    );
+    expect(h.resumed).toEqual([{ resumedAt: CLOCK_NOW }]);
+  });
+
+  it("re-reads every entity once the client is back, so panels are refreshed", async () => {
+    const h = setup({ servers: [makeServer("a")], entities: [makeEntity("a", 1)] });
+    await h.core.start();
+    await h.core.connectServer("a");
+    const client = h.clientFor("a");
+    // A client that really reconnects: the drop, then the socket back.
+    client.reconnectNow.mockImplementation(() => void client.simulateAutoReconnect());
+    const refreshed: number[] = [];
+    h.core.on("entityRefreshed", (e) => refreshed.push(e.entityId));
+
+    h.core.resumeFromSleep({});
+    await flushMicrotasks();
+
+    expect(refreshed).toEqual([1]);
+    expect(h.core.getServerStatus("a").status).toBe("connected");
+  });
+
+  it("a grace timer that fires on waking, before the resume, restarts instead of going offline", async () => {
+    let clock = CLOCK_NOW;
+    const h = setup({ servers: [makeServer("a")] }, { now: () => clock });
+    await h.core.start();
+    await h.core.connectServer("a");
+    h.clientFor("a").emit("disconnected", { code: 1006, reason: "" });
+
+    // Three hours asleep; the grace timer fires as the PC wakes.
+    clock += 3 * 60 * 60 * 1000;
+    h.timers.fire(SERVER_OFFLINE_GRACE_MS);
+
+    expect(h.core.getServerStatus("a").status).toBe("reconnecting");
+    expect(h.logger.logged("info", "grace period slept through: restarting it from now")).toEqual([
+      { serverId: "a", elapsedMs: 3 * 60 * 60 * 1000, graceMs: SERVER_OFFLINE_GRACE_MS },
+    ]);
+    // A full grace period after the wake, it is offline.
+    clock += SERVER_OFFLINE_GRACE_MS;
+    h.timers.fire(SERVER_OFFLINE_GRACE_MS);
+    expect(h.core.getServerStatus("a")).toEqual({ status: "offline", lastSeenAt: CLOCK_NOW });
+  });
+
+  it("an awake grace timer, a little late, still reports offline", async () => {
+    let clock = CLOCK_NOW;
+    const h = setup({ servers: [makeServer("a")] }, { now: () => clock });
+    await h.core.start();
+    await h.core.connectServer("a");
+    h.clientFor("a").emit("disconnected", { code: 1006, reason: "" });
+
+    clock += SERVER_OFFLINE_GRACE_MS + 2_000;
+    h.timers.fire(SERVER_OFFLINE_GRACE_MS);
+
+    expect(h.core.getServerStatus("a").status).toBe("offline");
+  });
+
+  // ── the push listener on wake ──────────────────────────────────────────────
+
+  describe("the push listener", () => {
+    async function armed() {
+      const h = setup({
+        servers: [makeServer("a"), makeServer("b")],
+        credentials: makeStoredCreds(),
+      });
+      const resumed: ResumeEvent[] = [];
+      h.core.on("systemResumed", (e) => resumed.push(e));
+      await h.core.start();
+      await h.core.connectServer("a");
+      await h.core.connectServer("b");
+      await h.core.startPushListener();
+      return { ...h, resumed };
+    }
+
+    it("is reconnected too while the runtime holds it armed", async () => {
+      const h = await armed();
+
+      h.core.resumeFromSleep({});
+
+      expect(h.fcm.reconnectNow).toHaveBeenCalledTimes(1);
+      expect(h.logger.logged("info", "system resumed: reconnecting every server")).toEqual([
+        { servers: 2, pushListener: true },
+      ]);
+      // A reconnect of the connection it has, never a new start.
+      expect(h.fcm.startListening).toHaveBeenCalledTimes(1);
+    });
+
+    it("is reconnected when the wizard's pairing step armed it", async () => {
+      vi.useFakeTimers();
+      const h = setup({ credentials: makeStoredCreds() });
+      await h.core.start();
+      const wait = h.core.beginPairing();
+      await vi.advanceTimersByTimeAsync(50); // the wait times out; the listener stays armed
+      await wait;
+
+      h.core.resumeFromSleep({});
+
+      expect(h.fcm.reconnectNow).toHaveBeenCalledTimes(1);
+    });
+
+    it("is left alone when it was never armed", async () => {
+      const h = await twoServers();
+
+      h.core.resumeFromSleep({});
+
+      expect(h.fcm.reconnectNow).not.toHaveBeenCalled();
+      expect(h.fcm.startListening).not.toHaveBeenCalled();
+      // The servers are still reconnected.
+      expect(h.clientFor("a").reconnectNow).toHaveBeenCalledWith("resume");
+    });
+
+    it("is left alone while its first start is still in flight", async () => {
+      const h = setup({ credentials: makeStoredCreds() });
+      await h.core.start();
+      const opening = deferred();
+      h.fcm.startListening.mockImplementationOnce(() => opening.promise);
+      const arming = h.core.startPushListener();
+      await vi.waitFor(() => expect(h.fcm.startListening).toHaveBeenCalledTimes(1));
+
+      h.core.resumeFromSleep({});
+      expect(h.fcm.reconnectNow).not.toHaveBeenCalled();
+
+      opening.resolve();
+      await arming;
+      h.core.resumeFromSleep({});
+      expect(h.fcm.reconnectNow).toHaveBeenCalledTimes(1);
+    });
+
+    it("a failing push reconnect costs nothing else: the graces restart and the wake is reported", async () => {
+      const h = await armed();
+      h.clientFor("b").emit("disconnected", { code: 1006, reason: "" });
+      h.fcm.reconnectNow.mockImplementation(() => {
+        throw new Error("push boom");
+      });
+      const gracesBefore = h.timers.armedDelays.filter((ms) => ms === SERVER_OFFLINE_GRACE_MS);
+
+      expect(() => h.core.resumeFromSleep({})).not.toThrow();
+
+      expect(h.logger.warned("push listener reconnect on resume failed")).toBe(true);
+      expect(h.clientFor("a").reconnectNow).toHaveBeenCalledWith("resume");
+      expect(h.clientFor("b").reconnectNow).toHaveBeenCalledWith("resume");
+      expect(h.timers.armedDelays.filter((ms) => ms === SERVER_OFFLINE_GRACE_MS)).toHaveLength(
+        gracesBefore.length + 1,
+      );
+      expect(h.resumed).toEqual([{ resumedAt: CLOCK_NOW }]);
+    });
+
+    it("a failing client reconnect does not cost the push listener its own", async () => {
+      const h = await armed();
+      h.clientFor("a").reconnectNow.mockImplementation(() => {
+        throw new Error("boom");
+      });
+
+      h.core.resumeFromSleep({});
+
+      expect(h.fcm.reconnectNow).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // ── a wake beside a stop or a reset ────────────────────────────────────────
+
+  // The host reports a wake at once, not behind its own shutdown, so one can
+  // land at any point of a stop or reset. It must not bring anything back.
+  describe("beside a stop or a reset", () => {
+    async function running() {
+      const h = setup({
+        servers: [makeServer("a"), makeServer("b")],
+        credentials: makeStoredCreds(),
+      });
+      const statuses: StatusEvent[] = [];
+      const resumed: ResumeEvent[] = [];
+      h.core.on("serverStatusChanged", (e) => statuses.push(e));
+      h.core.on("systemResumed", (e) => resumed.push(e));
+      await h.core.start();
+      await h.core.connectServer("a");
+      await h.core.connectServer("b");
+      await h.core.startPushListener();
+      // A client that really reconnects when told to, as the real one does
+      // unless it was disconnected on purpose.
+      for (const id of ["a", "b"]) {
+        const client = h.clientFor(id);
+        let disconnected = false;
+        client.disconnect.mockImplementation(async () => {
+          disconnected = true;
+        });
+        client.reconnectNow.mockImplementation(() => {
+          if (!disconnected) void client.simulateAutoReconnect();
+        });
+      }
+      return { ...h, statuses, resumed };
+    }
+
+    /** What a wake did: who was told to reconnect, and what was started. */
+    function touched(h: Awaited<ReturnType<typeof running>>) {
+      return {
+        clients: h.clients.map((c) => c.reconnectNow.mock.calls.length),
+        push: h.fcm.reconnectNow.mock.calls.length,
+        starts: h.fcm.startListening.mock.calls.length,
+        connects: h.clients.map((c) => c.connect.mock.calls.length),
+        built: h.clientFactory.mock.calls.length,
+      };
+    }
+
+    it("after stop(): touches nothing, reports no server, and still says it woke", async () => {
+      const h = await running();
+      await h.core.stop();
+      const before = touched(h);
+      const statusesBefore = h.statuses.length;
+
+      expect(() => h.core.resumeFromSleep({})).not.toThrow();
+      await flushMicrotasks();
+
+      expect(touched(h)).toEqual(before);
+      expect(h.statuses).toHaveLength(statusesBefore);
+      expect(h.timers.armed).toBe(0);
+      expect(h.core.getServerStatus("a")).toEqual({ status: "offline" });
+      expect(h.core.isServerConnected("a")).toBe(false);
+      expect(h.logger.logged("info", "system resumed: reconnecting every server")).toEqual([
+        { servers: 0, pushListener: false },
+      ]);
+      expect(h.resumed).toEqual([{ resumedAt: CLOCK_NOW }]);
+    });
+
+    it("during a stop(): a client still waiting to close is not reconnected", async () => {
+      const h = await running();
+      // The first client's close takes a while; the wake lands meanwhile.
+      const closing = deferred();
+      h.clientFor("a").disconnect.mockImplementation(() => closing.promise);
+      const stopping = h.core.stop();
+      await flushMicrotasks();
+      const statusesBefore = h.statuses.length;
+
+      h.core.resumeFromSleep({});
+      await flushMicrotasks();
+
+      expect(h.clientFor("a").reconnectNow).not.toHaveBeenCalled();
+      expect(h.clientFor("b").reconnectNow).not.toHaveBeenCalled();
+      expect(h.statuses).toHaveLength(statusesBefore);
+
+      closing.resolve();
+      await stopping;
+      expect(h.clientFor("b").disconnect).toHaveBeenCalledTimes(1);
+      expect(h.core.getServerStatus("b")).toEqual({ status: "offline" });
+      expect(h.fcm.stopListening).toHaveBeenCalledTimes(1);
+      expect(h.timers.armed).toBe(0);
+    });
+
+    it("stop() tells every client to disconnect before it waits for any close", async () => {
+      const h = await running();
+      const closing = deferred();
+      h.clientFor("a").disconnect.mockImplementation(() => closing.promise);
+
+      const stopping = h.core.stop();
+
+      // Synchronously, before the first close has settled.
+      expect(h.clientFor("a").disconnect).toHaveBeenCalledTimes(1);
+      expect(h.clientFor("b").disconnect).toHaveBeenCalledTimes(1);
+      closing.resolve();
+      await stopping;
+    });
+
+    it("after reset(): touches nothing", async () => {
+      const h = await running();
+      await h.core.stop();
+      await h.core.reset();
+      const before = touched(h);
+
+      expect(() => h.core.resumeFromSleep({ suspendedAt: CLOCK_NOW - 1_000 })).not.toThrow();
+      await flushMicrotasks();
+
+      expect(touched(h)).toEqual(before);
+      expect(await h.store.getCredentials()).toBeUndefined();
+      expect(h.resumed).toEqual([{ suspendedAt: CLOCK_NOW - 1_000, resumedAt: CLOCK_NOW }]);
+    });
+
+    it("during a reset(): the listener being stopped is not reconnected", async () => {
+      const h = await running();
+      const closing = deferred();
+      h.fcm.stopListening.mockImplementationOnce(() => closing.promise);
+      const resetting = h.core.reset();
+      await flushMicrotasks();
+
+      h.core.resumeFromSleep({});
+
+      expect(h.fcm.reconnectNow).not.toHaveBeenCalled();
+      closing.resolve();
+      await resetting;
+      expect(h.fcm.startListening).toHaveBeenCalledTimes(1);
+    });
+
+    it("before start(): touches nothing", () => {
+      const h = setup({ servers: [makeServer("a")], credentials: makeStoredCreds() });
+
+      expect(() => h.core.resumeFromSleep({})).not.toThrow();
+
+      expect(h.clientFactory).not.toHaveBeenCalled();
+      expect(h.fcm.reconnectNow).not.toHaveBeenCalled();
+      expect(h.fcm.startListening).not.toHaveBeenCalled();
+    });
+
+    it("during a first connect in flight: that client is told to reconnect, and the connect still settles", async () => {
+      const h = setup({ servers: [makeServer("a")] });
+      await h.core.start();
+      const opening = deferred();
+      h.clientFactory.mockImplementationOnce((options: ClientOptions) => {
+        const client = new FakeClient(options);
+        client.connect.mockImplementationOnce(async () => {
+          await opening.promise;
+          client.connected = true;
+          client.emit("connected");
+        });
+        h.clients.push(client);
+        return client as never;
+      });
+      const connecting = h.core.connectServer("a");
+      await flushMicrotasks();
+
+      h.core.resumeFromSleep({});
+
+      // The real client restarts a handshake in flight and carries the pending
+      // connect() over to the new socket.
+      expect(h.clientFor("a").reconnectNow).toHaveBeenCalledWith("resume");
+      expect(h.clientFactory).toHaveBeenCalledTimes(1);
+      opening.resolve();
+      await connecting;
+      expect(h.core.getServerStatus("a")).toEqual({ status: "connected" });
+    });
+  });
+});
+
+// ── a stop beside servers being connected ────────────────────────────────────
+
+/**
+ * `stop()` disconnects every client in one turn and forgets them. Work that
+ * was connecting servers when it was asked for (the reconnect after a
+ * credential write, which runs off every queue; a `connectServer` reading the
+ * stored credentials) must build no client afterwards: nothing would ever stop
+ * it, and after a reset it would stay connected with the old player token.
+ */
+describe("BotCore stop() while servers are being connected", () => {
+  type StatusEvent = BotCoreEventMap["serverStatusChanged"][0];
+
+  async function running() {
+    const h = setup({
+      servers: [makeServer("a"), makeServer("b")],
+      credentials: makeStoredCreds(),
+    });
+    const statuses: StatusEvent[] = [];
+    h.core.on("serverStatusChanged", (e) => statuses.push(e));
+    await h.core.start();
+    await h.core.connectServer("a");
+    await h.core.connectServer("b");
+    return { ...h, statuses };
+  }
+
+  it("a reconnect with a new Steam token, waiting on a client's close, reconnects nothing after the stop", async () => {
+    const h = await running();
+    const [oldA, oldB] = h.clients;
+    const closing = deferred();
+    oldA!.disconnect.mockImplementation(() => closing.promise);
+    const changes: unknown[] = [];
+    h.core.on("credentialsChanged", (e) => changes.push(e));
+
+    // The refresh saves the rotated token, then starts replacing the clients.
+    const refreshing = h.core.refreshCredentials();
+    await flushMicrotasks();
+    expect(oldA!.disconnect).toHaveBeenCalledTimes(1);
+    expect(oldB!.disconnect).not.toHaveBeenCalled();
+
+    const stopping = h.core.stop();
+    await flushMicrotasks();
+    const statusesAtStop = h.statuses.length;
+    closing.resolve();
+    await stopping;
+    await expect(refreshing).resolves.toMatchObject({ steamAuthToken: "rotated" });
+    await flushMicrotasks();
+
+    // No replacement client, for the server it was on or the one still to come.
+    expect(h.clientFactory).toHaveBeenCalledTimes(2);
+    expect(oldB!.disconnect).toHaveBeenCalledTimes(1);
+    expect(h.statuses).toHaveLength(statusesAtStop);
+    expect(h.core.getServerStatus("a")).toEqual({ status: "offline" });
+    expect(h.core.getServerStatus("b")).toEqual({ status: "offline" });
+    expect(h.logger.warned("reconnect: disconnect failed")).toBe(false);
+    // The write itself landed, and is still reported.
+    expect((await h.store.getCredentials())?.fcm.steamAuthToken).toBe("rotated");
+    expect(changes).toEqual([{ steamTokenChanged: true, deviceChanged: false }]);
+
+    // So a wake afterwards finds nothing to dial.
+    h.core.resumeFromSleep({});
+    expect(h.clients.map((c) => c.reconnectNow.mock.calls.length)).toEqual([0, 0]);
+    expect(h.timers.armed).toBe(0);
+  });
+
+  it("a connectServer still reading the stored credentials builds no client after the stop", async () => {
+    const h = setup({ servers: [makeServer("a")], credentials: makeStoredCreds() });
+    await h.core.start();
+    const reading = deferred<StoredCredentials | undefined>();
+    vi.spyOn(h.store, "getCredentials").mockImplementationOnce(() => reading.promise);
+
+    const connecting = h.core.connectServer("a");
+    const failure = connecting.catch((err: unknown) => err);
+    await flushMicrotasks();
+    await h.core.stop();
+    reading.resolve(makeStoredCreds());
+
+    expect(await failure).toMatchObject({
+      name: "StateError",
+      message: "Conduit was stopped while connecting to server a",
+    });
+    expect(h.clientFactory).not.toHaveBeenCalled();
+    expect(h.core.isServerConnected("a")).toBe(false);
+
+    // Started again, the same server connects as usual.
+    await h.core.start();
+    await h.core.connectServer("a");
+    expect(h.clientFactory).toHaveBeenCalledTimes(1);
+    expect(h.core.isServerConnected("a")).toBe(true);
+  });
+});
+
+// ── proof of life after a silent drop ────────────────────────────────────────
+
+/**
+ * A server that accepts the socket and then never answers looks connected at
+ * every redial. After the client drops a silent line, bot-core reports the
+ * server back only on its first frame, so such a server goes offline once.
+ * These run the real client over fake sockets that open by themselves.
+ */
+describe("BotCore after a silent drop (real client, fake sockets)", () => {
+  type StatusEvent = BotCoreEventMap["serverStatusChanged"][0];
+
+  /**
+   * A socket that opens as soon as the client has wired it, and says nothing,
+   * unless it is `healthy`: it then answers each request with a frame.
+   */
+  class SilentSocket extends EventEmitter {
+    binaryType = "nodebuffer";
+    open = false;
+    /** How many requests were written to this socket. */
+    requests = 0;
+    constructor(private readonly healthy = false) {
+      super();
+      queueMicrotask(() => {
+        this.open = true;
+        this.emit("open");
+      });
+    }
+    send(_bytes: Uint8Array, cb?: (err?: Error) => void): void {
+      this.requests += 1;
+      cb?.();
+      if (this.healthy) queueMicrotask(() => this.answer());
+    }
+    close(): void {
+      this.emit("close", 1000, Buffer.from(""));
+    }
+    terminate(): void {
+      this.emit("close", 1006, Buffer.from(""));
+    }
+    /** An empty broadcast: field 2, zero length. Any frame proves the server is there. */
+    answer(): void {
+      this.emit("message", Buffer.from([0x12, 0x00]));
+    }
+  }
+
+  /**
+   * Server "a" behind sockets that open and say nothing. `healthyFrom` is the
+   * first socket (counted from 0) that answers its requests: a server that
+   * stalled and then came back.
+   */
+  async function silentServer(opts: { entities?: PairedEntity[]; healthyFrom?: number } = {}) {
+    vi.useFakeTimers();
+    const sockets: SilentSocket[] = [];
+    const h = setup(
+      { servers: [makeServer("a")], entities: opts.entities },
+      {
+        defaultTimers: true,
+        makeClient: (options) =>
+          new RustPlusClient({
+            ...options,
+            // Default heartbeat (20 s / 10 s); no jitter, so the backoff is exact.
+            reconnect: { jitter: 0 },
+            webSocketFactory: () => {
+              const socket = new SilentSocket(sockets.length >= (opts.healthyFrom ?? Infinity));
+              sockets.push(socket);
+              return socket as never;
+            },
+          }),
+      },
+    );
+    const events: StatusEvent[] = [];
+    h.core.on("serverStatusChanged", (e) => events.push(e));
+    await h.core.start();
+    // The first connect's own requests go unanswered (the socket is silent).
+    const connecting = h.core.connectServer("a").catch(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    if (!opts.entities) await connecting;
+    return { ...h, sockets, statuses: () => events.map((e) => e.status) };
+  }
+
+  it("goes offline once after the grace period, without flapping", async () => {
+    const h = await silentServer();
+    expect(h.statuses()).toEqual(["connected"]);
+
+    // Dropped at 30 s (probe at 20 s, unanswered for 10 s); every redial opens
+    // and stays silent.
+    await vi.advanceTimersByTimeAsync(30_000 + 100);
+    expect(h.sockets.length).toBeGreaterThan(1);
+    expect(h.core.getServerStatus("a").status).toBe("reconnecting");
+
+    await vi.advanceTimersByTimeAsync(SERVER_OFFLINE_GRACE_MS);
+    expect(h.core.getServerStatus("a").status).toBe("offline");
+
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(h.sockets.length).toBeGreaterThan(3);
+    expect(h.statuses()).toEqual(["connected", "reconnecting", "offline"]);
+    await h.core.stop();
+  });
+
+  it("is connected again on the first frame from the new socket", async () => {
+    const h = await silentServer();
+    await vi.advanceTimersByTimeAsync(30_000 + 100);
+    expect(h.sockets).toHaveLength(2);
+    // Open, but not yet proven.
+    expect(h.core.isServerConnected("a")).toBe(true);
+    expect(h.core.getServerStatus("a").status).toBe("reconnecting");
+
+    h.sockets[1]!.answer();
+
+    expect(h.core.getServerStatus("a")).toEqual({ status: "connected" });
+    expect(h.statuses()).toEqual(["connected", "reconnecting", "connected"]);
+    expect(h.logger.logged("info", "rust+ server answered after a silent drop")).toEqual([
+      { serverId: "a" },
+    ]);
+    // The grace timer is gone: its due time (60 s after the drop at 30 s)
+    // passes without an offline while the server keeps talking.
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(15_000);
+      h.sockets[1]!.answer();
+    }
+    expect(h.sockets).toHaveLength(2);
+    expect(h.statuses()).toEqual(["connected", "reconnecting", "connected"]);
+    await h.core.stop();
+  });
+
+  // With nothing to re-request, nothing would be written to the new socket
+  // until the client's own probe, 20 s after it opened: a server that is back
+  // would show as reconnecting all that time, and could be reported offline
+  // and online again seconds apart if its grace ran out meanwhile.
+  it("with no device to re-request, asks the time on the new socket, so a server that is back is connected at once", async () => {
+    const h = await silentServer({ healthyFrom: 1 });
+
+    // Dropped at 30 s and redialled at once; the new socket answers.
+    await vi.advanceTimersByTimeAsync(30_000 + 100);
+
+    expect(h.sockets).toHaveLength(2);
+    expect(h.sockets[1]!.requests).toBe(1);
+    expect(h.statuses()).toEqual(["connected", "reconnecting", "connected"]);
+    await h.core.stop();
+  });
+
+  it("with only a camera paired, asks the time too: a camera is not re-requested", async () => {
+    const h = await silentServer({
+      entities: [makeEntity("a", -5, { entityType: "camera" })],
+      healthyFrom: 1,
+    });
+
+    await vi.advanceTimersByTimeAsync(30_000 + 100);
+
+    expect(h.sockets[1]!.requests).toBe(1);
+    expect(h.statuses()).toEqual(["connected", "reconnecting", "connected"]);
+    await h.core.stop();
+  });
+
+  it("with a device to re-request, that request is the server's chance to answer, and no other is sent", async () => {
+    const h = await silentServer({ entities: [makeEntity("a", 7)], healthyFrom: 1 });
+    // The first connect's request for the device, never answered.
+    expect(h.sockets[0]!.requests).toBe(1);
+
+    // That request arms the 10 s deadline at once: dropped at 10 s, redialled.
+    await vi.advanceTimersByTimeAsync(10_000 + 100);
+
+    expect(h.sockets).toHaveLength(2);
+    expect(h.sockets[1]!.requests).toBe(1);
+    expect(h.statuses()).toEqual(["connected", "reconnecting", "connected"]);
+    await h.core.stop();
+  });
+
+  it("an ordinary drop is connected again as soon as the socket opens", async () => {
+    const h = await silentServer();
+    h.sockets[0]!.emit("close", 1006, Buffer.from(""));
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(h.sockets).toHaveLength(2);
+    expect(h.statuses()).toEqual(["connected", "reconnecting", "connected"]);
+    await h.core.stop();
+  });
+});
+
+// ── a handshake that never finishes ──────────────────────────────────────────
+
+/**
+ * A server that accepts the connection and never finishes the WebSocket
+ * handshake used to leave `connectServer` pending for good. The client now
+ * gives such a handshake up, and bot-core sees it as any failed connect.
+ * These run the real client over fake sockets that open only when told to.
+ */
+describe("BotCore and a handshake that never finishes (real client, fake sockets)", () => {
+  type StatusEvent = BotCoreEventMap["serverStatusChanged"][0];
+
+  /** A socket that stays in its handshake until the test opens it. */
+  class HangingSocket extends EventEmitter {
+    binaryType = "nodebuffer";
+    terminated = false;
+    /** How many requests were written to this socket. */
+    requests = 0;
+    send(_bytes: Uint8Array, cb?: (err?: Error) => void): void {
+      this.requests += 1;
+      cb?.();
+    }
+    close(): void {
+      this.emit("close", 1000, Buffer.from(""));
+    }
+    /** As `ws` aborts a handshake: an 'error', then the 'close'. */
+    terminate(): void {
+      this.terminated = true;
+      this.emit("error", new Error("WebSocket was closed before the connection was established"));
+      this.emit("close", 1006, Buffer.from(""));
+    }
+  }
+
+  /**
+   * Server "a" behind hanging sockets, with these entities (which no socket
+   * answers for). `seed` replaces what is stored (other servers, credentials).
+   */
+  function hangingServer(entities: PairedEntity[] = [], seed: Seed = {}) {
+    vi.useFakeTimers();
+    const sockets: HangingSocket[] = [];
+    const h = setup(
+      { servers: [makeServer("a")], entities, ...seed },
+      {
+        defaultTimers: true,
+        makeClient: (options) =>
+          new RustPlusClient({
+            ...options,
+            heartbeat: false,
+            // No jitter, so the backoff is exact (1 s first).
+            reconnect: { jitter: 0 },
+            webSocketFactory: () => {
+              const socket = new HangingSocket();
+              sockets.push(socket);
+              return socket as never;
+            },
+          }),
+      },
+    );
+    const events: StatusEvent[] = [];
+    h.core.on("serverStatusChanged", (e) => events.push(e));
+    return { ...h, sockets, events };
+  }
+
+  it("connectServer rejects after the client's 15 s, like any failed connect, and the server connects once a handshake finishes", async () => {
+    const h = hangingServer([makeEntity("a", 7)]);
+    await h.core.start();
+    let failure: unknown;
+    const connecting = h.core.connectServer("a").catch((err: unknown) => (failure = err));
+
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(failure).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    await connecting;
+
+    expect(failure).toMatchObject({
+      name: "ConnectionError",
+      message: "WebSocket handshake timed out after 15000 ms (direct route)",
+    });
+    expect(h.sockets[0]!.terminated).toBe(true);
+    // Never connected, so nothing to report: it is still offline.
+    expect(h.events).toEqual([]);
+    expect(h.core.getServerStatus("a")).toEqual({ status: "offline" });
+    // Logged with the route that hung.
+    expect(h.logger.logged("info", "rust+ disconnected")).toEqual([
+      { serverId: "a", route: "direct", code: 1006, reason: "handshake timeout" },
+    ]);
+    expect(h.logger.logged("info", "rust+ reconnect scheduled")).toEqual([
+      { serverId: "a", attempt: 1, delayMs: 1000 },
+    ]);
+
+    // The client keeps trying by itself; this time the server answers.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.sockets).toHaveLength(2);
+    h.sockets[1]!.emit("open");
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(h.events).toEqual([{ serverId: "a", status: "connected", previous: "offline" }]);
+    // The entity the failed connectServer never asked for is requested now.
+    expect(h.sockets[1]!.requests).toBe(1);
+    await h.core.stop();
+  });
+
+  it("a wake during the hung handshake restarts it, and the same connectServer call settles", async () => {
+    const h = hangingServer();
+    await h.core.start();
+    let outcome: "connected" | "failed" | undefined;
+    const connecting = h.core.connectServer("a").then(
+      () => (outcome = "connected"),
+      () => (outcome = "failed"),
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    h.core.resumeFromSleep({});
+
+    expect(h.sockets).toHaveLength(2);
+    expect(h.sockets[0]!.terminated).toBe(true);
+    expect(outcome).toBeUndefined();
+    h.sockets[1]!.emit("open");
+    await vi.advanceTimersByTimeAsync(0);
+    await connecting;
+    expect(outcome).toBe("connected");
+    expect(h.core.getServerStatus("a")).toEqual({ status: "connected" });
+    await h.core.stop();
+  });
+
+  it("stop() during a reconnect with a new Steam token, waiting on a hung handshake, leaves nothing connected or dialling", async () => {
+    const h = hangingServer([], {
+      servers: [makeServer("a"), makeServer("b")],
+      credentials: makeStoredCreds(),
+    });
+    await h.core.start();
+    for (const id of ["a", "b"]) {
+      const connecting = h.core.connectServer(id);
+      await vi.advanceTimersByTimeAsync(0);
+      h.sockets.at(-1)!.emit("open");
+      await connecting;
+    }
+    expect(h.sockets).toHaveLength(2);
+
+    // The refresh replaces "a" first; its new socket hangs in the handshake.
+    const refreshing = h.core.refreshCredentials();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.sockets).toHaveLength(3);
+
+    await h.core.stop();
+    await refreshing;
+    const eventsAtStop = h.events.length;
+    // It ended at the stop: it did not go on to "b", whose client is gone.
+    expect(h.logger.warned("reconnect: disconnect failed")).toBe(false);
+
+    // Neither "a" again nor "b" (whose turn had not come) is dialled, by the
+    // reconnect, by a backoff or by a wake.
+    h.core.resumeFromSleep({});
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.sockets).toHaveLength(3);
+    expect(h.events).toHaveLength(eventsAtStop);
+    expect(h.core.isServerConnected("a")).toBe(false);
+    expect(h.core.isServerConnected("b")).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a wake after stop() does not revive a client that was mid-handshake", async () => {
+    const h = hangingServer();
+    await h.core.start();
+    void h.core.connectServer("a").catch(() => {});
+    await vi.advanceTimersByTimeAsync(5_000);
+    const stopping = h.core.stop();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await stopping;
+
+    h.core.resumeFromSleep({});
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(h.sockets).toHaveLength(1);
+    expect(h.events).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

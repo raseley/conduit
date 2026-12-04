@@ -45,6 +45,7 @@ export const screen = {
   getDisplayMatching: () => ({ workArea: { x: 0, y: 0, width: 0, height: 0 } }),
 };
 export const contextBridge = { exposeInMainWorld: noop };
+export const powerMonitor = { on: noop };
 export const ipcRenderer = { invoke: async () => undefined, on: noop, removeListener: noop };
 
 export default {
@@ -57,4 +58,5 @@ export default {
   clipboard,
   screen,
   safeStorage,
+  powerMonitor,
 };

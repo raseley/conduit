@@ -86,7 +86,28 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   `AUTH_RETRY_DELAYS_MS`, 5/10/15 s, then reported as `authRejected` and the client stops), and
   re-subscription of tracked entities on reconnect (the server only broadcasts entity
   changes after a prior `getEntityInfo`; `resubscribeOnReconnect: false` hands that to the
-  host). The server answers both a bad `playerToken` and an unreachable entity with
+  host). Every socket it opens (first connect, backoff retry, `reconnectNow`; both routes)
+  gets `handshakeTimeoutMs` (default 15 s, the push client's connect limit) to finish its
+  WebSocket handshake, on the client's own timer since `ws` sets no limit: a socket that
+  has not opened by then is terminated and handled as any failed connect (a
+  `ConnectionError`, `disconnected` with reason `handshake timeout`, a pending `connect()`
+  rejected, the usual backoff; it ends a run of auth refusals), without counting as an
+  auth refusal or a heartbeat kill.
+  So a server that accepts the connection and never answers cannot hang `connect()`.
+  A connection check (`heartbeat: { idleMs, timeoutMs } | false`, default 20 s / 10 s,
+  both routes) catches a line that dies without a close: the line is dead when a request
+  was written and no data frame of any kind came back within `timeoutMs`. After `idleMs`
+  of silence something must be awaiting an answer: a request still awaiting its reply is
+  the probe (the deadline is armed then), otherwise it sends one `getTime`, unless a
+  request is queued in the bucket (its write arms the deadline). So a dead line is noticed
+  in about 30 s whatever the traffic. A real request, not a WebSocket ping: through the
+  relay a ping proves only the relay. A dead line is terminated and redialled at once;
+  repeat kills back off, counted until a data frame arrives (`killsSinceLastFrame`).
+  `reconnectNow(reason)` drops the socket (or cancels a backoff or auth-retry wait, or
+  restarts a handshake) and dials at once; it does nothing for a client disconnected on
+  purpose, given up or never connected, and `connected` is false from the terminate on.
+  `frameReceived` fires for every data frame, even one that fails to decode, before
+  dispatch. The server answers both a bad `playerToken` and an unreachable entity with
   `not_found`; the client tells them apart with a `getTime` probe (`AuthError` vs
   `EntityNotFoundError`). Entity ids are JS numbers, converted at the wire by
   `entityIdToWire`/`entityIdFromWire`. Imports only `rustplus-proto` and `ws`.
@@ -117,8 +138,24 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   (`BotCoreEventMap`, e.g. `entityChanged`, `entityRefreshed` after a reconnect,
   `authRenewalNeeded` when the operator must sign in with Steam again) the discord adapter
   subscribes to. It re-subscribes its entities itself on every reconnect (re-arming
-  auto-revert timers). Imports only `rustplus-client` + `fcm` — **NO Discord, NO
-  Electron**. Re-exports the domain types adapters render so `discord` consumes a single
+  auto-revert timers); a pass still running when a new socket opens starts over, since the
+  server broadcasts an entity only on the socket that asked for it. A dropped server is `reconnecting` for a 60 s grace before it is
+  `offline`; after the client dropped a silent line it stays `reconnecting` until the new
+  socket's first frame (an open socket proves nothing then; with no entity to re-request it
+  asks the time, so a server that is back has something to answer at once), so a server
+  that accepts the socket and never answers goes offline once instead of flapping. On wake
+  from sleep (`resumeFromSleep`, synchronous) it reconnects every server's client at once
+  (`reconnectNow("resume")`) and the push listener (`fcm.reconnectNow()`, only while it
+  holds the listener armed), each guarded so one failure costs nothing else, restarts each
+  pending grace from the wake, then emits `systemResumed`; a grace timer that fires long
+  after it was due by the wall clock (the PC slept through it) restarts instead of going
+  offline, so the order of events at wake does not matter. A wake only reconnects what is
+  live and creates nothing, so it is safe at any moment: `stop()` tells every client to
+  disconnect and forgets them all before it waits for any close, and a client disconnected
+  on purpose ignores `reconnectNow`. A `stop()` also bumps a stop epoch: a `connectServer`
+  or the reconnect after a credential write that was in flight builds no client after it
+  (`StateError`). Imports only `rustplus-client` + `fcm` — **NO Discord, NO Electron**.
+  Re-exports the domain types adapters render so `discord` consumes a single
   dependency surface. Persistence is via the injectable `StateStore` interface
   (in-memory impl ships here for tests). **bot-core owns the push listener**: the runtime
   arms it only through `startPushListener()`, the wizard's `beginPairing()` arms it only if
@@ -192,8 +229,15 @@ unit-test without an Electron binary:
   credentials, and clears its Steam row after a successful refresh or renewal, or on
   bot-core's `credentialsChanged` with a new Steam token), mirrors the start-on-login preference into the OS (at startup,
   on bot-core's `startOnLoginChanged`, and on reset — through the injected
-  `applyStartOnLogin` seam), tracks per-source health for the tray snapshot, and surfaces
-  bot-core's `authRenewalNeeded` as a "Steam sign-in" row plus `renewSteamSignIn()`.
+  `applyStartOnLogin` seam), tracks per-source health for the tray snapshot, surfaces
+  bot-core's `authRenewalNeeded` as a "Steam sign-in" row plus `renewSteamSignIn()`, and
+  follows the PC's sleep (`onSuspend` records when, on its injected clock; `onResume` has
+  bot-core reconnect every server and the push listener). `onResume` acts at once and is
+  **not** a turn on the lifecycle queue: a `bringOnline` in flight may be waiting on a
+  socket the sleep killed, and the wake is what restarts it; it is safe beside the queue
+  because bot-core's wake only reconnects what is live. `main.ts` only forwards Electron's
+  `powerMonitor` `suspend`/`resume` to those two (`relaySleep`), wired before the
+  coordinator starts.
   Imports no electron/discord.js/fcm IO directly beyond the workspace packages; all deps
   are injected.
 - **`wizard-machine.ts`** — pure reducer for the bootstrap wizard (Create bot → Enable

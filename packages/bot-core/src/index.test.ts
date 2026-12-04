@@ -51,6 +51,7 @@ class FakeClient extends EventEmitter {
     items: [],
   }));
   untrackEntity = vi.fn((_entityId: number): void => {});
+  reconnectNow = vi.fn((_reason: string): void => {});
   getInfo = vi.fn(async () => ({ name: "srv" }) as never);
   getTeamInfo = vi.fn(async () => ({ leaderSteamId: "1", members: [] }));
   sendTeamMessage = vi.fn(async (_m: string) => {});
@@ -88,6 +89,7 @@ class FakeTimers {
 class FakeFcm extends EventEmitter {
   startListening = vi.fn(async (_c: FcmCredentials, _ids?: string[]) => {});
   stopListening = vi.fn(async () => {});
+  reconnectNow = vi.fn((): void => {});
   refresh = vi.fn(async (c: FcmCredentials): Promise<FcmCredentials> => ({
     ...c,
     steamAuthToken: "rotated",
@@ -343,6 +345,36 @@ describe("@conduit/bot-core", () => {
 
     expect(chats.map((c) => c.message)).toEqual(["hi"]);
     expect(statuses).toEqual(["connected", "reconnecting"]);
+  });
+
+  // ── wake from sleep ──────────────────────────────────────────────────────────
+  it("resumeFromSleep reconnects every client and emits systemResumed", async () => {
+    const { fake, core } = setup({ servers: [SERVER] });
+    await core.start();
+    await core.connectServer(SERVER.id);
+    const resumed: { suspendedAt?: number; resumedAt: number }[] = [];
+    core.on("systemResumed", (e) => resumed.push(e));
+
+    core.resumeFromSleep({ suspendedAt: 1_000 });
+
+    expect(fake.reconnectNow).toHaveBeenCalledWith("resume");
+    expect(resumed).toEqual([{ suspendedAt: 1_000, resumedAt: expect.any(Number) }]);
+  });
+
+  it("resumeFromSleep reconnects the push listener only while it is armed", async () => {
+    const { fcm, core } = setup({ servers: [SERVER], credentials: makeStoredCreds() });
+    await core.start();
+
+    core.resumeFromSleep({});
+    expect(fcm.reconnectNow).not.toHaveBeenCalled();
+
+    await core.startPushListener();
+    core.resumeFromSleep({});
+    expect(fcm.reconnectNow).toHaveBeenCalledTimes(1);
+
+    await core.stop();
+    core.resumeFromSleep({});
+    expect(fcm.reconnectNow).toHaveBeenCalledTimes(1);
   });
 
   // ── toggle + state-lock close path ─────────────────────────────────────────

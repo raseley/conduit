@@ -29,7 +29,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { promises as fs } from "node:fs";
 
-import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, powerMonitor, shell } from "electron";
 
 import { BotCore } from "@conduit/bot-core";
 import { FcmService } from "@conduit/fcm";
@@ -233,6 +233,17 @@ export class DesktopApp {
       this.statusWindow = createStatusWindow();
     }
     showStatusNearTray(this.statusWindow);
+  }
+
+  /**
+   * Hand the PC's sleep and wake to the coordinator, which reconnects
+   * everything at once on waking. Called after {@link init} (the coordinator
+   * exists) and once the app is ready (`powerMonitor` cannot be used before),
+   * and before {@link start}: starting connects to Discord and every game
+   * server, and a PC that sleeps in the middle of that needs its wake too.
+   */
+  watchSleep(): void {
+    relaySleep(powerMonitor, this.coordinator);
   }
 
   /**
@@ -888,6 +899,20 @@ export class DesktopApp {
   }
 }
 
+/**
+ * Relay the PC's sleep and wake from `monitor` (Electron's `powerMonitor`) to
+ * the coordinator: `suspend` is the PC going to sleep, `resume` its waking.
+ * This is the only link between the OS and the reconnect on wake, so it stands
+ * apart from {@link DesktopApp}, where a test can drive it without Electron.
+ */
+export function relaySleep(
+  monitor: { on(event: "suspend" | "resume", listener: () => void): unknown },
+  coordinator: Pick<Coordinator, "onSuspend" | "onResume">,
+): void {
+  monitor.on("suspend", () => coordinator.onSuspend());
+  monitor.on("resume", () => coordinator.onResume());
+}
+
 /** A detected server as the wizard shows it (no permissions). */
 function toWizardServer(guild: DiscordGuild): WizardServer {
   const server: WizardServer = { id: guild.id, name: guild.name };
@@ -918,6 +943,9 @@ export async function runApp(): Promise<void> {
   await app.whenReady();
   const desktop = new DesktopApp(resolveDataDir());
   await desktop.init();
+  // Before the start, not after it: the start waits on the network, and a
+  // sleep during it leaves sockets the wake has to restart (see watchSleep).
+  desktop.watchSleep();
   await desktop.start(isHiddenLaunch(process.argv));
 
   // Bring the wizard / status window forward when a second copy is launched.

@@ -186,6 +186,14 @@ export interface BotCoreOptions {
 export const SERVER_OFFLINE_GRACE_MS = 60_000;
 
 /**
+ * How much longer than the grace period may pass on the wall clock before a
+ * grace timer that fires is taken to have slept through it. An awake timer
+ * fires within milliseconds of its due time, so ten extra seconds means the PC
+ * was asleep, and the server's reconnect has not had its chance yet.
+ */
+const GRACE_SLEEP_SLACK_MS = 10_000;
+
+/**
  * A paired server's connection, as adapters show it:
  * - `connected`: the connection is live.
  * - `reconnecting`: it dropped and the client is reconnecting, within the grace
@@ -271,6 +279,13 @@ export interface BotCoreEventMap {
    * save. Carries no secrets, only what changed; see {@link CredentialsChange}.
    */
   credentialsChanged: [CredentialsChange];
+  /**
+   * The PC woke from sleep, and every server's client and the push listener
+   * (if armed) were told to reconnect (see {@link BotCore.resumeFromSleep}).
+   * `suspendedAt` is when the sleep began, if the host saw it start;
+   * `resumedAt` is bot-core's clock at the wake. Both ms epoch.
+   */
+  systemResumed: [{ suspendedAt?: number; resumedAt: number }];
 }
 
 /** What a credential write changed; see `BotCoreEventMap.credentialsChanged`. */
@@ -380,8 +395,20 @@ interface ManagedClient {
   seeded: boolean;
   /** Set by a disconnect: the next `connected` must re-request {@link interest}. */
   needsResync: boolean;
+  /**
+   * Set when the socket opened after the client dropped a silent line
+   * (heartbeat timeout): the server is reported connected only on its first
+   * frame, so one that accepts the socket and never answers goes `offline`
+   * once, after the grace period, rather than flapping.
+   */
+  awaitingFrame: boolean;
   /** The re-subscription pass in flight, shared by overlapping triggers. */
   resync: Promise<void> | null;
+  /**
+   * How many times the client's socket has opened. A re-subscription pass that
+   * sees it change was overtaken by a new socket and starts over.
+   */
+  opens: number;
 }
 
 const defaultClientFactory: ClientFactory = (opts) => new RustPlusClient(opts);
@@ -475,8 +502,14 @@ export class BotCore extends EventEmitter {
   /** Armed switch auto-revert timers, keyed `${serverId}:${entityId}`. */
   private readonly autoTimers = new Map<string, unknown>();
 
-  /** Each server's connection status, and its grace timer while reconnecting. */
-  private readonly connection = new Map<string, ServerStatus & { graceTimer?: unknown }>();
+  /**
+   * Each server's connection status, and while reconnecting its grace timer
+   * and when that was armed (bot-core's clock).
+   */
+  private readonly connection = new Map<
+    string,
+    ServerStatus & { graceTimer?: unknown; graceArmedAt?: number }
+  >();
   private readonly offlineGraceMs: number;
   private readonly now: () => number;
 
@@ -516,6 +549,14 @@ export class BotCore extends EventEmitter {
    * produced belongs to the state the reset wiped.
    */
   private resetEpoch = 0;
+  /**
+   * Bumped by every {@link stop}. Work that connects servers across a wait (a
+   * {@link connectServer}, the reconnect after a credential write) records it
+   * and, once a stop has been asked for, builds no client and reconnects no
+   * server: the stop has taken every client down, and one built after it
+   * would stay connected with nothing left to stop it.
+   */
+  private stopEpoch = 0;
 
   constructor(store: StateStore, fcm: FcmService, opts: BotCoreOptions = {}) {
     super();
@@ -561,19 +602,28 @@ export class BotCore extends EventEmitter {
 
   /** Disconnect every client and stop the fcm listener. */
   async stop(): Promise<void> {
+    this.stopEpoch += 1;
     this.clearAllAutoTimers();
     for (const entry of this.connection.values()) {
       if (entry.graceTimer !== undefined) this.timers.clearTimer(entry.graceTimer);
     }
     this.connection.clear();
-    for (const managed of this.clients.values()) {
+    // Every client is told to disconnect, and forgotten, before the first
+    // close is waited for (a client stops for good the moment `disconnect()`
+    // is called). Closed one after another, a client still waiting its turn
+    // could reconnect meanwhile, by its own backoff or because the PC woke
+    // ({@link resumeFromSleep}), and report its server connected after the
+    // statuses above were cleared. Nothing puts a client back while the closes
+    // are waited for: see {@link stopEpoch}.
+    const closing = [...this.clients.values()].map(async (managed) => {
       try {
         await managed.client.disconnect();
       } catch (err) {
         this.log.warn({ err, serverId: managed.server.id }, "disconnect failed");
       }
-    }
+    });
     this.clients.clear();
+    await Promise.all(closing);
     await this.stopPushListener();
     this.started = false;
   }
@@ -719,6 +769,71 @@ export class BotCore extends EventEmitter {
     if (owned) this.log.info({ by: owned.by }, "push listener stopped");
   }
 
+  // ── wake from sleep ────────────────────────────────────────────────────────
+
+  /**
+   * The PC woke from sleep: every connection is suspect (a socket can look open
+   * long after the network under it went away), so reconnect every server's
+   * client and the push listener now rather than wait for each to notice. A
+   * sleep is not an outage either: each pending grace period restarts from the
+   * wake (a `reconnecting` server gets a fresh
+   * {@link BotCoreOptions.offlineGraceMs}), so a timer armed before the sleep
+   * cannot report a server offline the moment the PC wakes, before its
+   * reconnect has had a chance. A server already `offline` stays offline; its
+   * notice went out before the sleep. Emits `systemResumed` last.
+   *
+   * Synchronous, and safe to call at any moment, whatever else is in flight (a
+   * `connectServer`, a `stop()`, a `reset()`): the host calls it straight from
+   * the wake, not behind its own start-up or shutdown, since those may be
+   * waiting on a socket from before the sleep. It only pokes what is live. A
+   * client that was disconnected on purpose or has given up ignores
+   * `reconnectNow`; `stop()` forgets every client before it waits for anything;
+   * and the push listener is touched only while bot-core holds it armed (one
+   * poked in the moment before a stop closes it is closed all the same). So a
+   * wake creates nothing, and never brings back what a stop or reset took down.
+   */
+  resumeFromSleep(info: { suspendedAt?: number }): void {
+    const resumedAt = this.now();
+    const pushListener = this.pushListener !== undefined;
+    this.log.info(
+      {
+        servers: this.clients.size,
+        pushListener,
+        ...(info.suspendedAt !== undefined ? { sleptMs: resumedAt - info.suspendedAt } : {}),
+      },
+      "system resumed: reconnecting every server",
+    );
+    for (const managed of this.clients.values()) {
+      // One client failing must not cost the others their reconnect, the push
+      // listener its own, nor the graces their restart.
+      try {
+        managed.client.reconnectNow("resume");
+      } catch (err) {
+        this.log.warn({ err, serverId: managed.server.id }, "reconnect on resume failed");
+      }
+    }
+    // Only while armed: not armed means the host never started the listener, or
+    // a stop or reset took it down, and a wake must not start it. fcm keeps a
+    // connection or an attempt that is only moments old, so a wake reported
+    // twice, or one that lands as the listener is being armed, changes nothing.
+    if (pushListener) {
+      try {
+        this.fcm.reconnectNow();
+      } catch (err) {
+        this.log.warn({ err }, "push listener reconnect on resume failed");
+      }
+    }
+    for (const [serverId, entry] of this.connection) {
+      if (entry.status !== "reconnecting") continue;
+      if (entry.graceTimer !== undefined) this.timers.clearTimer(entry.graceTimer);
+      Object.assign(entry, this.armGrace(serverId));
+    }
+    this.emitEvent("systemResumed", {
+      ...(info.suspendedAt !== undefined ? { suspendedAt: info.suspendedAt } : {}),
+      resumedAt,
+    });
+  }
+
   // ── server & entity management ─────────────────────────────────────────────
 
   listServers(): PairedServer[] {
@@ -780,8 +895,11 @@ export class BotCore extends EventEmitter {
     const entry = this.connection.get(serverId);
     if (entry?.status !== "connected") return;
     const lastSeenAt = this.now();
-    const graceTimer = this.timers.setTimer(() => this.markOffline(serverId), this.offlineGraceMs);
-    this.connection.set(serverId, { status: "reconnecting", lastSeenAt, graceTimer });
+    this.connection.set(serverId, {
+      status: "reconnecting",
+      lastSeenAt,
+      ...this.armGrace(serverId),
+    });
     this.log.info({ serverId, graceMs: this.offlineGraceMs, reason }, "server reconnecting");
     this.emitEvent("serverStatusChanged", {
       serverId,
@@ -790,6 +908,39 @@ export class BotCore extends EventEmitter {
       lastSeenAt,
       ...(reason !== undefined ? { reason } : {}),
     });
+  }
+
+  /** Start a grace period for a reconnecting server, from now. */
+  private armGrace(serverId: string): { graceTimer: unknown; graceArmedAt: number } {
+    const graceArmedAt = this.now();
+    const graceTimer = this.timers.setTimer(
+      () => this.onGraceElapsed(serverId, graceArmedAt),
+      this.offlineGraceMs,
+    );
+    return { graceTimer, graceArmedAt };
+  }
+
+  /**
+   * A grace timer fired. If the wall clock says far more than the grace period
+   * has passed, the PC slept through it: the timer can fire on waking before
+   * the host has reported the wake ({@link resumeFromSleep}), and the server
+   * has not had its chance to reconnect, so start a fresh grace period instead
+   * of reporting it `offline`. Whichever comes first at wake, the grace runs
+   * from the wake.
+   */
+  private onGraceElapsed(serverId: string, armedAt: number): void {
+    const entry = this.connection.get(serverId);
+    if (entry?.status !== "reconnecting") return;
+    const elapsedMs = this.now() - armedAt;
+    if (elapsedMs > this.offlineGraceMs + GRACE_SLEEP_SLACK_MS) {
+      this.log.info(
+        { serverId, elapsedMs, graceMs: this.offlineGraceMs },
+        "grace period slept through: restarting it from now",
+      );
+      Object.assign(entry, this.armGrace(serverId));
+      return;
+    }
+    this.markOffline(serverId);
   }
 
   /** The grace period passed without a reconnect: report `offline`. */
@@ -820,6 +971,8 @@ export class BotCore extends EventEmitter {
    * Rejects if this attempt fails, so the caller can show why. The client then
    * keeps trying by itself (a server that is down when the app starts connects
    * once it is up); `serverStatusChanged` reports it when it gets through.
+   * The one exception: a {@link stop} asked for before this has built its
+   * client rejects it with a `StateError`, and nothing is built or retried.
    */
   async connectServer(serverId: string): Promise<void> {
     // Overlapping calls (the startup connect and a pairing push replayed during
@@ -840,7 +993,14 @@ export class BotCore extends EventEmitter {
     if (!server) throw new StateError(`Unknown server: ${serverId}`);
 
     // Refresh the cached companion auth token before (re)connecting.
-    this.companionAuthToken = (await this.store.getCredentials())?.fcm.steamAuthToken;
+    const epoch = this.stopEpoch;
+    const credentials = await this.store.getCredentials();
+    // A stop during that read has already disconnected every client; one built
+    // now would outlive it (see {@link stopEpoch}).
+    if (epoch !== this.stopEpoch) {
+      throw new StateError(`Conduit was stopped while connecting to server ${serverId}`);
+    }
+    this.companionAuthToken = credentials?.fcm.steamAuthToken;
 
     let managed = this.clients.get(serverId);
     if (!managed) {
@@ -867,7 +1027,9 @@ export class BotCore extends EventEmitter {
         interest: new Set<number>(),
         seeded: false,
         needsResync: false,
+        awaitingFrame: false,
         resync: null,
+        opens: 0,
       };
       this.clients.set(serverId, managed);
       this.wireClient(managed);
@@ -890,7 +1052,10 @@ export class BotCore extends EventEmitter {
   /**
    * Run {@link reregisterInterest}, or join the pass already in flight. Two
    * triggers can coincide: `connectServer`, and the client's `connected` event
-   * after a disconnect (which also fires for a `connectServer` reconnect).
+   * after a disconnect (which also fires for a `connectServer` reconnect). A
+   * pass joined after a new socket opened starts over by itself (see
+   * {@link reregisterInterest}), so joining it still requests every entity on
+   * the live socket.
    */
   private resyncInterest(managed: ManagedClient): Promise<void> {
     if (!managed.resync) {
@@ -909,6 +1074,15 @@ export class BotCore extends EventEmitter {
    * Seeds interest from the persisted entities the first time, so panels
    * rebuilt on startup work.
    *
+   * The server broadcasts an entity's changes only on the socket that asked
+   * for it, and a pass can outlive its socket: with more devices than the
+   * client's rate limit lets through at once, its remaining requests wait
+   * there across a drop and go out on the next socket. So when a new socket
+   * has opened under a pass, the pass starts over from the first entity;
+   * carrying on would leave the entities it had already done unrequested on
+   * the live socket, their rows stale and their toggles unconfirmed, with
+   * nothing to notice it.
+   *
    * An entity the server says cannot be reached (`EntityNotFoundError`) leaves
    * the interest set, as it leaves the client's tracked set: neither layer
    * requests it again until something asks for it ({@link getEntity}). Its
@@ -923,27 +1097,42 @@ export class BotCore extends EventEmitter {
         if (e.entityType !== "camera") managed.interest.add(e.entityId);
       }
     }
-    const requested = managed.interest.size;
-    let failed = 0;
-    for (const entityId of [...managed.interest]) {
-      let info: EntityInfo;
-      try {
-        info = await managed.client.getEntityInfo(entityId);
-      } catch (err) {
-        failed += 1;
-        this.dropInterestIfGone(managed, entityId, err);
-        this.log.warn({ err, serverId, entityId }, "re-subscribe getEntityInfo failed");
+    for (;;) {
+      const opens = managed.opens;
+      const overtaken = (): boolean => managed.opens !== opens;
+      const requested = managed.interest.size;
+      let failed = 0;
+      let done = 0;
+      for (const entityId of [...managed.interest]) {
+        if (overtaken()) break;
+        done += 1;
+        let info: EntityInfo;
+        try {
+          info = await managed.client.getEntityInfo(entityId);
+        } catch (err) {
+          failed += 1;
+          this.dropInterestIfGone(managed, entityId, err);
+          this.log.warn({ err, serverId, entityId }, "re-subscribe getEntityInfo failed");
+          continue;
+        }
+        // Arm-on-connect: a switch already sitting in its trigger state should
+        // begin its auto-revert countdown immediately, not wait for a toggle.
+        this.evaluateAutoTimer(serverId, entityId, info.value ?? false);
+        this.emitEvent("entityRefreshed", { serverId, entityId, info });
+      }
+      if (overtaken()) {
+        this.log.info(
+          { serverId, requested, done },
+          "rust+ re-subscription overtaken by a new connection: starting over",
+        );
         continue;
       }
-      // Arm-on-connect: a switch already sitting in its trigger state should
-      // begin its auto-revert countdown immediately, not wait for a toggle.
-      this.evaluateAutoTimer(serverId, entityId, info.value ?? false);
-      this.emitEvent("entityRefreshed", { serverId, entityId, info });
+      this.log.info(
+        { serverId, requested, refreshed: requested - failed, failed },
+        "rust+ entities re-subscribed",
+      );
+      return;
     }
-    this.log.info(
-      { serverId, requested, refreshed: requested - failed, failed },
-      "rust+ entities re-subscribed",
-    );
   }
 
   /**
@@ -1778,14 +1967,23 @@ export class BotCore extends EventEmitter {
     }
   }
 
-  /** Replace every server's client, so each reconnects with the adopted Steam token. */
+  /**
+   * Replace every server's client, so each reconnects with the adopted Steam
+   * token. It runs off the credential queue and waits on the network between
+   * servers, so a {@link stop} can land in the middle: it then ends where it
+   * is, leaving the servers it has not reached to the stop.
+   */
   private async reconnectAllServers(): Promise<void> {
+    const epoch = this.stopEpoch;
+    const stopped = (): boolean => epoch !== this.stopEpoch;
     for (const serverId of [...this.clients.keys()]) {
+      if (stopped()) return;
       try {
         await this.clients.get(serverId)!.client.disconnect();
       } catch (err) {
         this.log.warn({ err, serverId }, "reconnect: disconnect failed");
       }
+      if (stopped()) return;
       this.clients.delete(serverId);
       // A deliberate disconnect emits no `disconnected`; report the gap ourselves,
       // so a reconnect that fails turns `offline` after the grace period.
@@ -2117,8 +2315,20 @@ export class BotCore extends EventEmitter {
       this.emitEvent("teamChat", { serverId: server.id, message });
     });
     client.on("connected", () => {
-      this.log.info({ serverId: server.id, route: client.route }, "rust+ connected");
-      this.markConnected(server.id);
+      // After the client dropped a silent line, an open socket proves nothing
+      // (that one opened too, then said nothing): stay `reconnecting`, its
+      // grace still running, until the server sends a frame. The re-requests
+      // below give it something to answer, or else the request for the time.
+      const awaitingFrame = client.killsSinceLastFrame > 0;
+      this.log.info(
+        { serverId: server.id, route: client.route, ...(awaitingFrame ? { awaitingFrame } : {}) },
+        "rust+ connected",
+      );
+      managed.awaitingFrame = awaitingFrame;
+      // Before any pass is started or joined below: one still running from the
+      // socket before this one must start over.
+      managed.opens += 1;
+      if (!awaitingFrame) this.markConnected(server.id);
       // Back after a drop (the client's automatic reconnect, or connectServer):
       // re-request every entity, which re-arms the auto-revert timers the
       // disconnect cleared and refreshes the panels. A first connect is left
@@ -2127,6 +2337,21 @@ export class BotCore extends EventEmitter {
         managed.needsResync = false;
         void this.resyncInterest(managed);
       }
+      // A server with nothing to re-request (no device paired, or cameras
+      // only, which are not entities it broadcasts) would have nothing to
+      // answer until the client's own probe, 20 s after the open, and would
+      // show as reconnecting all that time though it is back. Ask it the
+      // time, the cheapest request there is. Only its frame matters; if none
+      // comes, the client drops the line as it would for any request.
+      if (awaitingFrame && managed.interest.size === 0) {
+        client.getTime().catch(() => {});
+      }
+    });
+    client.on("frameReceived", () => {
+      if (!managed.awaitingFrame) return;
+      managed.awaitingFrame = false;
+      this.log.info({ serverId: server.id }, "rust+ server answered after a silent drop");
+      this.markConnected(server.id);
     });
     client.on("reconnecting", (info: { attempt: number; delayMs: number }) => {
       this.log.info(
@@ -2135,8 +2360,10 @@ export class BotCore extends EventEmitter {
       );
     });
     client.on("disconnected", (info: { code: number; reason: string }) => {
+      // With the route: a handshake the client gave up (reason "handshake
+      // timeout") never connected, so no other line says which route hung.
       this.log.info(
-        { serverId: server.id, code: info?.code, reason: info?.reason },
+        { serverId: server.id, route: client.route, code: info?.code, reason: info?.reason },
         "rust+ disconnected",
       );
       // A pending auto-revert can't actuate while offline; clear it so a stale
@@ -2144,6 +2371,7 @@ export class BotCore extends EventEmitter {
       // the switch's state once the server is back.
       this.clearAutoTimersForServer(server.id);
       managed.needsResync = true;
+      managed.awaitingFrame = false;
       this.markDropped(server.id, info?.reason);
     });
     client.on("error", (err: Error) => {

@@ -1,9 +1,16 @@
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import { EventEmitter } from "node:events";
 
-import { InMemoryStateStore, defaultAppConfig, type StoredCredentials } from "@conduit/bot-core";
+import {
+  BotCore,
+  InMemoryStateStore,
+  defaultAppConfig,
+  type PairedServer,
+  type StoredCredentials,
+} from "@conduit/bot-core";
+import { RustPlusClient } from "@conduit/rustplus-client";
 
-import { Coordinator } from "./coordinator.js";
+import { Coordinator, type Logger } from "./coordinator.js";
 import type { StatusSnapshot } from "./ipc-contract.js";
 
 /** Minimal fake bot-core: an EventEmitter with the surface the coordinator uses. */
@@ -29,6 +36,7 @@ class FakeCore extends EventEmitter {
   refreshCredentials = vi.fn().mockResolvedValue(undefined);
   renewCredentials = vi.fn().mockResolvedValue(undefined);
   checkAuthToken = vi.fn().mockResolvedValue("ok");
+  resumeFromSleep = vi.fn((_info: { suspendedAt?: number }): void => {});
   listServers = vi.fn(() => this.servers);
   listEntities = vi.fn(() => []);
   /** What `getServerStatus` reports per server (default: offline). */
@@ -127,6 +135,7 @@ function makeCoordinator(
      * Off, the fake core never touches the store.
      */
     resetWipesStore?: boolean;
+    logger?: Logger;
   } = {},
 ) {
   const store = opts.store ?? new InMemoryStateStore();
@@ -151,6 +160,7 @@ function makeCoordinator(
     } as never,
     createDiscordAdapter: createDiscordAdapter as never,
     now: () => opts.now ?? Date.now(),
+    ...(opts.logger ? { logger: opts.logger } : {}),
   });
   return { coordinator, store, core, adapter, createDiscordAdapter, loginItem };
 }
@@ -653,6 +663,469 @@ describe("Coordinator bringOnline runs once", () => {
       await coordinator.stop();
     },
   );
+});
+
+// After a sleep every connection is suspect; the coordinator has them all
+// reconnected at once instead of waiting for each to notice.
+describe("Coordinator wake from sleep", () => {
+  it("hands the wake, with when the sleep began on its clock, to bot-core", async () => {
+    const { coordinator, core } = makeCoordinator({ now: 1_700_000_000_000 });
+    await coordinator.start();
+
+    coordinator.onSuspend();
+    coordinator.onResume();
+
+    expect(core.resumeFromSleep).toHaveBeenCalledTimes(1);
+    expect(core.resumeFromSleep).toHaveBeenCalledWith({ suspendedAt: 1_700_000_000_000 });
+  });
+
+  it("passes on a wake whose sleep it never saw start", async () => {
+    const { coordinator, core } = makeCoordinator();
+    await coordinator.start();
+
+    coordinator.onResume();
+
+    expect(core.resumeFromSleep).toHaveBeenCalledWith({});
+  });
+
+  it("uses each suspend time once: a second wake without a new suspend has none", async () => {
+    const { coordinator, core } = makeCoordinator({ now: 1_700_000_000_000 });
+    await coordinator.start();
+
+    coordinator.onSuspend();
+    coordinator.onResume();
+    coordinator.onResume();
+
+    expect(core.resumeFromSleep.mock.calls).toEqual([[{ suspendedAt: 1_700_000_000_000 }], [{}]]);
+  });
+
+  it("logs a failed reconnect instead of throwing into the power event", async () => {
+    const warnings: string[] = [];
+    const logger: Logger = {
+      debug: () => {},
+      info: () => {},
+      warn: (_obj, msg) => warnings.push(msg ?? ""),
+      error: () => {},
+    };
+    const { coordinator, core } = makeCoordinator({ logger });
+    await coordinator.start();
+    core.resumeFromSleep.mockImplementationOnce(() => {
+      throw new Error("boom");
+    });
+
+    expect(() => coordinator.onResume()).not.toThrow();
+    expect(warnings).toContain("coordinator: reconnect on resume failed");
+  });
+});
+
+// A wake is acted on at once, never as a turn on the lifecycle queue: a run that
+// is coming online may be waiting on a socket the sleep killed, and a wake queued
+// behind it would wait for the connection it is there to restart. What makes
+// that safe is in bot-core and the client (a wake reconnects only what is live),
+// so these run the real ones, over sockets the test opens by hand.
+describe("Coordinator wake from sleep beside the lifecycle queue (real bot-core and client)", () => {
+  /** A game server socket: handshaking until the test opens it. */
+  class TestSocket extends EventEmitter {
+    binaryType = "nodebuffer";
+    isOpen = false;
+    /** Closed or aborted by the client. */
+    ended = false;
+    /** When false, `close()` emits nothing, as on a line that has gone dead. */
+    answersClose = true;
+    send(_bytes: Uint8Array, cb?: (err?: Error) => void): void {
+      cb?.();
+    }
+    open(): void {
+      this.isOpen = true;
+      this.emit("open");
+    }
+    close(): void {
+      this.ended = true;
+      if (this.answersClose) this.emit("close", 1000, Buffer.from(""));
+    }
+    /** As `ws`: aborting a handshake raises an 'error' first; then the 'close'. */
+    terminate(): void {
+      this.ended = true;
+      if (!this.isOpen) this.emit("error", new Error("closed before the connection opened"));
+      this.emit("close", 1006, Buffer.from(""));
+    }
+  }
+
+  /** The fcm service as bot-core uses it here: a listener that is on or off. */
+  class WakeFcm extends EventEmitter {
+    listening = false;
+    startListening = vi.fn(async (): Promise<void> => {
+      this.listening = true;
+    });
+    stopListening = vi.fn(async (): Promise<void> => {
+      this.listening = false;
+    });
+    reconnectNow = vi.fn((): void => {});
+  }
+
+  function pairedServer(id: string): PairedServer {
+    return {
+      id,
+      name: `Server ${id}`,
+      desc: "",
+      playerId: "76561198000000000",
+      playerToken: "12345",
+      addedAt: "2026-06-01T00:00:00.000Z",
+    };
+  }
+
+  /**
+   * A bootstrapped coordinator over a real BotCore with two paired servers.
+   * Every socket a client dials is recorded in `sockets`, handshaking until the
+   * test opens it.
+   */
+  function setup() {
+    vi.useFakeTimers();
+    const store = new InMemoryStateStore({
+      credentials: creds("2099-01-01T00:00:00.000Z"),
+      config: { ...defaultAppConfig(), discordAppId: "app-1", discordGuildId: "guild-1" },
+      servers: [pairedServer("srv-1"), pairedServer("srv-2")],
+    });
+    const fcm = new WakeFcm();
+    const sockets: TestSocket[] = [];
+    const core = new BotCore(store, fcm as never, {
+      clientFactory: (options) =>
+        new RustPlusClient({
+          ...options,
+          heartbeat: false,
+          reconnect: { jitter: 0 },
+          webSocketFactory: () => {
+            const socket = new TestSocket();
+            sockets.push(socket);
+            return socket as never;
+          },
+        }),
+    });
+    const adapters: FakeAdapter[] = [];
+    /** Set to hold the next adapter's start open. */
+    const hold: { adapterStart?: Promise<void> } = {};
+    const createDiscordAdapter = vi.fn(() => {
+      const held = hold.adapterStart;
+      const adapter = new FakeAdapter(core as never, () => held);
+      adapters.push(adapter);
+      return adapter;
+    });
+    const coordinator = new Coordinator({
+      store,
+      core,
+      panelStore: {
+        setServerPanelIds: vi.fn(),
+        clearLegacyPanelIds: vi.fn(),
+        setEntityWatch: vi.fn(),
+      } as never,
+      createDiscordAdapter: createDiscordAdapter as never,
+    });
+    const live = (): TestSocket[] => sockets.filter((s) => !s.ended);
+    /** Everything a wake could wrongly have started, as counts. */
+    const made = () => ({
+      dialled: sockets.length,
+      live: live().length,
+      listenerStarts: fcm.startListening.mock.calls.length,
+      listening: fcm.listening,
+      adapters: createDiscordAdapter.mock.calls.length,
+      adaptersRunning: adapters.filter((a) => a.running).length,
+    });
+    return { coordinator, core, store, fcm, sockets, adapters, hold, live, made };
+  }
+
+  /** Let queued promise work and due timers run. */
+  function settle(): Promise<unknown> {
+    return vi.advanceTimersByTimeAsync(5);
+  }
+
+  /** Start the coordinator and answer both servers' handshakes: fully online. */
+  async function online() {
+    const h = setup();
+    const starting = h.coordinator.start();
+    await settle();
+    h.sockets[0]!.open();
+    await settle();
+    h.sockets[1]!.open();
+    await starting;
+    expect(h.made()).toEqual({
+      dialled: 2,
+      live: 2,
+      listenerStarts: 1,
+      listening: true,
+      adapters: 1,
+      adaptersRunning: 1,
+    });
+    return h;
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("before start(): does nothing and does not throw", async () => {
+    const h = setup();
+
+    expect(() => h.coordinator.onResume()).not.toThrow();
+    await settle();
+
+    expect(h.made()).toEqual({
+      dialled: 0,
+      live: 0,
+      listenerStarts: 0,
+      listening: false,
+      adapters: 0,
+      adaptersRunning: 0,
+    });
+  });
+
+  it("online: reconnects every server and the push listener, at once", async () => {
+    const h = await online();
+
+    h.coordinator.onResume();
+
+    // Synchronously: both lines dropped, the push listener told to reconnect.
+    expect(h.sockets.slice(0, 2).map((s) => s.ended)).toEqual([true, true]);
+    expect(h.fcm.reconnectNow).toHaveBeenCalledTimes(1);
+    await settle();
+    expect(h.sockets).toHaveLength(4);
+    h.sockets[2]!.open();
+    h.sockets[3]!.open();
+    await settle();
+    expect(h.core.getServerStatus("srv-1").status).toBe("connected");
+    expect(h.core.getServerStatus("srv-2").status).toBe("connected");
+    // Nothing else was made: the same listener, the same adapter.
+    expect(h.made()).toMatchObject({ listenerStarts: 1, adapters: 1, adaptersRunning: 1 });
+    await h.coordinator.stop();
+  });
+
+  it("while bringOnline is arming the push listener: touches nothing, and the run carries on", async () => {
+    const h = setup();
+    const arming = deferred();
+    h.fcm.startListening.mockImplementationOnce(async () => {
+      await arming.promise;
+      h.fcm.listening = true;
+    });
+    const starting = h.coordinator.start();
+    await settle();
+    expect(h.fcm.startListening).toHaveBeenCalledTimes(1);
+
+    expect(() => h.coordinator.onResume()).not.toThrow();
+
+    // Not armed yet, so not reconnected; no client exists yet either.
+    expect(h.fcm.reconnectNow).not.toHaveBeenCalled();
+    expect(h.sockets).toHaveLength(0);
+    arming.resolve();
+    await settle();
+    h.sockets[0]!.open();
+    await settle();
+    h.sockets[1]!.open();
+    await starting;
+    expect(h.made()).toEqual({
+      dialled: 2,
+      live: 2,
+      listenerStarts: 1,
+      listening: true,
+      adapters: 1,
+      adaptersRunning: 1,
+    });
+    await h.coordinator.stop();
+  });
+
+  it("while bringOnline is starting the adapter: reconnects the armed listener only", async () => {
+    const h = setup();
+    const ready = deferred();
+    h.hold.adapterStart = ready.promise;
+    const starting = h.coordinator.start();
+    await settle();
+    expect(h.adapters).toHaveLength(1);
+
+    h.coordinator.onResume();
+
+    expect(h.fcm.reconnectNow).toHaveBeenCalledTimes(1);
+    expect(h.sockets).toHaveLength(0);
+    expect(h.adapters).toHaveLength(1);
+    ready.resolve();
+    await settle();
+    h.sockets[0]!.open();
+    await settle();
+    h.sockets[1]!.open();
+    await starting;
+    expect(h.made()).toMatchObject({ dialled: 2, live: 2, listenerStarts: 1, adapters: 1 });
+    await h.coordinator.stop();
+  });
+
+  // The case the wake is not queued for: the run waits on a handshake that
+  // began before the sleep, and the wake is what restarts it.
+  it("while bringOnline waits on a server's handshake: restarts that handshake, and the run finishes", async () => {
+    const h = setup();
+    let started = false;
+    const starting = h.coordinator.start().then(() => (started = true));
+    await settle();
+    expect(h.sockets).toHaveLength(1); // srv-1, handshaking; the run waits on it
+
+    h.coordinator.onResume();
+
+    // Acted on at once, with the run still in flight.
+    expect(h.sockets[0]!.ended).toBe(true);
+    expect(h.sockets).toHaveLength(2);
+    expect(h.fcm.reconnectNow).toHaveBeenCalledTimes(1);
+    expect(started).toBe(false);
+
+    // The same run settles with the new socket and goes on to the next server.
+    h.sockets[1]!.open();
+    await settle();
+    expect(h.sockets).toHaveLength(3);
+    h.sockets[2]!.open();
+    await starting;
+    expect(h.core.getServerStatus("srv-1").status).toBe("connected");
+    expect(h.core.getServerStatus("srv-2").status).toBe("connected");
+    expect(h.made()).toEqual({
+      dialled: 3,
+      live: 2,
+      listenerStarts: 1,
+      listening: true,
+      adapters: 1,
+      adaptersRunning: 1,
+    });
+    await h.coordinator.stop();
+  });
+
+  it("a stop() asked for after a wake during bringOnline still leaves nothing running", async () => {
+    const h = setup();
+    const starting = h.coordinator.start();
+    await settle();
+    h.coordinator.onResume();
+    expect(h.sockets).toHaveLength(2);
+
+    const stopping = h.coordinator.stop();
+    // The run is still waiting on the restarted handshake; let it fail.
+    await vi.advanceTimersByTimeAsync(15_000);
+    await Promise.all([starting, stopping]);
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect(h.made()).toMatchObject({ live: 0, listening: false, adaptersRunning: 0 });
+    expect(h.sockets).toHaveLength(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("after stop(): does nothing and brings nothing back", async () => {
+    const h = await online();
+    await h.coordinator.stop();
+    await vi.advanceTimersByTimeAsync(2_000);
+    const before = h.made();
+    expect(before).toMatchObject({ live: 0, listening: false, adaptersRunning: 0 });
+
+    expect(() => h.coordinator.onResume()).not.toThrow();
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect(h.made()).toEqual(before);
+    expect(h.fcm.reconnectNow).not.toHaveBeenCalled();
+    expect(h.core.isServerConnected("srv-1")).toBe(false);
+    expect(h.core.getServerStatus("srv-1")).toEqual({ status: "offline" });
+    // Nothing is scheduled either: no reconnect, no handshake limit, no grace.
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("during a stop(), before bot-core is stopped: what it reconnects is taken down by that stop", async () => {
+    const h = await online();
+    const adapterStopped = deferred();
+    h.adapters[0]!.stop.mockImplementationOnce(() => adapterStopped.promise);
+    const stopping = h.coordinator.stop();
+    await settle();
+
+    expect(() => h.coordinator.onResume()).not.toThrow();
+    await settle();
+    // The clients were still live, so they redialled.
+    expect(h.sockets).toHaveLength(4);
+
+    adapterStopped.resolve();
+    await stopping;
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect(h.made()).toMatchObject({ dialled: 4, live: 0, listening: false });
+    expect(h.core.getServerStatus("srv-1")).toEqual({ status: "offline" });
+    expect(h.core.getServerStatus("srv-2")).toEqual({ status: "offline" });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("during a stop(), while bot-core waits for a socket to close: reconnects no server", async () => {
+    const h = await online();
+    // srv-1's line is dead: its close is never answered, so the stop waits.
+    h.sockets[0]!.answersClose = false;
+    let stopped = false;
+    const stopping = h.coordinator.stop().then(() => (stopped = true));
+    await settle();
+    expect(stopped).toBe(false);
+    const before = h.made();
+
+    expect(() => h.coordinator.onResume()).not.toThrow();
+    await settle();
+
+    // bot-core forgot its clients before it waited: none is redialled. (The
+    // push listener, stopped after the sockets, may still be told to reconnect
+    // here; that stop then closes it.)
+    expect(h.made()).toEqual(before);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await stopping;
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(h.made()).toMatchObject({
+      dialled: 2,
+      live: 0,
+      listenerStarts: 1,
+      listening: false,
+      adaptersRunning: 0,
+    });
+    expect(h.core.getServerStatus("srv-1")).toEqual({ status: "offline" });
+    expect(h.core.getServerStatus("srv-2")).toEqual({ status: "offline" });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("during a resetAll(): what it reconnects is taken down and the state is wiped", async () => {
+    const h = await online();
+    const panelsDeleted = deferred();
+    h.adapters[0]!.deleteAllPanels.mockImplementationOnce(async () => {
+      await panelsDeleted.promise;
+      return 0;
+    });
+    const resetting = h.coordinator.resetAll();
+    await settle();
+
+    expect(() => h.coordinator.onResume()).not.toThrow();
+    await settle();
+    expect(h.sockets).toHaveLength(4);
+
+    panelsDeleted.resolve();
+    await resetting;
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect(h.made()).toEqual({
+      dialled: 4,
+      live: 0,
+      listenerStarts: 1,
+      listening: false,
+      adapters: 1,
+      adaptersRunning: 0,
+    });
+    expect(await h.store.getCredentials()).toBeUndefined();
+    expect(h.core.listServers()).toEqual([]);
+  });
+
+  it("after resetAll(): does nothing and brings nothing back", async () => {
+    const h = await online();
+    await h.coordinator.resetAll();
+    await vi.advanceTimersByTimeAsync(2_000);
+    const before = h.made();
+    expect(before).toMatchObject({ live: 0, listening: false, adaptersRunning: 0 });
+
+    expect(() => h.coordinator.onResume()).not.toThrow();
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect(h.made()).toEqual(before);
+    expect(h.fcm.reconnectNow).not.toHaveBeenCalled();
+    expect(await h.store.getCredentials()).toBeUndefined();
+    expect(await h.coordinator.isBootstrapped()).toBe(false);
+    await h.coordinator.stop();
+  });
 });
 
 describe("Coordinator", () => {
