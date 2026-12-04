@@ -1,0 +1,230 @@
+/**
+ * Push health: the one status of the push listener (pairings and death
+ * notices arrive on it) that the tray, the panels and the log all show, and the
+ * `#conduit-log` notices it leads to. bot-core holds the state
+ * (`BotCore.getPushHealth`, `pushHealthChanged`); this module has its types,
+ * its timing values and the pure rule for which notice is due.
+ */
+
+import type { PushNoticeRecord } from "./types.js";
+
+/**
+ * How the push listener is doing:
+ * - `listening`: connected, and the login has held for {@link PUSH_HELD_MS}.
+ * - `connecting`: not connected, for under {@link PUSH_OFFLINE_GRACE_MS}.
+ * - `unreachable`: not connected for the grace period or more, and the last
+ *   failure was `network` (or none was recorded yet: the first attempt is still
+ *   running).
+ * - `googleErrors`: not connected for the grace period or more, and Google
+ *   answered but not usefully (`refused`, or `credentials` fewer than
+ *   {@link PUSH_REJECTIONS_FOR_RECOVERY} times in a row).
+ * - `rejected`: Google rejected the device's credentials
+ *   {@link PUSH_REJECTIONS_FOR_RECOVERY} or more times in a row and someone
+ *   must act; see {@link PushHealth.needsAction}.
+ * - `recovering`: rejected, and the automatic re-registration is in its dwell
+ *   or running.
+ * - `stopped`: not listening (setup unfinished, a reset, or its connection
+ *   could not be opened on the stored device).
+ */
+export type PushHealthLevel =
+  | "listening"
+  | "connecting"
+  | "unreachable"
+  | "googleErrors"
+  | "rejected"
+  | "recovering"
+  | "stopped";
+
+/**
+ * What would fix rejected push credentials:
+ * - `steam`: sign in with Steam again (Facepunch needs a working Steam token to
+ *   register a new device).
+ * - `google`: Google refused a new registration, or Facepunch could not be
+ *   reached for it; Conduit tries again daily, and "Try again now" runs it.
+ * - `ourBug`: the new device was rejected too, which points at Conduit (or a
+ *   change in Google's protocol); the same remedy as `google`.
+ */
+export type PushActionCause = "steam" | "google" | "ourBug";
+
+/** The push listener's health; see {@link PushHealthLevel}. */
+export interface PushHealth {
+  level: PushHealthLevel;
+  /**
+   * When the connection was last lost (the moment the drop was detected), ms
+   * epoch; for `rejected` and `recovering`, when the rejection began. Absent
+   * while `listening` and `stopped`.
+   */
+  since?: number;
+  /** With `rejected`: what would fix it. */
+  needsAction?: { cause: PushActionCause };
+}
+
+/** A notice for `#conduit-log` about push notifications; see `BotCore.getDuePushNotice`. */
+export type PushNotice =
+  /**
+   * 🔴 Push has been red for the grace period: `unreachable` ("can't reach
+   * Google") or `googleErrors` ("Google not responding"). Silent, no ping.
+   */
+  | { kind: "offline"; since: number; cause: "unreachable" | "googleErrors" }
+  /**
+   * 🟢 Push is listening again after an `offline` notice: it was down from
+   * `since` to `backAt`. Goes to `channelId`, where the opener went, when known.
+   */
+  | { kind: "back"; since: number; backAt: number; channelId?: string }
+  /**
+   * 🔑 Google rejects the push credentials and someone must act (`cause`).
+   * Notifying, pinging the admin roles. `steamNoticeSent`: the Steam sign-in
+   * notice (`authRenewalNeeded`, rejected or expired) for the same Steam token
+   * has already gone out, so the two fold into one.
+   */
+  | { kind: "rejected"; since: number; cause: PushActionCause; steamNoticeSent: boolean }
+  /**
+   * 🟢 Push is back after a rejection. `reregistered`: Conduit registered a new
+   * device, so pairing requests sent to the old one since `rejectedSince` were
+   * lost (pair again); otherwise Google simply accepted the old device again.
+   * Silent. Goes to `channelId`, where the rejected notice went, when known.
+   */
+  | { kind: "recovered"; rejectedSince: number; reregistered: boolean; channelId?: string };
+
+/**
+ * How long the push listener may be without a connection before it is
+ * reported red: the same 60 s as a game server's offline grace, so one rule
+ * reads the same everywhere.
+ */
+export const PUSH_OFFLINE_GRACE_MS = 60_000;
+
+/**
+ * How long a login must hold before it counts as `listening`: the connection
+ * client's own flap-guard window. A login that drops sooner never turns the row
+ * green or restarts the grace.
+ */
+export const PUSH_HELD_MS = 10_000;
+
+/** Credential rejections in a row at which push counts as rejected. */
+export const PUSH_REJECTIONS_FOR_RECOVERY = 3;
+
+/**
+ * How long push stays rejected, with no successful login, before Conduit
+ * registers a new device by itself. A swap cannot be undone, and it loses the
+ * pushes Google still holds for the old device, so a passing fault at Google
+ * must not trigger one: ten minutes covers a short incident at Google while
+ * still restoring pairings and death notices the same evening.
+ */
+export const PUSH_RECOVERY_DWELL_MS = 10 * 60_000;
+
+/**
+ * The least time between two automatic re-registrations (persisted, so it
+ * holds across restarts). A swap cannot be undone and loses the pushes Google
+ * still holds for the old device, and each one creates a device at Google and
+ * at Facepunch: a crash loop under start-on-login, or a new device that is
+ * rejected too, must not create a device per boot or per hour.
+ */
+export const PUSH_AUTO_RECOVERY_INTERVAL_MS = 24 * 60 * 60_000;
+
+/**
+ * Waits between attempts at the Facepunch registration of a recovery (step 4)
+ * that fail for want of a response: about 15 minutes in all, then the
+ * recovery gives up and asks for action. Only automatic runs wait; a manual
+ * run reports at once, since someone is waiting on it.
+ */
+export const PUSH_RECOVERY_REGISTER_RETRY_MS: readonly number[] = [
+  30_000, 60_000, 120_000, 240_000, 480_000,
+];
+
+/** First wait before saving a recovered device again after the write failed. */
+export const PUSH_RECOVERY_WRITE_RETRY_INITIAL_MS = 5_000;
+/** Longest wait between attempts to save a recovered device. */
+export const PUSH_RECOVERY_WRITE_RETRY_MAX_MS = 5 * 60_000;
+
+/**
+ * At most one offline/back pair per this long: a push connection that flaps
+ * must not fill `#conduit-log`. An outage that begins sooner is posted when the
+ * window ends (with its true since), so it is delayed, never hidden.
+ */
+export const PUSH_NOTICE_MIN_INTERVAL_MS = 15 * 60_000;
+
+/** Whether two healths are the same (level, since and needed action). */
+export function samePushHealth(a: PushHealth, b: PushHealth): boolean {
+  return (
+    a.level === b.level && a.since === b.since && a.needsAction?.cause === b.needsAction?.cause
+  );
+}
+
+/** What {@link duePushNotice} decides from. */
+export interface PushNoticeInput {
+  health: PushHealth;
+  /** The notice posted and not yet closed, as persisted. */
+  posted?: PushNoticeRecord;
+  /** A recovery that re-registered the device and whose line is not posted yet. */
+  recovered?: { rejectedSince: number };
+  /** When the current `listening` began. */
+  listeningAt?: number;
+  /** The earliest time a new `offline` notice may be posted (the 15-minute limit). */
+  offlineAllowedAt?: number;
+  now: number;
+  /** The Steam sign-in's rejected/expired notice already went out for the current token. */
+  steamNoticeSent: boolean;
+}
+
+/**
+ * The notice due now, if any. One notice is open at a time (`posted`): an
+ * `offline` is closed by `back`, a `rejected` by `recovered`; a `rejected`
+ * supersedes an open `offline` (never both for one episode). A `rejected`
+ * notice is posted once per episode and cause, an `offline` once per outage
+ * and no sooner than `offlineAllowedAt`.
+ */
+export function duePushNotice(input: PushNoticeInput): PushNotice | undefined {
+  const { health, posted } = input;
+  if (input.recovered) {
+    return withChannel(
+      { kind: "recovered", rejectedSince: input.recovered.rejectedSince, reregistered: true },
+      posted,
+    );
+  }
+  if (health.level === "listening") {
+    if (posted?.kind === "offline") {
+      return withChannel(
+        { kind: "back", since: posted.since, backAt: input.listeningAt ?? input.now },
+        posted,
+      );
+    }
+    if (posted?.kind === "rejected") {
+      return withChannel(
+        { kind: "recovered", rejectedSince: posted.since, reregistered: false },
+        posted,
+      );
+    }
+    return undefined;
+  }
+  if (health.level === "rejected" && health.needsAction && health.since !== undefined) {
+    const { cause } = health.needsAction;
+    if (posted?.kind === "rejected" && posted.since === health.since && posted.cause === cause) {
+      return undefined;
+    }
+    return {
+      kind: "rejected",
+      since: health.since,
+      cause,
+      steamNoticeSent: cause === "steam" && input.steamNoticeSent,
+    };
+  }
+  if (
+    (health.level === "unreachable" || health.level === "googleErrors") &&
+    health.since !== undefined &&
+    posted === undefined
+  ) {
+    if (input.offlineAllowedAt !== undefined && input.now < input.offlineAllowedAt) {
+      return undefined;
+    }
+    return { kind: "offline", since: health.since, cause: health.level };
+  }
+  return undefined;
+}
+
+/** `notice` with the open notice's channel, when it recorded one. */
+function withChannel(
+  notice: Extract<PushNotice, { kind: "back" | "recovered" }>,
+  posted: PushNoticeRecord | undefined,
+): PushNotice {
+  return posted?.channelId === undefined ? notice : { ...notice, channelId: posted.channelId };
+}

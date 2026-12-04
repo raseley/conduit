@@ -14,6 +14,8 @@
  *                             not connected).
  * - {@link ValidationError} — the caller supplied a value bot-core rejects
  *                             (empty camera identifier, out-of-range delay).
+ * - {@link PushRecoveryError} — re-registering rejected push credentials
+ *                             failed; its `failure` says what would fix it.
  *
  * All extend {@link BotCoreError} so a single `instanceof` check catches any
  * bot-core-originated failure.
@@ -49,3 +51,25 @@ export class StateError extends BotCoreError {}
  * written to be safe to show to the operator.
  */
 export class ValidationError extends BotCoreError {}
+
+/**
+ * Why a push recovery (re-registering rejected push credentials) failed:
+ * - `steam`: Facepunch refused the Steam token (or it is known to be bad), so
+ *   the operator must sign in with Steam again.
+ * - `google`: Google refused a new registration, or could not tell whether it
+ *   accepts the new device, or Facepunch could not be reached; try again later.
+ * - `ourBug`: Google rejected the new device too.
+ * - `wrongAccount`: the Steam sign-in was made with a different account from
+ *   the one the paired servers belong to; nothing was sent to Facepunch.
+ */
+export type PushRecoveryFailure = "steam" | "google" | "ourBug" | "wrongAccount";
+
+/** Re-registering rejected push credentials failed; `failure` says why. */
+export class PushRecoveryError extends BotCoreError {
+  readonly failure: PushRecoveryFailure;
+
+  constructor(failure: PushRecoveryFailure, message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.failure = failure;
+  }
+}

@@ -24,15 +24,42 @@ import {
   type TeamInfo,
 } from "@conduit/rustplus-client";
 import {
+  AuthError as FcmAuthError,
+  ConnectionError as FcmConnectionError,
   FcmService,
+  samePushDevice,
   type AlarmNotification,
   type DeathNotification,
+  type DeviceCandidate,
   type FcmCredentials,
   type FcmRegisterOptions,
   type PairingNotification,
+  type PushStatus,
 } from "@conduit/fcm";
 
-import { StateError, ValidationError } from "./errors.js";
+import {
+  PushRecoveryError,
+  StateError,
+  ValidationError,
+  type PushRecoveryFailure,
+} from "./errors.js";
+import {
+  duePushNotice,
+  PUSH_AUTO_RECOVERY_INTERVAL_MS,
+  PUSH_HELD_MS,
+  PUSH_NOTICE_MIN_INTERVAL_MS,
+  PUSH_OFFLINE_GRACE_MS,
+  PUSH_RECOVERY_DWELL_MS,
+  PUSH_RECOVERY_REGISTER_RETRY_MS,
+  PUSH_RECOVERY_WRITE_RETRY_INITIAL_MS,
+  PUSH_RECOVERY_WRITE_RETRY_MAX_MS,
+  PUSH_REJECTIONS_FOR_RECOVERY,
+  samePushHealth,
+  type PushActionCause,
+  type PushHealth,
+  type PushHealthLevel,
+  type PushNotice,
+} from "./push-health.js";
 import type { StateStore } from "./store.js";
 import type {
   AlarmNotificationLevel,
@@ -41,6 +68,7 @@ import type {
   PairedEntity,
   PairedServer,
   PushoverSeverity,
+  PushRecoveryRecord,
   RenewalReminderRecord,
   RoleCapabilityMap,
   ServerPanelIds,
@@ -56,8 +84,12 @@ import type {
  */
 export const DEFAULT_STATE_LOCK_TIMEOUT_MS = 10_000;
 
-/** Default beginPairing() wait before resolving without a pairing. */
-const DEFAULT_PAIRING_TIMEOUT_MS = 60_000;
+/**
+ * How long the wizard's {@link BotCore.beginPairing} waits for a pairing before
+ * resolving `{ paired: false }`: time to start Rust, join the server and click
+ * Pair Server in the Rust+ menu.
+ */
+export const DEFAULT_PAIRING_TIMEOUT_MS = 5 * 60_000;
 
 /** Default switch auto-revert delay (seconds) when none is configured. */
 export const SWITCH_AUTO_DELAY_DEFAULT = 300;
@@ -197,10 +229,11 @@ const GRACE_SLEEP_SLACK_MS = 10_000;
  * A paired server's connection, as adapters show it:
  * - `connected`: the connection is live.
  * - `reconnecting`: it dropped and the client is reconnecting, within the grace
- *   period ({@link BotCoreOptions.offlineGraceMs}). Show the last known data;
- *   device actions are unavailable.
- * - `offline`: it has not come back within the grace period, or it has not
- *   connected yet this session.
+ *   period ({@link BotCoreOptions.offlineGraceMs}), or bot-core is connecting
+ *   it for the first time this session (start-up counts as a fresh drop). Show
+ *   the last known data; device actions are unavailable.
+ * - `offline`: it has not come back (or connected) within the grace period, or
+ *   bot-core has not started connecting it.
  */
 export type ServerConnectionStatus = "connected" | "reconnecting" | "offline";
 
@@ -213,6 +246,13 @@ export interface ServerStatus {
    * server that has not connected this session.
    */
   lastSeenAt?: number;
+  /**
+   * For a server that has not connected since bot-core began connecting it
+   * (Conduit's start-up, or its pairing): when that began, ms epoch. Start-up
+   * counts as a fresh drop: the server is `reconnecting` with the same grace
+   * period, and `offline` after it reads "since Conduit started at …".
+   */
+  connectingSince?: number;
 }
 
 /**
@@ -249,7 +289,10 @@ export interface BotCoreEventMap {
    * Emitted only on a change. A drop goes `connected` → `reconnecting`; it
    * becomes `offline` only if the server is not back within the grace period, so
    * a short blip is `reconnecting` → `connected`. `reason` is the close reason
-   * of a drop.
+   * of a drop. The first connect of a session goes `offline` → `reconnecting`
+   * (with `connectingSince`) and on to `connected`, or to `offline` (still with
+   * `connectingSince`) if the grace period passes first; so a start-up that
+   * connects in time writes no "online" line.
    */
   serverStatusChanged: [
     ServerStatus & {
@@ -286,6 +329,37 @@ export interface BotCoreEventMap {
    * `resumedAt` is bot-core's clock at the wake. Both ms epoch.
    */
   systemResumed: [{ suspendedAt?: number; resumedAt: number }];
+  /**
+   * The push listener's health changed (see {@link BotCore.getPushHealth}):
+   * the new health, and the level it had before. The one source of push status
+   * for the tray, the panels and the log.
+   */
+  pushHealthChanged: [PushHealth & { previous: PushHealthLevel }];
+  /**
+   * Rejected push credentials were replaced by a new device registration, and
+   * the listener restarted on it. `rejectedSince` is when the rejection began
+   * (ms epoch): pairing requests sent to the old device since then were lost.
+   */
+  pushRecovered: [{ rejectedSince: number }];
+  /**
+   * A `#conduit-log` push notice is due (see {@link BotCore.getDuePushNotice}).
+   * The adapter posts it and, only once the post succeeded, calls
+   * {@link BotCore.recordPushNoticePosted}. Emitted when a new notice falls
+   * due; one not recorded stays due, for the adapter's next ready hook.
+   */
+  pushNoticeDue: [PushNotice];
+}
+
+/** Options for {@link BotCore.recoverPush}. */
+export interface PushRecoveryOptions {
+  /**
+   * Opens the Steam sign-in (the host's window) and returns the captured token
+   * and, when the redirect carried it, which account signed in (SteamID64).
+   * Used when Facepunch refuses the stored Steam token (or it is known to be
+   * bad): the token goes straight to the Companion registration of the new
+   * device, after the account is checked against the paired servers.
+   */
+  onSteamLogin?: () => Promise<{ token: string; steamId?: string }>;
 }
 
 /** What a credential write changed; see `BotCoreEventMap.credentialsChanged`. */
@@ -417,10 +491,41 @@ const defaultClientFactory: ClientFactory = (opts) => new RustPlusClient(opts);
 type PushListenerOwner = "runtime" | "wizard";
 
 /** The jobs that write the stored credentials, for the log. */
-type CredentialJob = "refresh" | "renew" | "register" | "discordBotToken";
+type CredentialJob = "refresh" | "renew" | "register" | "discordBotToken" | "recover";
+
+/**
+ * Where automatic push recovery stands:
+ * - `idle`: push is not rejected (or not armed).
+ * - `dwell`: rejected; waiting out {@link PUSH_RECOVERY_DWELL_MS}, or waiting
+ *   for another credential job or for the runtime to own the listener.
+ * - `running`: a re-registration is in flight.
+ * - `needsAction`: rejected, and someone must act (`cause`).
+ */
+type RecoveryPhase =
+  | { phase: "idle" }
+  | { phase: "dwell" }
+  | { phase: "running" }
+  | {
+      phase: "needsAction";
+      cause: PushActionCause;
+      /** For `steam`: the expiry of the Steam token judged bad, to match its renewal notice. */
+      steamExpiresAt?: string;
+    };
+
+/** A new push device a recovery prepared, held in memory until it is saved. */
+interface RecoveryCandidate {
+  device: DeviceCandidate;
+  /** Google accepted its login (`testDevice`): a later run goes straight to Facepunch. */
+  tested: boolean;
+}
 
 /** The outcome of one credential write. */
 interface CredentialWrite extends CredentialsChange {
+  /**
+   * The push device identity (`androidId`, `securityToken`) changed: the
+   * listener restarts on a new device, and the handled push ids are cleared.
+   */
+  identityChanged: boolean;
   /** The game servers must reconnect to pick up the adopted Steam token. */
   reconnect: boolean;
   /** The fcm credentials as written. */
@@ -531,6 +636,65 @@ export class BotCore extends EventEmitter {
   private pushListenerArming: Promise<void> | undefined;
   /** The stop in flight; an arm that arrives meanwhile waits for it. */
   private pushListenerStopping: Promise<void> | undefined;
+
+  // Push health (see getPushHealth). Every field below describes the listener
+  // bot-core holds armed; closing it resets them.
+
+  /** The push health last reported; `pushHealthChanged` fires when it changes. */
+  private pushHealth: PushHealth = { level: "stopped" };
+  /** The latest status of the listener's current connection, as fcm reported it. */
+  private pushStatus: PushStatus | undefined;
+  /**
+   * Statuses of this generation or older are ignored: they belong to a
+   * connection on a device the listener no longer uses (or, after a re-open on
+   * a new device failed, to the old device's connection fcm keeps running).
+   */
+  private ignorePushGenerationsUpTo = Number.NEGATIVE_INFINITY;
+  /** The newest generation any status has carried. */
+  private pushGenerationSeen = Number.NEGATIVE_INFINITY;
+  /** When the connection was last lost (the drop detected), or the listener (re)opened. */
+  private pushDropAt: number | undefined;
+  /** The grace period since {@link pushDropAt} has run out. */
+  private pushGraceOver = false;
+  private pushGraceTimer: unknown;
+  /** The current login has held for {@link PUSH_HELD_MS}. */
+  private pushHeld = false;
+  private pushHeldTimer: unknown;
+  /** When the current `listening` began. */
+  private pushListeningAt: number | undefined;
+  /** When the current rejection began (mirrors `pushRecovery.rejectedSince`). */
+  private pushRejectedSince: number | undefined;
+
+  // Automatic push recovery (D4c): re-register the device when Google rejects it.
+
+  private recovery: RecoveryPhase = { phase: "idle" };
+  /** The new device a failed run left in memory, reused by the next run; never persisted. */
+  private recoveryCandidate: RecoveryCandidate | undefined;
+  /** The run in flight, shared by a manual call meanwhile. */
+  private recoveryRun: Promise<void> | undefined;
+  /** Bumped when the listener closes: a run in flight stops at its next step. */
+  private recoveryEpoch = 0;
+  /**
+   * An automatic run was due but held back by another credential job or a
+   * listener the wizard owns; it is tried again when that ends.
+   */
+  private recoveryWaiting = false;
+  private recoveryDwellTimer: unknown;
+  /** Wakes when the 24 h guard lets an automatic run try again. */
+  private recoveryRecheckTimer: unknown;
+  /** Waits inside a run (step 4 retries, write retries), resolved `false` when it stops. */
+  private readonly recoveryWaits = new Map<unknown, (completed: boolean) => void>();
+
+  // #conduit-log push notices (see getDuePushNotice).
+
+  /** A recovery's "re-registered" line, due until the adapter records it posted. */
+  private pendingRecovered: { rejectedSince: number } | undefined;
+  /** When the last `offline` notice was posted, for the 15-minute limit. */
+  private lastOfflineNoticeAt: number | undefined;
+  /** Wakes when the 15-minute limit lets a held-back `offline` notice go out. */
+  private pushNoticeTimer: unknown;
+  /** The notice last announced with `pushNoticeDue`, so each is announced once. */
+  private lastDueNoticeKey: string | undefined;
 
   /**
    * Tail of the credential queue. bot-core is the only writer of the stored
@@ -643,6 +807,12 @@ export class BotCore extends EventEmitter {
     this.companionAuthToken = undefined;
     this.authTokenRejected = false;
     this.lastRenewalNotice = undefined;
+    // The recovery's memory belongs to the wiped state too.
+    this.recoveryCandidate = undefined;
+    this.pendingRecovered = undefined;
+    this.pushRejectedSince = undefined;
+    this.lastOfflineNoticeAt = undefined;
+    this.lastDueNoticeKey = undefined;
     this.log.info({}, "bot-core: state reset");
   }
 
@@ -671,10 +841,12 @@ export class BotCore extends EventEmitter {
       if (by === "runtime" && owned.by === "wizard") {
         owned.by = "runtime";
         this.log.info({}, "push listener: the runtime takes over the one the wizard armed");
+        // An automatic recovery held back while the wizard owned it may run now.
+        if (this.recoveryWaiting) void this.tryAutoRecovery("the runtime took over the listener");
       }
       if (owned.open) return;
       // Its re-open on a new device failed: it is still armed, so open it again.
-      return this.inPushListenerSlot(() => this.reopenPushListener(owned, true));
+      return this.inPushListenerSlot(() => this.reopenPushListener(owned, true, true));
     }
     return this.inPushListenerSlot(() => this.openPushListener(by));
   }
@@ -696,23 +868,33 @@ export class BotCore extends EventEmitter {
   private async openPushListener(by: PushListenerOwner): Promise<void> {
     const credentials = await this.requireFcmCredentials();
     const persistentIds = await this.store.getPersistentIds();
-    await this.fcm.startListening(credentials, persistentIds);
+    this.beginPushTracking();
+    try {
+      await this.fcm.startListening(credentials, persistentIds);
+    } catch (err) {
+      // Nothing was armed: no health to track.
+      this.endPushTracking();
+      throw err;
+    }
     this.pushListener = { by, open: true };
     this.log.info({ by, persistentIds: persistentIds.length }, "push listener armed");
+    this.updatePushHealth();
   }
 
   /**
    * Re-open an armed push listener on the stored device registration, after a
    * write replaced it: the old connection belongs to a device Facepunch no
-   * longer sends to. A no-op while the listener is not armed.
+   * longer sends to. A no-op while the listener is not armed. `newDevice`: the
+   * device identity changed, so fcm opens a new connection (a new generation)
+   * and the health starts over on it.
    */
-  private async restartPushListener(): Promise<void> {
+  private async restartPushListener(newDevice: boolean): Promise<void> {
     for (let busy = this.pushListenerBusy(); busy; busy = this.pushListenerBusy()) {
       await busy.catch(() => {});
     }
     const owned = this.pushListener;
     if (!owned) return;
-    await this.inPushListenerSlot(() => this.reopenPushListener(owned, false));
+    await this.inPushListenerSlot(() => this.reopenPushListener(owned, false, newDevice));
   }
 
   /**
@@ -724,12 +906,19 @@ export class BotCore extends EventEmitter {
   private async reopenPushListener(
     owned: { by: PushListenerOwner; open: boolean },
     rethrow: boolean,
+    newDevice: boolean,
   ): Promise<void> {
     try {
       const credentials = await this.requireFcmCredentials();
-      await this.fcm.startListening(credentials, await this.store.getPersistentIds());
+      const persistentIds = await this.store.getPersistentIds();
+      // Before the start, which bumps fcm's generation: every status from the
+      // connection being replaced is ignored from here on. A start on the same
+      // device keeps its connection (and generation), so nothing starts over.
+      if (newDevice) this.beginPushTracking();
+      await this.fcm.startListening(credentials, persistentIds);
       owned.open = true;
       this.log.info({ by: owned.by }, "push listener re-opened on the stored device");
+      this.updatePushHealth();
     } catch (err) {
       // Nothing is open on the stored device, and whatever was running still
       // is: fcm rejects only device ids it cannot use, and checks them before
@@ -737,11 +926,15 @@ export class BotCore extends EventEmitter {
       // all). So after a failed re-open on a new device the old device's
       // connection is still up, until the next arm gets through (fcm replaces
       // it then) or a stop closes it.
+      // fcm's status then still describes that old connection, so the health
+      // must not read it: the listener counts as stopped until a re-open gets
+      // through (its statuses are ignored, see beginPushTracking).
       owned.open = false;
       this.log.error(
         { err, by: owned.by },
         "push listener re-open failed; the next arm opens it again",
       );
+      this.updatePushHealth();
       if (rethrow) throw err;
     }
   }
@@ -761,12 +954,922 @@ export class BotCore extends EventEmitter {
     // Disarmed before the connection closes, so nothing reads as armed meanwhile.
     const owned = this.pushListener;
     this.pushListener = undefined;
+    this.endPushTracking();
     try {
       await this.fcm.stopListening();
     } catch (err) {
       this.log.warn({ err }, "fcm.stopListening failed");
     }
     if (owned) this.log.info({ by: owned.by }, "push listener stopped");
+  }
+
+  // ── push health (bot-core holds the one copy) ───────────────────────────────
+  //
+  // bot-core follows fcm's `pushStatusChanged` and turns it into one
+  // PushHealth that the tray, the panels and the log all read. A connection
+  // lost (or a listener just opened) is `connecting` for a 60 s grace, then red
+  // by its last failure; a login counts as `listening` only once it has held
+  // 10 s, and until then the level before it stands, so a login that drops at
+  // once never turns the row green or restarts the grace. Three credential
+  // rejections in a row start the automatic recovery (see recoverPush).
+
+  /**
+   * The push listener's health (see {@link PushHealthLevel}). `stopped` until
+   * the listener is armed, and after a stop or reset. Changes are announced by
+   * `pushHealthChanged`.
+   */
+  getPushHealth(): PushHealth {
+    return copyPushHealth(this.pushHealth);
+  }
+
+  /**
+   * A listener is being opened, or re-opened on a new device: the health starts
+   * over on its connection. Every status of an earlier generation is ignored
+   * from here on, `connecting` since now, and a rejection of the old device is
+   * over (a recovery in flight is not touched: it is the one re-opening).
+   */
+  private beginPushTracking(): void {
+    this.ignorePushGenerationsUpTo = this.pushGenerationSeen;
+    this.pushStatus = undefined;
+    this.clearPushTimer("held");
+    this.pushHeld = false;
+    this.pushListeningAt = undefined;
+    // A recovery re-opening on its new device keeps the rejection's start
+    // until it finishes, so its row does not jump meanwhile.
+    if (this.recovery.phase !== "running") this.pushRejectedSince = undefined;
+    this.endRejection("a new push connection is being opened");
+    this.pushDropAt = this.now();
+    this.restartPushGrace();
+    this.updatePushHealth();
+  }
+
+  /** The listener was closed (stop, reset) or never armed: nothing is tracked. */
+  private endPushTracking(): void {
+    this.ignorePushGenerationsUpTo = this.pushGenerationSeen;
+    this.pushStatus = undefined;
+    this.clearPushTimer("held");
+    this.clearPushTimer("grace");
+    this.pushHeld = false;
+    this.pushGraceOver = false;
+    this.pushDropAt = undefined;
+    this.pushListeningAt = undefined;
+    this.cancelRecovery();
+    this.updatePushHealth();
+  }
+
+  private onPushStatus(status: PushStatus): void {
+    this.pushGenerationSeen = Math.max(this.pushGenerationSeen, status.generation);
+    if (status.generation <= this.ignorePushGenerationsUpTo) {
+      this.log.debug(
+        { generation: status.generation, state: status.state },
+        "push status from a replaced connection ignored",
+      );
+      return;
+    }
+    const previous = this.pushStatus;
+    this.pushStatus = status;
+    if (status.state === "connected") {
+      const sameLogin =
+        previous?.state === "connected" &&
+        previous.generation === status.generation &&
+        previous.connectedAt === status.connectedAt;
+      if (!sameLogin) this.onPushLogin(status);
+    } else {
+      this.clearPushTimer("held");
+      if (previous?.state === "connected" && this.pushHeld) this.onPushDropped(status);
+      this.pushHeld = false;
+      if (
+        status.state === "connecting" &&
+        status.consecutiveRejections >= PUSH_REJECTIONS_FOR_RECOVERY
+      ) {
+        this.onPushRejected(status);
+      }
+    }
+    this.updatePushHealth();
+  }
+
+  /**
+   * A login: Google accepts the device, so a rejection is over. It counts as
+   * `listening` once it has held {@link PUSH_HELD_MS} from `connectedAt` (fcm
+   * reports nothing at that mark for a clean login, so bot-core times it).
+   */
+  private onPushLogin(status: PushStatus): void {
+    this.clearPushTimer("held");
+    this.pushHeld = false;
+    const { generation } = status;
+    const connectedAt = status.connectedAt ?? this.now();
+    const waitMs = Math.max(0, connectedAt + PUSH_HELD_MS - this.now());
+    this.pushHeldTimer = this.timers.setTimer(() => {
+      this.pushHeldTimer = undefined;
+      this.onPushLoginHeld(generation, connectedAt);
+    }, waitMs);
+    this.endRejection("Google accepted the push login");
+  }
+
+  private onPushLoginHeld(generation: number, connectedAt: number): void {
+    const status = this.pushStatus;
+    if (
+      status?.state !== "connected" ||
+      status.generation !== generation ||
+      status.connectedAt !== connectedAt
+    ) {
+      return;
+    }
+    this.pushHeld = true;
+    this.pushListeningAt = this.now();
+    this.pushDropAt = undefined;
+    this.clearPushTimer("grace");
+    this.pushGraceOver = false;
+    this.pushRejectedSince = undefined;
+    if (this.store.getConfig().pushRecovery?.rejectedSince !== undefined) {
+      void this.persistPushRecovery((r) => {
+        delete r.rejectedSince;
+      }).catch((err: unknown) => {
+        this.log.warn({ err }, "push recovery: clearing the rejection time failed");
+      });
+    }
+    this.updatePushHealth();
+  }
+
+  /** A login that had held ended: a fresh drop, detected now. */
+  private onPushDropped(status: PushStatus): void {
+    this.pushDropAt = this.now();
+    this.pushListeningAt = undefined;
+    this.log.info({ lastFailure: status.lastFailure }, "push connection lost");
+    this.restartPushGrace();
+  }
+
+  /** (Re)start the push grace period from now. */
+  private restartPushGrace(): void {
+    this.clearPushTimer("grace");
+    this.pushGraceOver = false;
+    const armedAt = this.now();
+    this.pushGraceTimer = this.timers.setTimer(() => {
+      this.pushGraceTimer = undefined;
+      this.onPushGraceElapsed(armedAt);
+    }, PUSH_OFFLINE_GRACE_MS);
+  }
+
+  /** As for a server's grace (onGraceElapsed): a grace slept through starts again. */
+  private onPushGraceElapsed(armedAt: number): void {
+    const elapsedMs = this.now() - armedAt;
+    if (elapsedMs > PUSH_OFFLINE_GRACE_MS + GRACE_SLEEP_SLACK_MS) {
+      this.log.info({ elapsedMs }, "push grace period slept through: restarting it from now");
+      this.restartPushGrace();
+      return;
+    }
+    this.pushGraceOver = true;
+    this.updatePushHealth();
+  }
+
+  private clearPushTimer(which: "grace" | "held"): void {
+    const handle = which === "grace" ? this.pushGraceTimer : this.pushHeldTimer;
+    if (handle === undefined) return;
+    this.timers.clearTimer(handle);
+    if (which === "grace") this.pushGraceTimer = undefined;
+    else this.pushHeldTimer = undefined;
+  }
+
+  /** The health the current state calls for; see {@link PushHealthLevel}. */
+  private computePushHealth(): PushHealth {
+    const owned = this.pushListener;
+    // Not armed, or armed but not open on the stored device (a re-open on a
+    // new device failed): nothing listens for that device, whatever fcm says
+    // about the old one, and nothing retries until the next arm.
+    if (!owned?.open) return { level: "stopped" };
+    const rejectedSince = this.pushRejectedSince ?? this.pushDropAt;
+    switch (this.recovery.phase) {
+      case "needsAction":
+        return withSince(
+          { level: "rejected", needsAction: { cause: this.recovery.cause } },
+          rejectedSince,
+        );
+      case "dwell":
+      case "running":
+        return withSince({ level: "recovering" }, rejectedSince);
+      case "idle":
+        break;
+    }
+    const status = this.pushStatus;
+    if (status?.state === "connected") {
+      if (this.pushHeld) return { level: "listening" };
+      // A login not yet held: the level before it stands, with its since.
+      return this.pushHealth.level === "stopped"
+        ? withSince({ level: "connecting" }, this.pushDropAt)
+        : copyPushHealth(this.pushHealth);
+    }
+    if (!this.pushGraceOver) return withSince({ level: "connecting" }, this.pushDropAt);
+    // Google answered but not usefully (`refused`), or rejected the device
+    // fewer than three times in a row: "Google not responding". No failure
+    // recorded yet (the first attempt still running) reads as unreachable.
+    const level =
+      status?.lastFailure === "refused" || status?.lastFailure === "credentials"
+        ? "googleErrors"
+        : "unreachable";
+    return withSince({ level }, this.pushDropAt);
+  }
+
+  /** Recompute the health; announce it if it changed, then the notice it makes due. */
+  private updatePushHealth(): void {
+    const next = this.computePushHealth();
+    const previous = this.pushHealth;
+    if (!samePushHealth(previous, next)) {
+      this.pushHealth = next;
+      const red = next.level !== "listening" && next.level !== "connecting";
+      this.log[red ? "warn" : "info"](
+        {
+          level: next.level,
+          previous: previous.level,
+          since: next.since,
+          cause: next.needsAction?.cause,
+          lastFailure: this.pushStatus?.lastFailure,
+        },
+        "push health changed",
+      );
+      try {
+        this.emitEvent("pushHealthChanged", { ...copyPushHealth(next), previous: previous.level });
+      } catch (err) {
+        this.log.warn({ err }, "a pushHealthChanged listener threw");
+      }
+    }
+    this.updateDueNotice();
+  }
+
+  // ── automatic push recovery (D4c) ──────────────────────────────────────────
+  //
+  // Google rejecting the device's credentials is fixed only by a new device
+  // registration (a Steam renewal keeps the device). After three rejections in
+  // a row and a 10-minute dwell with no successful login, bot-core registers a
+  // new device: it persists the attempt time first, prepares the device with
+  // Google and Expo, checks Google accepts its login, registers it with
+  // Facepunch using the stored Steam token, saves the new bundle in one write
+  // through the credential queue, and restarts the listener on it. Nothing is
+  // persisted or sent to Facepunch before the device has passed its login test.
+
+  /**
+   * Re-register rejected push credentials now: the manual path (the tray's "Try
+   * again now", or "Sign in with Steam again" while push is rejected). Runs the
+   * same flow as the automatic one, without its dwell or 24 h guard, reusing a
+   * new device a failed run left in memory. When Facepunch refuses the stored
+   * Steam token (or it is known to be bad) and `opts.onSteamLogin` is given,
+   * it signs in with Steam (checking the account against the paired servers)
+   * and registers with that token. A run already in flight is joined.
+   *
+   * Resolves once the new device is saved and the listener restarted on it
+   * (`pushRecovered`). Rejects with a {@link PushRecoveryError} whose `failure`
+   * says what would fix it, with whatever `onSteamLogin` threw (unchanged), or
+   * with a `StateError` when the listener is not running or not rejected.
+   */
+  recoverPush(opts: PushRecoveryOptions = {}): Promise<void> {
+    if (this.recoveryRun) {
+      this.log.info({}, "push recovery: joining the run in flight");
+      return this.recoveryRun;
+    }
+    if (!this.pushListener?.open) {
+      return Promise.reject(
+        new StateError("The push listener is not running, so there is nothing to recover"),
+      );
+    }
+    if (this.recovery.phase === "idle" && !this.stillRejected()) {
+      return Promise.reject(
+        new StateError("Google has not rejected the push credentials; nothing to recover"),
+      );
+    }
+    this.log.info(
+      { reuse: this.recoveryCandidate !== undefined, steamLogin: Boolean(opts.onSteamLogin) },
+      "push recovery: re-registering now, as asked",
+    );
+    return this.startRecovery({ automatic: false, onSteamLogin: opts.onSteamLogin });
+  }
+
+  /** The current connection is not up and Google rejected the device three times in a row. */
+  private stillRejected(): boolean {
+    const status = this.pushStatus;
+    return (
+      status !== undefined &&
+      status.state === "connecting" &&
+      status.consecutiveRejections >= PUSH_REJECTIONS_FOR_RECOVERY
+    );
+  }
+
+  /** Three rejections in a row: start the dwell, unless the recovery already runs its course. */
+  private onPushRejected(status: PushStatus): void {
+    if (!this.pushListener?.open) return;
+    if (this.pushRejectedSince === undefined) {
+      // A rejection that outlived a restart keeps its start, so its notice is
+      // not posted again.
+      const persisted = this.store.getConfig().pushRecovery?.rejectedSince;
+      const since = persisted ?? this.pushDropAt ?? this.now();
+      this.pushRejectedSince = since;
+      if (persisted === undefined) {
+        void this.persistPushRecovery((r) => {
+          r.rejectedSince = since;
+        }).catch((err: unknown) => {
+          this.log.warn({ err }, "push recovery: saving the rejection time failed");
+        });
+      }
+    }
+    if (this.recovery.phase !== "idle") return;
+    this.recovery = { phase: "dwell" };
+    this.log.warn(
+      { rejections: status.consecutiveRejections, dwellMs: PUSH_RECOVERY_DWELL_MS },
+      "push credentials rejected by Google; re-registering if still rejected after the dwell",
+    );
+    // The dwell: a new device only if Google still rejects this one after ten
+    // minutes with no successful login. A swap cannot be undone and loses the
+    // pushes Google still holds for the old device, so a short fault at Google
+    // must not cost them.
+    this.recoveryDwellTimer = this.timers.setTimer(() => {
+      this.recoveryDwellTimer = undefined;
+      void this.tryAutoRecovery("the dwell ended");
+    }, PUSH_RECOVERY_DWELL_MS);
+  }
+
+  /** A login, or a new connection: whatever the rejection had started is over. */
+  private endRejection(why: string): void {
+    const { phase } = this.recovery;
+    if (phase !== "dwell" && phase !== "needsAction") return;
+    this.clearRecoveryTimer("dwell");
+    this.clearRecoveryTimer("recheck");
+    this.recoveryWaiting = false;
+    this.recovery = { phase: "idle" };
+    this.log.info({ was: phase, why }, "push rejection over");
+  }
+
+  /**
+   * Run the automatic recovery if every guard allows it: the dwell has passed
+   * and push is still rejected; the runtime owns the listener (the wizard
+   * registers a device of its own); no other credential job is running (the
+   * wizard's Steam step is one); the Steam token is not known to be bad (then
+   * it needs a Steam sign-in); and no automatic attempt in the last 24 h.
+   * Never throws: a failure lands in the health.
+   */
+  private async tryAutoRecovery(trigger: string): Promise<void> {
+    const { phase } = this.recovery;
+    if (phase !== "dwell" && phase !== "needsAction") return;
+    if (this.recoveryDwellTimer !== undefined) return;
+    const owned = this.pushListener;
+    if (!owned?.open) return;
+    if (!this.stillRejected()) {
+      this.endRejection("push is no longer rejected");
+      this.updatePushHealth();
+      return;
+    }
+    if (owned.by !== "runtime") {
+      this.holdRecovery("the setup wizard owns the push listener", trigger);
+      return;
+    }
+    if (this.credentialJobs > 0) {
+      this.holdRecovery("another credential job is running", trigger);
+      return;
+    }
+    this.recoveryWaiting = false;
+    const epoch = this.recoveryEpoch;
+    let stored: StoredCredentials | undefined;
+    try {
+      stored = await this.store.getCredentials();
+    } catch (err) {
+      this.log.warn({ err }, "push recovery: reading the stored credentials failed");
+      return;
+    }
+    // Checked again after the read: a stop, a login, a run or a job may have
+    // come meanwhile.
+    if (epoch !== this.recoveryEpoch || !stored) return;
+    if (this.recovery.phase !== "dwell" && this.recovery.phase !== "needsAction") return;
+    if (!this.stillRejected()) return;
+    if (this.credentialJobs > 0) {
+      this.holdRecovery("another credential job is running", trigger);
+      return;
+    }
+    if (this.steamTokenKnownBad(stored)) {
+      this.needsPushAction("steam", "the Steam token is refused or expired", {
+        steamExpiresAt: stored.steamTokenExpiresAt,
+      });
+      return;
+    }
+    const last = this.store.getConfig().pushRecovery?.lastAutoAttemptAt;
+    // The 24 h guard: at most one automatic swap a day, counted across
+    // restarts. A swap cannot be undone and loses the pushes Google still holds
+    // for the old device; a crash loop, or a new device rejected too, must not
+    // repeat it every boot or every dwell.
+    if (last !== undefined && this.now() - last < PUSH_AUTO_RECOVERY_INTERVAL_MS) {
+      this.needsPushAction("google", "an automatic re-registration ran in the last 24 h");
+      return;
+    }
+    this.log.info({ trigger }, "push recovery: starting an automatic re-registration");
+    this.startRecovery({ automatic: true }).catch(() => {
+      // Logged and reported through the health by the run itself.
+    });
+  }
+
+  /** An automatic run is due but must wait for `why` to end; it is tried again then. */
+  private holdRecovery(why: string, trigger: string): void {
+    if (!this.recoveryWaiting) this.log.info({ why, trigger }, "push recovery: waiting");
+    this.recoveryWaiting = true;
+  }
+
+  /** Push is rejected and someone must act (`cause`); the automatic path looks again later. */
+  private needsPushAction(
+    cause: PushActionCause,
+    why: string,
+    extra: { steamExpiresAt?: string } = {},
+  ): void {
+    this.recovery = { phase: "needsAction", cause, ...extra };
+    this.log.warn({ cause, why }, "push recovery: needs action");
+    if (cause !== "steam") this.armRecoveryRecheck();
+    else this.clearRecoveryTimer("recheck");
+    this.updatePushHealth();
+  }
+
+  /**
+   * Wake when the 24 h guard next allows an automatic run. A Steam cause waits
+   * for a new Steam token instead (see afterCredentialWrite).
+   */
+  private armRecoveryRecheck(): void {
+    this.clearRecoveryTimer("recheck");
+    const now = this.now();
+    const last = this.store.getConfig().pushRecovery?.lastAutoAttemptAt;
+    const at =
+      last !== undefined && last + PUSH_AUTO_RECOVERY_INTERVAL_MS > now
+        ? last + PUSH_AUTO_RECOVERY_INTERVAL_MS
+        : now + PUSH_AUTO_RECOVERY_INTERVAL_MS;
+    this.recoveryRecheckTimer = this.timers.setTimer(() => {
+      this.recoveryRecheckTimer = undefined;
+      void this.tryAutoRecovery("the daily retry came round");
+    }, at - now);
+  }
+
+  private clearRecoveryTimer(which: "dwell" | "recheck"): void {
+    const handle = which === "dwell" ? this.recoveryDwellTimer : this.recoveryRecheckTimer;
+    if (handle === undefined) return;
+    this.timers.clearTimer(handle);
+    if (which === "dwell") this.recoveryDwellTimer = undefined;
+    else this.recoveryRecheckTimer = undefined;
+  }
+
+  /** The listener closed: stop a run in flight at its next step, and every timer. */
+  private cancelRecovery(): void {
+    this.recoveryEpoch += 1;
+    this.clearRecoveryTimer("dwell");
+    this.clearRecoveryTimer("recheck");
+    for (const [handle, resolve] of this.recoveryWaits) {
+      this.timers.clearTimer(handle);
+      resolve(false);
+    }
+    this.recoveryWaits.clear();
+    this.recoveryWaiting = false;
+    this.recovery = { phase: "idle" };
+  }
+
+  /** The companion socket refused the Steam token, or it has expired. */
+  private steamTokenKnownBad(stored: StoredCredentials): boolean {
+    if (this.authTokenRejected) return true;
+    const expiry = Date.parse(stored.steamTokenExpiresAt);
+    return Number.isNaN(expiry) || expiry <= this.now();
+  }
+
+  private startRecovery(opts: { automatic: boolean } & PushRecoveryOptions): Promise<void> {
+    this.clearRecoveryTimer("dwell");
+    this.clearRecoveryTimer("recheck");
+    this.recoveryWaiting = false;
+    this.recovery = { phase: "running" };
+    this.updatePushHealth();
+    const run = this.runCredentialJob("recover", (resetEpoch) => this.recover(resetEpoch, opts));
+    const tracked = run.finally(() => {
+      if (this.recoveryRun === tracked) this.recoveryRun = undefined;
+    });
+    this.recoveryRun = tracked;
+    return tracked;
+  }
+
+  /** One recovery run; any failure leaves the health at "needs action". */
+  private async recover(
+    resetEpoch: number,
+    opts: { automatic: boolean } & PushRecoveryOptions,
+  ): Promise<void> {
+    const epoch = this.recoveryEpoch;
+    const abandoned = (): boolean => epoch !== this.recoveryEpoch;
+    try {
+      await this.recoverSteps(resetEpoch, opts, abandoned);
+    } catch (err) {
+      if (!abandoned() && this.recovery.phase === "running") {
+        // A failure with no cause of its own (a store error, say): ask for
+        // the daily retry rather than leave the row amber.
+        this.log.warn({ err }, "push recovery failed");
+        this.needsPushAction("google", "the recovery failed unexpectedly");
+      }
+      throw err;
+    }
+  }
+
+  private async recoverSteps(
+    resetEpoch: number,
+    opts: { automatic: boolean } & PushRecoveryOptions,
+    abandoned: () => boolean,
+  ): Promise<void> {
+    // 1. The attempt time, before any network call: a crash loop under
+    // start-on-login must not create a device per boot.
+    if (opts.automatic) {
+      try {
+        await this.persistPushRecovery((r) => {
+          r.lastAutoAttemptAt = this.now();
+        });
+      } catch (err) {
+        this.failRecovery(
+          "google",
+          "the attempt time could not be saved, so no device was registered",
+          err,
+        );
+      }
+      if (abandoned()) throw recoveryStopped();
+    }
+
+    // 2. A new device with Google and Expo, unless a failed run left one.
+    let candidate = this.recoveryCandidate;
+    if (candidate) {
+      this.log.info(
+        { tested: candidate.tested },
+        "push recovery: reusing the device prepared before",
+      );
+    } else {
+      let device: DeviceCandidate;
+      try {
+        device = await this.fcm.prepareDevice();
+      } catch (err) {
+        if (abandoned()) throw recoveryStopped();
+        this.failRecovery("google", "Google refused a new push registration", err);
+      }
+      if (abandoned()) throw recoveryStopped();
+      candidate = { device, tested: false };
+      this.recoveryCandidate = candidate;
+    }
+
+    // 3. Google must accept the new device's login before anything is sent to
+    // Facepunch or saved.
+    if (!candidate.tested) {
+      try {
+        await this.fcm.testDevice(candidate.device);
+      } catch (err) {
+        if (abandoned()) throw recoveryStopped();
+        if (err instanceof FcmConnectionError && err.failure === "credentials") {
+          // Rejected too: a protocol change or a bug of ours. Nothing is kept.
+          this.recoveryCandidate = undefined;
+          this.failRecovery(
+            "ourBug",
+            "Google rejected the new push device too; nothing was sent to Facepunch",
+            err,
+          );
+        }
+        this.failRecovery(
+          "google",
+          "the new push device's login could not be checked; nothing was sent to Facepunch",
+          err,
+        );
+      }
+      if (abandoned()) throw recoveryStopped();
+      candidate.tested = true;
+    }
+
+    // 4. Facepunch, with the stored Steam token (or a fresh sign-in).
+    const fresh = await this.registerRecoveredDevice(candidate.device, opts, abandoned);
+    if (abandoned()) throw recoveryStopped();
+
+    // 5. One write of the new bundle, then the listener on it.
+    const write = await this.saveRecoveredDevice(fresh, resetEpoch, abandoned);
+    this.recoveryCandidate = undefined;
+    const rejectedSince =
+      this.pushRejectedSince ??
+      this.store.getConfig().pushRecovery?.rejectedSince ??
+      this.pushDropAt ??
+      this.now();
+    // Restarts the listener on the new device (its old generation's status is
+    // ignored from then on) and reconnects the servers with the new Steam token.
+    await this.afterCredentialWrite(write);
+    if (abandoned()) return;
+    this.recovery = { phase: "idle" };
+    this.pushRejectedSince = undefined;
+    this.pendingRecovered = { rejectedSince };
+    try {
+      await this.persistPushRecovery((r) => {
+        delete r.rejectedSince;
+      });
+    } catch (err) {
+      this.log.warn({ err }, "push recovery: clearing the rejection time failed");
+    }
+    this.log.info({ rejectedSince }, "push recovery: re-registered; listening on the new device");
+    try {
+      this.emitEvent("pushRecovered", { rejectedSince });
+    } catch (err) {
+      this.log.warn({ err }, "a pushRecovered listener threw");
+    }
+    this.updatePushHealth();
+  }
+
+  /**
+   * Step 4: register the new device with Facepunch. The stored Steam token
+   * first, unless it is known to be bad; a refusal then signs in with Steam
+   * when the caller can (`onSteamLogin`), once. An automatic run retries a
+   * registration that got no answer on the same device for about 15 minutes.
+   */
+  private async registerRecoveredDevice(
+    device: DeviceCandidate,
+    opts: { automatic: boolean } & PushRecoveryOptions,
+    abandoned: () => boolean,
+  ): Promise<FcmCredentials> {
+    const stored = await this.requireStoredCredentials();
+    const steamExpiresAt = stored.steamTokenExpiresAt;
+    let token = stored.fcm.steamAuthToken;
+    let signedIn = false;
+    if (this.steamTokenKnownBad(stored)) {
+      if (!opts.onSteamLogin) {
+        this.failRecovery("steam", "the stored Steam token is refused or expired", undefined, {
+          steamExpiresAt,
+        });
+      }
+      token = await this.recoverySteamSignIn(opts.onSteamLogin, abandoned, steamExpiresAt);
+      signedIn = true;
+    }
+    for (;;) {
+      try {
+        return await this.completeRecoveredRegistration(device, token, opts.automatic, abandoned);
+      } catch (err) {
+        if (abandoned()) throw recoveryStopped();
+        if (err instanceof FcmAuthError) {
+          if (opts.onSteamLogin && !signedIn) {
+            token = await this.recoverySteamSignIn(opts.onSteamLogin, abandoned, steamExpiresAt);
+            signedIn = true;
+            continue;
+          }
+          this.failRecovery("steam", "Facepunch refused the Steam token", err, {
+            steamExpiresAt,
+          });
+        }
+        this.failRecovery(
+          "google",
+          "Facepunch could not be reached to register the new push device",
+          err,
+        );
+      }
+    }
+  }
+
+  /** The Companion registration, retried (automatic runs only) while it gets no answer. */
+  private async completeRecoveredRegistration(
+    device: DeviceCandidate,
+    token: string,
+    automatic: boolean,
+    abandoned: () => boolean,
+  ): Promise<FcmCredentials> {
+    const delays = automatic ? PUSH_RECOVERY_REGISTER_RETRY_MS : [];
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await this.fcm.completeRegistration(device, token);
+      } catch (err) {
+        const delayMs = delays[attempt];
+        if (err instanceof FcmAuthError || delayMs === undefined || abandoned()) throw err;
+        this.log.info(
+          { attempt: attempt + 1, delayMs, error: (err as Error).name },
+          "push recovery: the Facepunch registration got no answer; retrying on the same device",
+        );
+        if (!(await this.recoveryWait(delayMs))) throw recoveryStopped();
+      }
+    }
+  }
+
+  /** The Steam sign-in of a manual run, with the account checked against the paired servers. */
+  private async recoverySteamSignIn(
+    onSteamLogin: PushRecoveryOptions["onSteamLogin"],
+    abandoned: () => boolean,
+    steamExpiresAt: string,
+  ): Promise<string> {
+    if (!onSteamLogin) throw new StateError("No Steam sign-in was offered");
+    this.log.info({}, "push recovery: signing in with Steam");
+    let signIn: { token: string; steamId?: string };
+    try {
+      signIn = await onSteamLogin();
+    } catch (err) {
+      // Thrown as the host threw it, so it can say why (a cancel, say).
+      if (!abandoned()) {
+        this.needsPushAction("steam", "the Steam sign-in did not finish", { steamExpiresAt });
+      }
+      throw err;
+    }
+    if (abandoned()) throw recoveryStopped();
+    // The account check: a token for another account would quietly break
+    // every pairing, so it never reaches Facepunch. No servers paired: nothing
+    // to compare. No Steam id in the redirect: skipped, and logged.
+    const paired = [...new Set(this.store.listServers().map((s) => s.playerId))];
+    if (paired.length > 0) {
+      if (!signIn.steamId) {
+        this.log.warn(
+          { servers: paired.length },
+          "push recovery: account check skipped, the Steam sign-in carried no Steam id",
+        );
+      } else if (!paired.includes(signIn.steamId)) {
+        this.log.warn(
+          { servers: paired.length },
+          "push recovery: Steam sign-in refused, a different account from the paired servers'",
+        );
+        this.failRecovery(
+          "wrongAccount",
+          "The Steam sign-in was made with a different account from the one the servers are paired with",
+          undefined,
+          { steamExpiresAt },
+        );
+      } else {
+        this.log.info(
+          { servers: paired.length },
+          "push recovery: account matches the paired servers",
+        );
+      }
+    }
+    if (!signIn.token) {
+      this.failRecovery("steam", "the Steam sign-in returned no token", undefined, {
+        steamExpiresAt,
+      });
+    }
+    return signIn.token;
+  }
+
+  /**
+   * Step 5: save the new bundle in one write through the credential queue.
+   * A write that fails is retried with backoff, the bundle kept in memory; a
+   * reset (or cleared credentials) ends it, since there is nothing to save to.
+   */
+  private async saveRecoveredDevice(
+    fresh: FcmCredentials,
+    resetEpoch: number,
+    abandoned: () => boolean,
+  ): Promise<CredentialWrite> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const write = await this.writeCredentials("recover", resetEpoch, (stored) => {
+          if (!stored) {
+            throw new StateError("The stored credentials were cleared during the push recovery");
+          }
+          return { ...stored, fcm: fresh, steamTokenExpiresAt: fresh.steamTokenExpiresAt };
+        });
+        if (!write) throw new StateError("The push recovery saved nothing");
+        return write;
+      } catch (err) {
+        if (err instanceof StateError || abandoned()) throw err;
+        const delayMs = Math.min(
+          PUSH_RECOVERY_WRITE_RETRY_MAX_MS,
+          PUSH_RECOVERY_WRITE_RETRY_INITIAL_MS * 2 ** attempt,
+        );
+        this.log.warn(
+          { err, attempt: attempt + 1, delayMs },
+          "push recovery: saving the new device failed; keeping it in memory and retrying",
+        );
+        if (!(await this.recoveryWait(delayMs))) throw recoveryStopped();
+      }
+    }
+  }
+
+  /** Wait `ms` on the injected timers; `false` if the listener closed meanwhile. */
+  private recoveryWait(ms: number): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      const handle = this.timers.setTimer(() => {
+        this.recoveryWaits.delete(handle);
+        resolve(true);
+      }, ms);
+      this.recoveryWaits.set(handle, resolve);
+    });
+  }
+
+  /** Record that push needs action for `failure`, and throw the matching error. */
+  private failRecovery(
+    failure: PushRecoveryFailure,
+    message: string,
+    cause?: unknown,
+    extra: { steamExpiresAt?: string } = {},
+  ): never {
+    // A wrong account still needs a Steam sign-in (with the right one).
+    this.needsPushAction(failure === "wrongAccount" ? "steam" : failure, message, extra);
+    throw new PushRecoveryError(failure, message, { cause });
+  }
+
+  /** Read, change and save `AppConfig.pushRecovery` (absent when it holds nothing). */
+  private async persistPushRecovery(change: (record: PushRecoveryRecord) => void): Promise<void> {
+    const config = this.store.getConfig();
+    const record: PushRecoveryRecord = { ...config.pushRecovery };
+    change(record);
+    for (const key of Object.keys(record) as (keyof PushRecoveryRecord)[]) {
+      if (record[key] === undefined) delete record[key];
+    }
+    config.pushRecovery = Object.keys(record).length > 0 ? record : undefined;
+    await this.store.setConfig(config);
+  }
+
+  // ── #conduit-log push notices ──────────────────────────────────────────────
+
+  /**
+   * The `#conduit-log` push notice due now, if any (see {@link PushNotice}):
+   * an `offline` once push has been red for the grace period (at most one
+   * offline/back pair per 15 minutes), a `rejected` when someone must act, and
+   * the closing `back` or `recovered` line for an open notice, also after a
+   * restart. The adapter calls this when Discord becomes ready, and listens to
+   * `pushNoticeDue` otherwise; it records each successful post with
+   * {@link recordPushNoticePosted}, and a notice not recorded stays due.
+   */
+  getDuePushNotice(): PushNotice | undefined {
+    const record = this.store.getConfig().pushRecovery;
+    return duePushNotice({
+      health: this.pushHealth,
+      posted: record?.noticePosted,
+      recovered: this.pendingRecovered,
+      listeningAt: this.pushListeningAt,
+      offlineAllowedAt:
+        this.lastOfflineNoticeAt === undefined
+          ? undefined
+          : this.lastOfflineNoticeAt + PUSH_NOTICE_MIN_INTERVAL_MS,
+      now: this.now(),
+      steamNoticeSent: this.steamNoticeSent(),
+    });
+  }
+
+  /**
+   * The adapter posted `notice` (to `posted.channelId`): remember it, so it is
+   * not posted again and its closing line goes to the same channel, also after
+   * a restart. Call only after a successful post. Never throws: a failure to
+   * save is logged, and the notice stays due (posted again rather than lost).
+   */
+  async recordPushNoticePosted(notice: PushNotice, posted: { channelId: string }): Promise<void> {
+    try {
+      await this.persistPushRecovery((r) => {
+        switch (notice.kind) {
+          case "offline":
+          case "rejected":
+            r.noticePosted = {
+              kind: notice.kind,
+              since: notice.since,
+              cause: notice.cause,
+              channelId: posted.channelId,
+            };
+            return;
+          case "back":
+            if (r.noticePosted?.kind === "offline") delete r.noticePosted;
+            return;
+          case "recovered":
+            delete r.noticePosted;
+            return;
+        }
+      });
+      // Only once saved: a notice whose record was lost stays due, since a
+      // repeated line is better than a closing line that never comes.
+      if (notice.kind === "offline") this.lastOfflineNoticeAt = this.now();
+      if (notice.kind === "recovered") this.pendingRecovered = undefined;
+      this.log.info({ kind: notice.kind }, "push notice posted");
+    } catch (err) {
+      this.log.warn({ err, kind: notice.kind }, "saving a posted push notice failed");
+    }
+    this.updateDueNotice();
+  }
+
+  /** Whether the Steam sign-in's rejected/expired notice went out for the token push needs. */
+  private steamNoticeSent(): boolean {
+    const recovery = this.recovery;
+    if (recovery.phase !== "needsAction" || recovery.cause !== "steam") return false;
+    return [this.lastRenewalNotice, this.store.getConfig().steamRenewalReminder].some(
+      (notice) =>
+        notice !== undefined &&
+        (notice.reason === "rejected" || notice.reason === "expired") &&
+        notice.expiresAt === recovery.steamExpiresAt,
+    );
+  }
+
+  /** Announce a newly due notice once, and wake when the 15-minute limit ends. */
+  private updateDueNotice(): void {
+    const due = this.getDuePushNotice();
+    this.armPushNoticeTimer(due);
+    const key = due === undefined ? undefined : JSON.stringify(due);
+    if (key === this.lastDueNoticeKey) return;
+    this.lastDueNoticeKey = key;
+    if (!due) return;
+    this.log.info({ kind: due.kind }, "push notice due");
+    try {
+      this.emitEvent("pushNoticeDue", due);
+    } catch (err) {
+      this.log.warn({ err }, "a pushNoticeDue listener threw");
+    }
+  }
+
+  /** An `offline` notice held back by the 15-minute limit is due when it ends. */
+  private armPushNoticeTimer(due: PushNotice | undefined): void {
+    if (this.pushNoticeTimer !== undefined) {
+      this.timers.clearTimer(this.pushNoticeTimer);
+      this.pushNoticeTimer = undefined;
+    }
+    const level = this.pushHealth.level;
+    if (due !== undefined || (level !== "unreachable" && level !== "googleErrors")) return;
+    if (this.store.getConfig().pushRecovery?.noticePosted !== undefined) return;
+    if (this.lastOfflineNoticeAt === undefined) return;
+    const waitMs = this.lastOfflineNoticeAt + PUSH_NOTICE_MIN_INTERVAL_MS - this.now();
+    if (waitMs <= 0) return;
+    this.pushNoticeTimer = this.timers.setTimer(() => {
+      this.pushNoticeTimer = undefined;
+      this.updateDueNotice();
+    }, waitMs);
   }
 
   // ── wake from sleep ────────────────────────────────────────────────────────
@@ -828,6 +1931,8 @@ export class BotCore extends EventEmitter {
       if (entry.graceTimer !== undefined) this.timers.clearTimer(entry.graceTimer);
       Object.assign(entry, this.armGrace(serverId));
     }
+    // The push listener's grace too: a sleep is not an outage.
+    if (pushListener && this.pushGraceTimer !== undefined) this.restartPushGrace();
     this.emitEvent("systemResumed", {
       ...(info.suspendedAt !== undefined ? { suspendedAt: info.suspendedAt } : {}),
       resumedAt,
@@ -865,9 +1970,34 @@ export class BotCore extends EventEmitter {
   getServerStatus(serverId: string): ServerStatus {
     const entry = this.connection.get(serverId);
     if (!entry) return { status: "offline" };
-    return entry.lastSeenAt === undefined
-      ? { status: entry.status }
-      : { status: entry.status, lastSeenAt: entry.lastSeenAt };
+    const status: ServerStatus = { status: entry.status };
+    if (entry.lastSeenAt !== undefined) status.lastSeenAt = entry.lastSeenAt;
+    if (entry.connectingSince !== undefined) status.connectingSince = entry.connectingSince;
+    return status;
+  }
+
+  /**
+   * bot-core begins connecting a server it has no status for yet (at start-up,
+   * or a new pairing): that counts as a fresh drop. The server is reported
+   * `reconnecting` with the usual grace period, so one that connects within it
+   * shows no red and writes no line, and one that does not goes `offline` once,
+   * "since Conduit started" ({@link ServerStatus.connectingSince}).
+   */
+  private markConnecting(serverId: string): void {
+    if (this.connection.has(serverId)) return;
+    const connectingSince = this.now();
+    this.connection.set(serverId, {
+      status: "reconnecting",
+      connectingSince,
+      ...this.armGrace(serverId),
+    });
+    this.log.info({ serverId, graceMs: this.offlineGraceMs }, "server connecting");
+    this.emitEvent("serverStatusChanged", {
+      serverId,
+      status: "reconnecting",
+      previous: "offline",
+      connectingSince,
+    });
   }
 
   /** The server's connection is live: report `connected` (if it was not). */
@@ -878,7 +2008,11 @@ export class BotCore extends EventEmitter {
     if (entry.status === "connected") return;
     this.log.info(
       { serverId, previous: entry.status, downMs: this.downFor(entry) },
-      entry.status === "offline" ? "server online" : "server back within the grace period",
+      entry.status === "offline"
+        ? "server online"
+        : entry.connectingSince !== undefined
+          ? "server connected"
+          : "server back within the grace period",
     );
     this.emitEvent("serverStatusChanged", {
       serverId,
@@ -947,14 +2081,18 @@ export class BotCore extends EventEmitter {
   private markOffline(serverId: string): void {
     const entry = this.connection.get(serverId);
     if (entry?.status !== "reconnecting") return;
-    const { lastSeenAt } = entry;
-    this.connection.set(serverId, { status: "offline", lastSeenAt });
-    this.log.warn({ serverId, graceMs: this.offlineGraceMs }, "server offline: not back in time");
+    const { lastSeenAt, connectingSince } = entry;
+    this.connection.set(serverId, { status: "offline", lastSeenAt, connectingSince });
+    this.log.warn(
+      { serverId, graceMs: this.offlineGraceMs, ...(connectingSince ? { atStartUp: true } : {}) },
+      "server offline: not back in time",
+    );
     this.emitEvent("serverStatusChanged", {
       serverId,
       status: "offline",
       previous: "reconnecting",
       ...(lastSeenAt !== undefined ? { lastSeenAt } : {}),
+      ...(connectingSince !== undefined ? { connectingSince } : {}),
     });
   }
 
@@ -991,6 +2129,9 @@ export class BotCore extends EventEmitter {
   private async connectServerOnce(serverId: string): Promise<void> {
     const server = this.store.getServer(serverId);
     if (!server) throw new StateError(`Unknown server: ${serverId}`);
+    // The first connect of this session counts as a fresh drop (a stop clears
+    // every status, so the next start counts again).
+    this.markConnecting(serverId);
 
     // Refresh the cached companion auth token before (re)connecting.
     const epoch = this.stopEpoch;
@@ -1643,30 +2784,46 @@ export class BotCore extends EventEmitter {
   // ── pairing ────────────────────────────────────────────────────────────────
 
   /**
-   * Resolve on the next pairing event (server or entity), or after the
-   * pairing-timeout window, arming the push listener first if the runtime has
-   * not ({@link startPushListener}). For the desktop setup wizard's "pair your
-   * server" step; once bootstrapped, the listener stays armed and pairings need
-   * no call here. Settling the wait never disarms the listener: only
-   * {@link stop} and {@link reset} do, since alarm and death pushes ride on it too.
+   * Wait for the next pairing push (server or entity) for the desktop setup
+   * wizard's "pair your server" step, arming the push listener first if the
+   * runtime has not ({@link startPushListener}). Resolves `{ paired: true }` when
+   * one arrives, or `{ paired: false }` after the pairing timeout
+   * ({@link DEFAULT_PAIRING_TIMEOUT_MS}) with none. Rejects, as the arm does,
+   * when no credentials are stored or the push service refuses them. The
+   * pairing listeners are attached before the arm, so a pairing that arrives
+   * while it settles is not missed. Settling the wait never disarms the
+   * listener: only {@link stop} and {@link reset} do, since alarm and death
+   * pushes ride on it too.
    */
-  async beginPairing(): Promise<void> {
-    await this.armPushListener("wizard");
-
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const done = (): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        this.fcm.off("serverPairing", done);
-        this.fcm.off("entityPairing", done);
-        resolve();
-      };
-      const timer = setTimeout(done, this.pairingTimeoutMs);
-      this.fcm.once("serverPairing", done);
-      this.fcm.once("entityPairing", done);
+  async beginPairing(): Promise<{ paired: boolean }> {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let settle!: (paired: boolean) => void;
+    const outcome = new Promise<{ paired: boolean }>((resolve) => {
+      settle = (paired) => resolve({ paired });
     });
+    const done = (paired: boolean): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      this.fcm.off("serverPairing", onPairing);
+      this.fcm.off("entityPairing", onPairing);
+      this.log.info({ paired }, paired ? "pairing received" : "pairing wait timed out");
+      settle(paired);
+    };
+    const onPairing = (): void => done(true);
+    this.fcm.on("serverPairing", onPairing);
+    this.fcm.on("entityPairing", onPairing);
+    try {
+      await this.armPushListener("wizard");
+    } catch (err) {
+      settled = true;
+      this.fcm.off("serverPairing", onPairing);
+      this.fcm.off("entityPairing", onPairing);
+      throw err;
+    }
+    if (!settled) timer = setTimeout(() => done(false), this.pairingTimeoutMs);
+    return outcome;
   }
 
   // ── credentials (bot-core is their only writer) ────────────────────────────
@@ -1825,6 +2982,8 @@ export class BotCore extends EventEmitter {
     } catch (err) {
       this.log.warn({ err }, "persisting the steam sign-in reminder failed");
     }
+    // A push "rejected" notice waiting on a Steam sign-in folds into this one.
+    this.updateDueNotice();
   }
 
   /**
@@ -1861,6 +3020,10 @@ export class BotCore extends EventEmitter {
       return await run(this.resetEpoch);
     } finally {
       this.credentialJobs -= 1;
+      // An automatic push recovery held back by this job may run now.
+      if (this.credentialJobs === 0 && this.recoveryWaiting) {
+        void this.tryAutoRecovery(`the ${job} credential job ended`);
+      }
     }
   }
 
@@ -1906,27 +3069,32 @@ export class BotCore extends EventEmitter {
       }
       await this.store.setCredentials(next);
       const change = credentialsChange(stored, next);
+      // The device Google knows is its androidId and securityToken (fcm's own
+      // rule); a change elsewhere in the bundle (the Expo token, the keys)
+      // keeps the device, and so its handled push ids.
+      const identityChanged = stored === undefined || !samePushDevice(stored.fcm, next.fcm);
       // After the credentials, on purpose: a crash between the two leaves the
       // new device with the old ids (harmless, and how it always was), never
       // the old device with its ids forgotten, which would replay its pushes.
-      if (change.deviceChanged) await this.clearHandledPushIds(job);
+      if (identityChanged) await this.clearHandledPushIds(job);
       // Clients read the token at every reconnect, so an unchanged one needs no
       // reconnect, unless the companion socket had refused it and the clients
       // stopped offering it.
       const reconnect =
         job !== "discordBotToken" && (change.steamTokenChanged || this.authTokenRejected);
       if (reconnect) this.acceptAuthToken(next.fcm.steamAuthToken);
-      this.log.info({ job, ...change, reconnect }, "credentials saved");
-      return { ...change, reconnect, fcm: next.fcm };
+      this.log.info({ job, ...change, identityChanged, reconnect }, "credentials saved");
+      return { ...change, identityChanged, reconnect, fcm: next.fcm };
     });
   }
 
   /**
    * Forget the handled push ids, for a credential write that saved a new push
-   * device: an id belongs to the device that received it, and a browser wipes
-   * its own list when its registration changes. This is the only place they are
-   * cleared (a reset wipes the whole store); a refresh, a renewal and a bot
-   * token save keep the device and so the ids. Never throws: the credentials
+   * device (a new `androidId`/`securityToken`: the wizard's registration, or a
+   * push recovery): an id belongs to the device that received it, and a browser
+   * wipes its own list when its registration changes. This is the only place
+   * they are cleared (a reset wipes the whole store); a refresh, a renewal and
+   * a bot token save keep the device and so the ids. Never throws: the credentials
    * are saved, and ids left behind are only sent along with the new device's
    * login, as they all were before.
    *
@@ -1954,8 +3122,17 @@ export class BotCore extends EventEmitter {
    */
   private async afterCredentialWrite(write: CredentialWrite | undefined): Promise<void> {
     if (!write) return;
-    if (write.deviceChanged) await this.restartPushListener();
+    if (write.deviceChanged) await this.restartPushListener(write.identityChanged);
     if (write.reconnect) await this.reconnectAllServers();
+    // Push recovery that waits on a Steam sign-in may go once a new token is
+    // saved; it runs when this job has ended (see runCredentialJob).
+    if (
+      write.steamTokenChanged &&
+      this.recovery.phase === "needsAction" &&
+      this.recovery.cause === "steam"
+    ) {
+      this.recoveryWaiting = true;
+    }
     const change: CredentialsChange = {
       steamTokenChanged: write.steamTokenChanged,
       deviceChanged: write.deviceChanged,
@@ -2161,6 +3338,10 @@ export class BotCore extends EventEmitter {
     });
     // fcm's `credentialsRefreshed` is deliberately not handled: refreshes and
     // renewals are bot-core's own jobs, saved through the credential queue.
+    // The listener's status, for the push health (bot-core's one copy of it).
+    this.fcm.on("pushStatusChanged", (status: PushStatus) => {
+      this.onPushStatus(status);
+    });
     // Persist each handled push id so the next startListening seeds it and a
     // restart never replays an old pairing or alarm.
     this.fcm.on("pushHandled", (persistentId: string) => {
@@ -2421,6 +3602,24 @@ function requireGroup(server: PairedServer, groupId: string): SwitchGroup {
   const group = server.switchGroups?.find((g) => g.id === groupId);
   if (!group) throw new StateError(`Unknown switch group ${groupId} on server ${server.id}`);
   return group;
+}
+
+/** A copy of a push health, so callers cannot change bot-core's. */
+function copyPushHealth(health: PushHealth): PushHealth {
+  const copy: PushHealth = { level: health.level };
+  if (health.since !== undefined) copy.since = health.since;
+  if (health.needsAction) copy.needsAction = { cause: health.needsAction.cause };
+  return copy;
+}
+
+/** `health` with `since`, when it is known. */
+function withSince(health: PushHealth, since: number | undefined): PushHealth {
+  return since === undefined ? health : { ...health, since };
+}
+
+/** A recovery run found the listener closed under it (a stop or reset). */
+function recoveryStopped(): StateError {
+  return new StateError("Conduit stopped during the push recovery; nothing more was done");
 }
 
 /** A deep copy of panel ids, keeping only the pages that are set. */

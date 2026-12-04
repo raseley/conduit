@@ -13,6 +13,7 @@ export {
   AUTH_RENEWAL_MILESTONES_MS,
   authRenewalMilestone,
   BotCore,
+  DEFAULT_PAIRING_TIMEOUT_MS,
   DEFAULT_STATE_LOCK_TIMEOUT_MS,
   nextAuthRenewalMilestoneAt,
   SERVER_OFFLINE_GRACE_MS,
@@ -31,12 +32,35 @@ export {
   type Logger,
   type PushoverMessage,
   type PushoverNotifier,
+  type PushRecoveryOptions,
   type ServerConnectionStatus,
   type ServerStatus,
   type TimerProvider,
 } from "./bot-core.js";
 
-export { BotCoreError, StateError, ValidationError } from "./errors.js";
+export {
+  BotCoreError,
+  PushRecoveryError,
+  StateError,
+  ValidationError,
+  type PushRecoveryFailure,
+} from "./errors.js";
+
+export {
+  PUSH_AUTO_RECOVERY_INTERVAL_MS,
+  PUSH_HELD_MS,
+  PUSH_NOTICE_MIN_INTERVAL_MS,
+  PUSH_OFFLINE_GRACE_MS,
+  PUSH_RECOVERY_DWELL_MS,
+  PUSH_RECOVERY_REGISTER_RETRY_MS,
+  PUSH_RECOVERY_WRITE_RETRY_INITIAL_MS,
+  PUSH_RECOVERY_WRITE_RETRY_MAX_MS,
+  PUSH_REJECTIONS_FOR_RECOVERY,
+  type PushActionCause,
+  type PushHealth,
+  type PushHealthLevel,
+  type PushNotice,
+} from "./push-health.js";
 
 export {
   capPersistentIds,
@@ -56,6 +80,8 @@ export {
   type ServerPanelIds,
   type PushoverConfig,
   type PushoverSeverity,
+  type PushNoticeRecord,
+  type PushRecoveryRecord,
   type RenewalReminderRecord,
   type RoleCapabilityMap,
   type StoredCredentials,
