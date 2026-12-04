@@ -307,6 +307,9 @@ function makeFakeCore(state: FakeCoreState) {
     }),
     isPushoverConfigured: () =>
       Boolean(state.config.pushover?.appToken && state.config.pushover?.userKey),
+    getPushHealth: () => ({ level: "listening" }),
+    getDuePushNotice: () => undefined,
+    recordPushNoticePosted: vi.fn().mockResolvedValue(undefined),
     toggleEntity,
     getEntity,
     registerEntityInterest,
@@ -2467,7 +2470,12 @@ describe("DiscordAdapter modal presentation", () => {
 
 describe("the Alarms message", () => {
   /** Post a server's panel holding one alarm, and return the Alarms message's JSON. */
-  async function alarmsMessage(opts: { severity?: "high"; configured: boolean }) {
+  async function alarmsMessage(opts: {
+    severity?: "high";
+    configured: boolean;
+    /** The server is not connected (default: connected). */
+    offline?: boolean;
+  }) {
     const state: FakeCoreState = {
       config: {
         ...baseConfig({ admin: [], user: [] }),
@@ -2483,6 +2491,7 @@ describe("the Alarms message", () => {
           pushoverSeverity: opts.severity,
         },
       ],
+      connectedServerIds: opts.offline ? [] : ["srv"],
     };
     const fake = makeFakeCore(state);
     const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
@@ -2498,6 +2507,12 @@ describe("the Alarms message", () => {
     expect(json).toContain("🔔 **Front door** · quiet · paging off");
     expect(json).toContain("Manage an alarm…");
     expect(json).not.toContain('"type":2');
+  });
+
+  it("reads the alarm's state as unknown, in words, while its server is not connected", async () => {
+    const json = await alarmsMessage({ configured: true, offline: true });
+    expect(json).toContain("🔔 **Front door** · state unknown · paging off");
+    expect(json).not.toContain("quiet");
   });
 
   it("paging reads on only when configured AND a priority is set", async () => {

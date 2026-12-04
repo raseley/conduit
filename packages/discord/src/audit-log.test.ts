@@ -17,6 +17,7 @@ import {
   auditServerStatus,
   auditServerPaired,
   auditEntityPaired,
+  formatOutage,
 } from "./audit-log.js";
 
 // A fixed local-time instant so timestamp assertions are deterministic.
@@ -141,6 +142,31 @@ describe("audit-log formatters", () => {
     expect(auditServerPaired({ time: t, name: "Rusty" })).toBe("[14:03:05] 🛰 Server paired: Rusty");
     expect(auditEntityPaired({ time: t, label: "Front Door", entityType: "switch" })).toBe(
       "[14:03:05] ➕ Device paired: Front Door (switch)",
+    );
+  });
+});
+
+describe("push notice formatting", () => {
+  it("formatOutage reads in minutes, hours and days", () => {
+    expect(formatOutage(30_000)).toBe("1 min");
+    expect(formatOutage(29 * 60_000 + 59_000)).toBe("29 min");
+    expect(formatOutage(60 * 60_000)).toBe("1 h");
+    expect(formatOutage(125 * 60_000)).toBe("2 h 5 min");
+    expect(formatOutage(24 * 3_600_000)).toBe("1 day");
+    expect(formatOutage(76 * 3_600_000)).toBe("3 days 4 h");
+  });
+
+  it("a server offline since start-up says when Conduit started", () => {
+    expect(
+      auditServerStatus({
+        time: t,
+        name: "Rusty",
+        status: "offline",
+        connectingSince: new Date(2026, 5, 16, 9, 14, 59),
+      }),
+    ).toBe("[14:03:05] 🔴 Rusty offline since Conduit started at 09:14");
+    expect(auditServerStatus({ time: t, name: "Rusty", status: "offline" })).toBe(
+      "[14:03:05] 🔴 Rusty offline",
     );
   });
 });

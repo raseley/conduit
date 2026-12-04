@@ -38,6 +38,7 @@ import { SWITCH_AUTO_DELAY_DEFAULT } from "@conduit/bot-core";
 import type {
   AlarmNotificationLevel,
   EntityInfo,
+  PushHealth,
   PushoverSeverity,
   ServerConnectionStatus,
   ServerInfo,
@@ -870,6 +871,58 @@ export function buildCameraServerSelectPanel(
     );
 }
 
+// ── Push notifications (bot-core's push health) ──────────────────────────────
+
+/**
+ * The push listener's status in words, for the Setup hub and the zero-servers
+ * status line: the tray's captions, with a tick when it is listening and, when
+ * Google rejects the registration, what an admin does about it on the PC.
+ */
+export function pushStatusText(health: PushHealth): string {
+  switch (health.level) {
+    case "listening":
+      return "listening ✓";
+    case "connecting":
+      return "connecting…";
+    case "unreachable":
+      return "can't reach Google · retrying";
+    case "googleErrors":
+      return "Google not responding · retrying";
+    case "recovering":
+      return "rejected by Google · re-registering";
+    case "rejected":
+      return health.needsAction?.cause === "steam"
+        ? "rejected by Google · sign in with Steam again on the PC running Conduit"
+        : "rejected by Google · choose Try again now in Conduit's tray on the PC running it";
+    case "stopped":
+      return "stopped";
+  }
+}
+
+/**
+ * The Server message's push line, or none: push notifications (pairings and
+ * death notices) are red. "Lost" while Conduit retries by itself, with what is
+ * unaffected when the server itself is connected; "stopped" when Google
+ * rejects the registration and an admin must act. Nothing while listening,
+ * connecting (under the grace period) or recovering by itself, nor while
+ * stopped, which has no time to show (setup unfinished, or a reset).
+ */
+export function pushPanelLine(
+  health: PushHealth,
+  status: ServerConnectionStatus,
+): string | undefined {
+  const { level, since } = health;
+  if (since === undefined) return undefined;
+  if (level === "unreachable" || level === "googleErrors") {
+    const lost = `-# ⚠️ Push notifications lost ${relativeTime(since)} · new pairings and death notices won't arrive`;
+    return status === "connected" ? `${lost} · switches and alarms are unaffected` : lost;
+  }
+  if (level === "rejected") {
+    return `-# ⚠️ Push notifications stopped: rejected by Google ${relativeTime(since)} · new pairings and death notices won't arrive until an admin fixes it on the PC running Conduit`;
+  }
+  return undefined;
+}
+
 // ── Setup hub panel (native selects) ──────────────────────────────────────────
 
 /** The most roles each of the Setup hub's role selects takes. */
@@ -884,6 +937,8 @@ export function buildSetupPanel(args: {
   startOnLogin: boolean;
   /** Whether global Pushover credentials are configured. */
   pushoverConfigured: boolean;
+  /** The push listener's health, as bot-core reports it (read when the hub is built). */
+  push: PushHealth;
 }): ContainerBuilder {
   const { controlChannelId, loggingChannelId, startOnLogin, pushoverConfigured } = args;
   const roleSelect = (action: string, placeholder: string, ids: readonly string[] = []) => {
@@ -909,6 +964,7 @@ export function buildSetupPanel(args: {
       new TextDisplayBuilder().setContent(
         `Pushover: ${pushoverConfigured ? "configured ✓" : "_not set_"}`,
       ),
+      new TextDisplayBuilder().setContent(`Push notifications: ${pushStatusText(args.push)}`),
     )
     .addActionRowComponents(
       new ActionRowBuilder<ChannelSelectMenuBuilder>().addComponents(
@@ -1156,6 +1212,11 @@ export interface ServerLayoutState {
   status: ServerConnectionStatus;
   /** When the connection was last live (ms epoch); shown while offline. */
   lastSeenAt?: number;
+  /**
+   * The push listener's health, read from bot-core when the panel is laid out;
+   * the Server message shows a line while it is red ({@link pushPanelLine}).
+   */
+  push?: PushHealth;
   /** Players/queue: live when connected, the last known while reconnecting. */
   info?: ServerInfo;
   /** Team roster: live when connected, the last known while reconnecting. */
@@ -1276,10 +1337,11 @@ export function layoutServer(
   addPages("alarms", state.alarms, ALARM_ROW_COMPONENTS, (rows, pageLabel, level) =>
     typeMessage({
       heading: `### 🔔 Alarms${pageLabel}`,
-      // A sounding alarm turns its message red.
-      accent: rows.some((r) => r.firing) ? ACCENT_DOWN : accent,
+      // A sounding alarm turns its message red; while the server is not
+      // connected no alarm's state is known.
+      accent: live && rows.some((r) => r.firing) ? ACCENT_DOWN : accent,
       banner,
-      rows: rows.map((row) => new TextDisplayBuilder().setContent(alarmLine(row, level))),
+      rows: rows.map((row) => new TextDisplayBuilder().setContent(alarmLine(row, level, live))),
       select: manageSelect("alarm", serverHandle, "Manage an alarm…", deviceOptions(rows, "🔔")),
     }),
   );
@@ -1584,6 +1646,9 @@ function serverMessage(
         }),
       ),
   );
+  // Push notifications are red: one subtext line, at every fit level.
+  const push = state.push ? pushPanelLine(state.push, state.status) : undefined;
+  if (push) container.addTextDisplayComponents(new TextDisplayBuilder().setContent(push));
   // Offline: the last known roster is stale, so the message stays clean.
   const team = state.status === "offline" ? undefined : state.team;
   if (team && team.members.length > 0) {
@@ -1746,11 +1811,16 @@ function switchRow(
     .setButtonAccessory(button);
 }
 
-/** "🔔 **Front door** · quiet · paging on", or 🚨 and **firing** while it sounds. */
-function alarmLine(row: AlarmRowState, level: FitLevel): string {
+/**
+ * "🔔 **Front door** · quiet · paging on", or 🚨 and **firing** while it
+ * sounds. While its server is not connected Conduit cannot know whether it
+ * sounds, so it reads "state unknown" rather than a stale "quiet".
+ */
+function alarmLine(row: AlarmRowState, level: FitLevel, live: boolean): string {
+  const firing = live && row.firing;
   return [
-    `${row.firing ? "🚨" : "🔔"} ${boldName(row.label, level.name)}`,
-    row.firing ? "**firing**" : "quiet",
+    `${firing ? "🚨" : "🔔"} ${boldName(row.label, level.name)}`,
+    live ? (firing ? "**firing**" : "quiet") : "state unknown",
     `paging ${row.paging ? "on" : "off"}`,
   ].join(" · ");
 }

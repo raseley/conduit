@@ -154,9 +154,140 @@ export function auditServerStatus(args: {
    * being offline. A short drop writes no line.
    */
   status: "online" | "offline";
+  /**
+   * For `offline`: when Conduit began connecting a server that has not
+   * connected since (its start-up counts as a fresh drop), so the line reads
+   * "offline since Conduit started at 09:14".
+   */
+  connectingSince?: Date;
 }): string {
   const dot = args.status === "online" ? "🟢" : "🔴";
-  return `${formatTimestamp(args.time)} ${dot} ${args.name} ${args.status}`;
+  const since =
+    args.status === "offline" && args.connectingSince
+      ? ` since Conduit started at ${formatClock(args.connectingSince)}`
+      : "";
+  return `${formatTimestamp(args.time)} ${dot} ${args.name} ${args.status}${since}`;
+}
+
+/** `HH:MM` in local time, as the start-up offline line names Conduit's start. */
+function formatClock(time: Date): string {
+  return `${pad2(time.getHours())}:${pad2(time.getMinutes())}`;
+}
+
+/** Discord's `<t:…:style>` timestamp for a ms-epoch instant. */
+function discordTime(ms: number, style: "t" | "f" | "R"): string {
+  return `<t:${Math.floor(ms / 1000)}:${style}>`;
+}
+
+/**
+ * A duration in words, to the minute, for the push "back after" line: "29
+ * min", "2 h 5 min", "3 days 4 h". At least "1 min": a notice only opens after
+ * a minute offline.
+ */
+export function formatOutage(ms: number): string {
+  const minutes = Math.max(1, Math.floor(ms / 60_000));
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) {
+    const rest = minutes % 60;
+    return rest > 0 ? `${hours} h ${rest} min` : `${hours} h`;
+  }
+  const days = Math.floor(hours / 24);
+  const restHours = hours % 24;
+  const dayWord = days === 1 ? "day" : "days";
+  return restHours > 0 ? `${days} ${dayWord} ${restHours} h` : `${days} ${dayWord}`;
+}
+
+/**
+ * Push notifications have been down for the grace period (bot-core's
+ * `offline` push notice). Silent: Conduit keeps retrying by itself, so it
+ * pings nobody. `since` is when the drop was detected.
+ */
+export function auditPushOffline(args: {
+  time: Date;
+  since: number;
+  cause: "unreachable" | "googleErrors";
+}): string {
+  const what = args.cause === "googleErrors" ? "Google not responding" : "can't reach Google";
+  return (
+    `${formatTimestamp(args.time)} 🔴 Push notifications offline since ${discordTime(args.since, "t")}: ${what}. ` +
+    "New pairings and death notices won't arrive until it reconnects; Conduit keeps retrying."
+  );
+}
+
+/** Push notifications are back after an `offline` line (bot-core's `back` push notice). */
+export function auditPushBack(args: { time: Date; since: number; backAt: number }): string {
+  return (
+    `${formatTimestamp(args.time)} 🟢 Push notifications back after ${formatOutage(args.backAt - args.since)}. ` +
+    "Pairings and death notices sent meanwhile may arrive late."
+  );
+}
+
+/** What would fix rejected push credentials (bot-core's `PushActionCause`). */
+export type PushFixCause = "steam" | "google" | "ourBug";
+
+/** The rejected push notice's remedy, by cause, after "On the PC running Conduit, ". */
+function pushFix(cause: PushFixCause): string {
+  switch (cause) {
+    case "steam":
+      return "right-click its tray icon and choose **Sign in with Steam again…**";
+    case "google":
+    case "ourBug":
+      // A new device rejected too (our bug) has the same remedy as Google
+      // refusing one: the daily retry, the tray's button, and an update.
+      return "Conduit tries again daily; choose **Try again now** from its tray, and check for a Conduit update";
+  }
+}
+
+/**
+ * Google rejects Conduit's push credentials and someone must act (bot-core's
+ * `rejected` push notice). Notifying, with the admin roles' mentions prefixed
+ * by the caller, as the Steam sign-in notice is.
+ */
+export function auditPushRejected(args: { time: Date; cause: PushFixCause }): string {
+  return (
+    `${formatTimestamp(args.time)} 🔑 Google no longer accepts Conduit's push registration, so new pairings and death notices can't arrive. ` +
+    `Switches and paired alarms keep working. On the PC running Conduit, ${pushFix(args.cause)}.`
+  );
+}
+
+/**
+ * The sentence a rejected push notice adds to a Steam sign-in notice already
+ * posted (the two fold into one): the same sign-in fixes both.
+ */
+export const PUSH_REJECTED_FOLD =
+  "Google no longer accepts Conduit's push registration either, so new pairings and death notices can't arrive until then; the same sign-in fixes it.";
+
+/**
+ * A rejected push notice folded into a Steam sign-in notice that could not be
+ * edited (posted before a restart): one silent line, since that notice already
+ * pinged the admins.
+ */
+export function auditPushRejectedFolded(args: { time: Date }): string {
+  return (
+    `${formatTimestamp(args.time)} 🔑 Google no longer accepts Conduit's push registration either, so new pairings and death notices can't arrive. ` +
+    "Switches and paired alarms keep working. The Steam sign-in asked for above fixes both."
+  );
+}
+
+/**
+ * Push notifications are back after a rejection (bot-core's `recovered` push
+ * notice). Silent. `reregistered`: Conduit registered a new device, so
+ * pairing requests sent to the old one since the rejection were lost.
+ */
+export function auditPushRecovered(args: {
+  time: Date;
+  rejectedSince: number;
+  reregistered: boolean;
+}): string {
+  const ts = formatTimestamp(args.time);
+  if (!args.reregistered) {
+    return `${ts} 🟢 Push notifications back: Google accepts Conduit's push registration again.`;
+  }
+  return (
+    `${ts} 🟢 Push notifications back: Conduit re-registered with Google. ` +
+    `Pairing requests sent since it was rejected (${discordTime(args.rejectedSince, "f")}) were lost, so pair again if you tried.`
+  );
 }
 
 /** A server was paired. */

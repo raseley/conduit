@@ -1,4 +1,4 @@
-import type { EntityInfo, TeamInfo } from "@conduit/bot-core";
+import type { EntityInfo, PushHealth, TeamInfo } from "@conduit/bot-core";
 import { describe, expect, it } from "vitest";
 
 import { buildCustomId } from "./customId.js";
@@ -13,6 +13,8 @@ import {
   layoutServer,
   measurePayload,
   monitorContents,
+  pushPanelLine,
+  pushStatusText,
   switchGroupState,
   toPanelPayload,
   trimText,
@@ -450,6 +452,20 @@ describe("layoutServer: server, alarms, storage and cameras", () => {
     expect(container(quiet).accent_color).toBe(0x5865f2);
   });
 
+  it("an alarm's state is unknown, in words, while its server is not connected", () => {
+    for (const status of ["reconnecting", "offline"] as const) {
+      const [, alarms] = layoutServer(
+        baseState({ status, alarms: [alarmRow(1, { firing: true, paging: true })] }),
+      );
+      expect(texts(alarms).slice(1)).toEqual(["🔔 **Alarm 1** · state unknown · paging on"]);
+    }
+    // A firing alarm last heard before the drop does not turn the message red.
+    const [, reconnecting] = layoutServer(
+      baseState({ status: "reconnecting", alarms: [alarmRow(1, { firing: true })] }),
+    );
+    expect(container(reconnecting).accent_color).toBe(0xf0b232);
+  });
+
   it("a storage row shows slots, upkeep, watch and a short item summary, with 🔍 Contents", () => {
     const info = {
       ...monitor([
@@ -611,6 +627,101 @@ describe("layoutServer: budget (≤ 40 components, ≤ 4,000 characters)", () =>
     const [server] = layoutServer(baseState({ team: bigTeam(500, LONG_NAME) }));
     expect(texts(server)[1]).toMatch(/\+\d+ more$/);
     expectWithinBudget([server]);
+  });
+
+  it("keeps the push line when the team is cut to the least detail, and counts it", () => {
+    const push: PushHealth = { level: "rejected", since: 1_700_000_000_000 };
+    const [server] = layoutServer(
+      baseState({ name: LONG_NAME, team: bigTeam(500, LONG_NAME), push }),
+    );
+    expect(texts(server)[1]).toContain("Push notifications stopped");
+    expect(texts(server)[2]).toMatch(/\+\d+ more$/);
+    expectWithinBudget([server]);
+  });
+});
+
+// ── push notifications ───────────────────────────────────────────────────────
+
+describe("the Server message's push line", () => {
+  const SINCE = 1_700_000_000_000;
+  const lost = (status: ServerLayoutState["status"]) =>
+    texts(
+      layoutServer(
+        baseState({
+          status,
+          team: bigTeam(1, "dfx"),
+          push: { level: "unreachable", since: SINCE },
+        }),
+      )[0],
+    );
+
+  it("sits between the Section and the team line, as -# subtext with ⚠️ and a relative time", () => {
+    expect(lost("connected")).toEqual([
+      "### Rusty Fat Cat\n🟢 Online · 1/10 players · queue 0",
+      "-# ⚠️ Push notifications lost <t:1700000000:R> · new pairings and death notices won't arrive · switches and alarms are unaffected",
+      "-# Team: 🟢 dfx 0 👑",
+    ]);
+  });
+
+  it("drops what is unaffected while the server itself is reconnecting or offline", () => {
+    const line =
+      "-# ⚠️ Push notifications lost <t:1700000000:R> · new pairings and death notices won't arrive";
+    expect(lost("reconnecting")[1]).toBe(line);
+    expect(lost("offline")[1]).toBe(line);
+  });
+
+  it("says Google not responding the same way as can't reach Google", () => {
+    expect(pushPanelLine({ level: "googleErrors", since: SINCE }, "connected")).toBe(
+      pushPanelLine({ level: "unreachable", since: SINCE }, "connected"),
+    );
+  });
+
+  it("says who must act when Google rejects the registration", () => {
+    expect(
+      pushPanelLine(
+        { level: "rejected", since: SINCE, needsAction: { cause: "google" } },
+        "connected",
+      ),
+    ).toBe(
+      "-# ⚠️ Push notifications stopped: rejected by Google <t:1700000000:R> · new pairings and death notices won't arrive until an admin fixes it on the PC running Conduit",
+    );
+  });
+
+  it.each<PushHealth>([
+    { level: "listening" },
+    { level: "connecting", since: SINCE },
+    { level: "recovering", since: SINCE },
+    { level: "stopped" },
+  ])("shows nothing while $level", (push) => {
+    expect(pushPanelLine(push, "connected")).toBeUndefined();
+    const [server] = layoutServer(baseState({ push, team: bigTeam(1, "dfx") }));
+    expect(texts(server)).toHaveLength(2);
+  });
+
+  it("leaves the accent colour to the server's connection", () => {
+    const [server] = layoutServer(baseState({ push: { level: "rejected", since: SINCE } }));
+    expect(container(server).accent_color).toBe(0x5865f2);
+  });
+});
+
+describe("pushStatusText", () => {
+  it.each<[PushHealth, string]>([
+    [{ level: "listening" }, "listening ✓"],
+    [{ level: "connecting", since: 1 }, "connecting…"],
+    [{ level: "unreachable", since: 1 }, "can't reach Google · retrying"],
+    [{ level: "googleErrors", since: 1 }, "Google not responding · retrying"],
+    [{ level: "recovering", since: 1 }, "rejected by Google · re-registering"],
+    [{ level: "stopped" }, "stopped"],
+  ])("%j reads %s", (health, text) => {
+    expect(pushStatusText(health)).toBe(text);
+  });
+
+  it("says what fixes a rejection, by its cause", () => {
+    const rejected = (cause: "steam" | "google" | "ourBug"): string =>
+      pushStatusText({ level: "rejected", since: 1, needsAction: { cause } });
+    expect(rejected("steam")).toMatch(/^rejected by Google · sign in with Steam again/);
+    expect(rejected("google")).toMatch(/^rejected by Google · choose Try again now/);
+    expect(rejected("ourBug")).toBe(rejected("google"));
   });
 });
 
