@@ -221,7 +221,6 @@ export function createMcsDriver(options: McsDriverOptions = {}): PushDriver {
       log.info({}, "fcm: testing a push login");
       return new Promise<void>((resolve, reject) => {
         let settled = false;
-        let client: McsClient | undefined;
         // One attempt of the ordinary connection client, read through its
         // status: the first "connected" is a good login, and the first
         // reported failure ends the test with that failure's kind. Destroying
@@ -230,7 +229,8 @@ export function createMcsDriver(options: McsDriverOptions = {}): PushDriver {
         const settle = (failure?: PushFailure): void => {
           if (settled) return;
           settled = true;
-          client?.destroy();
+          // Set by then: start() only arms a timer, so no status precedes it.
+          client.destroy();
           if (failure === undefined) {
             log.info({}, "fcm: push login test passed");
             resolve();
@@ -239,7 +239,7 @@ export function createMcsDriver(options: McsDriverOptions = {}): PushDriver {
           log.info({ failure }, "fcm: push login test failed");
           reject(new ConnectionError(`The push login test failed (${failure})`, { failure }));
         };
-        client = new McsClient({
+        const client = new McsClient({
           credentials: device,
           // Nothing to acknowledge: this login only proves the device.
           persistentIds: [],
