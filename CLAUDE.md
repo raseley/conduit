@@ -138,7 +138,8 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   (`BotCoreEventMap`, e.g. `entityChanged`, `entityRefreshed` after a reconnect,
   `authRenewalNeeded` when the operator must sign in with Steam again) the discord adapter
   subscribes to. It re-subscribes its entities itself on every reconnect (re-arming
-  auto-revert timers). A dropped server is `reconnecting` for a 60 s grace before it is
+  auto-revert timers); a pass still running when a new socket opens starts over, since the
+  server broadcasts an entity only on the socket that asked for it. A dropped server is `reconnecting` for a 60 s grace before it is
   `offline`; after the client dropped a silent line it stays `reconnecting` until the new
   socket's first frame (an open socket proves nothing then; with no entity to re-request it
   asks the time, so a server that is back has something to answer at once), so a server

@@ -404,6 +404,11 @@ interface ManagedClient {
   awaitingFrame: boolean;
   /** The re-subscription pass in flight, shared by overlapping triggers. */
   resync: Promise<void> | null;
+  /**
+   * How many times the client's socket has opened. A re-subscription pass that
+   * sees it change was overtaken by a new socket and starts over.
+   */
+  opens: number;
 }
 
 const defaultClientFactory: ClientFactory = (opts) => new RustPlusClient(opts);
@@ -1024,6 +1029,7 @@ export class BotCore extends EventEmitter {
         needsResync: false,
         awaitingFrame: false,
         resync: null,
+        opens: 0,
       };
       this.clients.set(serverId, managed);
       this.wireClient(managed);
@@ -1046,7 +1052,10 @@ export class BotCore extends EventEmitter {
   /**
    * Run {@link reregisterInterest}, or join the pass already in flight. Two
    * triggers can coincide: `connectServer`, and the client's `connected` event
-   * after a disconnect (which also fires for a `connectServer` reconnect).
+   * after a disconnect (which also fires for a `connectServer` reconnect). A
+   * pass joined after a new socket opened starts over by itself (see
+   * {@link reregisterInterest}), so joining it still requests every entity on
+   * the live socket.
    */
   private resyncInterest(managed: ManagedClient): Promise<void> {
     if (!managed.resync) {
@@ -1065,6 +1074,15 @@ export class BotCore extends EventEmitter {
    * Seeds interest from the persisted entities the first time, so panels
    * rebuilt on startup work.
    *
+   * The server broadcasts an entity's changes only on the socket that asked
+   * for it, and a pass can outlive its socket: with more devices than the
+   * client's rate limit lets through at once, its remaining requests wait
+   * there across a drop and go out on the next socket. So when a new socket
+   * has opened under a pass, the pass starts over from the first entity;
+   * carrying on would leave the entities it had already done unrequested on
+   * the live socket, their rows stale and their toggles unconfirmed, with
+   * nothing to notice it.
+   *
    * An entity the server says cannot be reached (`EntityNotFoundError`) leaves
    * the interest set, as it leaves the client's tracked set: neither layer
    * requests it again until something asks for it ({@link getEntity}). Its
@@ -1079,27 +1097,42 @@ export class BotCore extends EventEmitter {
         if (e.entityType !== "camera") managed.interest.add(e.entityId);
       }
     }
-    const requested = managed.interest.size;
-    let failed = 0;
-    for (const entityId of [...managed.interest]) {
-      let info: EntityInfo;
-      try {
-        info = await managed.client.getEntityInfo(entityId);
-      } catch (err) {
-        failed += 1;
-        this.dropInterestIfGone(managed, entityId, err);
-        this.log.warn({ err, serverId, entityId }, "re-subscribe getEntityInfo failed");
+    for (;;) {
+      const opens = managed.opens;
+      const overtaken = (): boolean => managed.opens !== opens;
+      const requested = managed.interest.size;
+      let failed = 0;
+      let done = 0;
+      for (const entityId of [...managed.interest]) {
+        if (overtaken()) break;
+        done += 1;
+        let info: EntityInfo;
+        try {
+          info = await managed.client.getEntityInfo(entityId);
+        } catch (err) {
+          failed += 1;
+          this.dropInterestIfGone(managed, entityId, err);
+          this.log.warn({ err, serverId, entityId }, "re-subscribe getEntityInfo failed");
+          continue;
+        }
+        // Arm-on-connect: a switch already sitting in its trigger state should
+        // begin its auto-revert countdown immediately, not wait for a toggle.
+        this.evaluateAutoTimer(serverId, entityId, info.value ?? false);
+        this.emitEvent("entityRefreshed", { serverId, entityId, info });
+      }
+      if (overtaken()) {
+        this.log.info(
+          { serverId, requested, done },
+          "rust+ re-subscription overtaken by a new connection: starting over",
+        );
         continue;
       }
-      // Arm-on-connect: a switch already sitting in its trigger state should
-      // begin its auto-revert countdown immediately, not wait for a toggle.
-      this.evaluateAutoTimer(serverId, entityId, info.value ?? false);
-      this.emitEvent("entityRefreshed", { serverId, entityId, info });
+      this.log.info(
+        { serverId, requested, refreshed: requested - failed, failed },
+        "rust+ entities re-subscribed",
+      );
+      return;
     }
-    this.log.info(
-      { serverId, requested, refreshed: requested - failed, failed },
-      "rust+ entities re-subscribed",
-    );
   }
 
   /**
@@ -2292,6 +2325,9 @@ export class BotCore extends EventEmitter {
         "rust+ connected",
       );
       managed.awaitingFrame = awaitingFrame;
+      // Before any pass is started or joined below: one still running from the
+      // socket before this one must start over.
+      managed.opens += 1;
       if (!awaitingFrame) this.markConnected(server.id);
       // Back after a drop (the client's automatic reconnect, or connectServer):
       // re-request every entity, which re-arms the auto-revert timers the

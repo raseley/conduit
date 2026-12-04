@@ -2048,6 +2048,109 @@ describe("BotCore automatic reconnect", () => {
     expect(client.getEntityInfo.mock.calls.map(([id]) => id)).toEqual([1, 2]);
   });
 
+  // The server broadcasts an entity's changes only on the socket that asked
+  // for it. A pass over many devices waits on the client's rate limit, so it
+  // can still be running when the line drops and comes back: the entities it
+  // had already done were asked for on the socket that is gone.
+  describe("a reconnect that lands while a re-subscription pass is still running", () => {
+    /** Server "a" with three switches, connected, then a pass held at entity 2. */
+    async function passHeldAtSecondEntity() {
+      const h = setup({
+        servers: [makeServer("a")],
+        entities: [makeEntity("a", 1), makeEntity("a", 2), makeEntity("a", 3)],
+      });
+      await h.core.start();
+      await h.core.connectServer("a");
+      const client = h.clientFor("a");
+      /** Every request, tagged with the socket it was answered on. */
+      const requests: string[] = [];
+      let socket = 1;
+      const hold = deferred();
+      let held = false;
+      client.getEntityInfo.mockImplementation(async (entityId: number) => {
+        if (entityId === 2 && !held) {
+          // As a request waiting in the client's rate limit does: it goes out
+          // once it is let through, on whichever socket is open by then.
+          held = true;
+          await hold.promise;
+        }
+        requests.push(`socket ${socket}: ${entityId}`);
+        return { entityId, type: "switch", value: false, items: [] };
+      });
+      const reconnect = (): void => {
+        client.emit("disconnected", { code: 1006, reason: "" });
+        socket += 1;
+        client.connected = true;
+        client.emit("connected");
+      };
+      // A drop and a reconnect start a pass, which stops at entity 2.
+      reconnect();
+      await flushMicrotasks();
+      expect(requests).toEqual(["socket 2: 1"]);
+      return { ...h, client, requests, reconnect, release: hold.resolve };
+    }
+
+    it("requests every entity on the new socket, also the ones the pass had done", async () => {
+      const h = await passHeldAtSecondEntity();
+      const refreshed: number[] = [];
+
+      h.reconnect();
+      h.core.on("entityRefreshed", (e) => refreshed.push(e.entityId));
+      h.release();
+      await flushMicrotasks();
+
+      // Entity 1 was last asked for on socket 2, which is gone.
+      expect(h.requests.filter((r) => r.startsWith("socket 3"))).toEqual([
+        "socket 3: 2", // the held request, let through after the reconnect
+        "socket 3: 1",
+        "socket 3: 2",
+        "socket 3: 3",
+      ]);
+      expect(refreshed).toEqual([2, 1, 2, 3]);
+      expect(
+        h.logger.logged(
+          "info",
+          "rust+ re-subscription overtaken by a new connection: starting over",
+        ),
+      ).toEqual([{ serverId: "a", requested: 3, done: 2 }]);
+      expect(h.logger.logged("info", "rust+ entities re-subscribed").at(-1)).toEqual({
+        serverId: "a",
+        requested: 3,
+        refreshed: 3,
+        failed: 0,
+      });
+    });
+
+    it("a connectServer that joins the pass resolves only after the full pass on the new socket", async () => {
+      const h = await passHeldAtSecondEntity();
+
+      h.reconnect();
+      let settled = false;
+      const joined = h.core.connectServer("a").then(() => (settled = true));
+      await flushMicrotasks();
+      expect(settled).toBe(false);
+      h.release();
+      await joined;
+
+      expect(h.requests.slice(-3)).toEqual(["socket 3: 1", "socket 3: 2", "socket 3: 3"]);
+    });
+
+    it("a pass no socket opened under runs once", async () => {
+      const h = await passHeldAtSecondEntity();
+
+      h.release();
+      await flushMicrotasks();
+
+      expect(h.requests).toEqual(["socket 2: 1", "socket 2: 2", "socket 2: 3"]);
+      expect(
+        h.logger.logged(
+          "info",
+          "rust+ re-subscription overtaken by a new connection: starting over",
+        ),
+      ).toEqual([]);
+    });
+  });
+
   it("a first connect does not re-subscribe from the connected event as well", async () => {
     const { core, clientFor } = setup({
       servers: [makeServer("a")],
