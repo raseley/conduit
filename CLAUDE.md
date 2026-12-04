@@ -335,6 +335,34 @@ main entry directly. Note `.js` extensions on relative imports (NodeNext resolut
   `#<n>` reference, and give test names no number suffix; the commit or PR is where the link
   belongs. Another project's reference is spelled out as `owner/repo#<n>` or a full URL. CI's
   "No issue or PR numbers in tracked files" step (`ci.yml`) fails on a reference.
+- **Take a dependency version only once it has been published for at least seven days.**
+  This holds whether Dependabot or a person brings it in: a hijacked or mistaken release is
+  usually caught within days, and a poisoned build dependency would reach the shipped `.exe`.
+  Dependabot's `cooldown` in `.github/dependabot.yml` holds its version updates (npm and
+  GitHub Actions) for seven days. That does not cover packages that a direct bump moves in
+  the lockfile as transitive dependencies (Dependabot's documentation does not say the
+  cooldown reaches them, so treat them as not covered), updates made by hand, or Dependabot's
+  security updates (the cooldown holds version updates only). For those, check the publish
+  date by hand: `pnpm view <package> time` for an npm package; for an action, which that
+  command prints nothing for, its release's date on GitHub
+  (`gh api repos/<owner>/<repo>/releases/tags/<tag> --jq .published_at`). pnpm's own
+  release-age setting would cover transitive packages, but it needs a newer pnpm than the one
+  this repo pins. The exception: a security fix may be taken younger when its change has been
+  read, and the pull request that takes it says so and says what was read. That goes for a
+  security update Dependabot opens too: when its release is younger than seven days, whoever
+  merges it reads the change first and writes that in the pull request.
+- **Judge a dependency update by what it does here, not by its label or its age alone.** How
+  urgent a security alert is depends on whether the flaw can be reached in Conduit (is the
+  package in the shipped app or only in the build, and does the vulnerable call ever get
+  untrusted input), not on its severity label. That decides whether the fix is taken now,
+  under the exception above, or after the seven days; dismissing an alert stays the owner's
+  decision. Before picking a version by hand (a security fix, an override, a lockfile
+  refresh), read the release notes of every later release, and never take a version that a
+  later one corrects: an alert's "first patched version" may itself have been fixed since. A
+  new major version gets a packaging run before it merges, whatever its age
+  (`pnpm --filter @conduit/desktop dist`, or the CI workflow started by hand on the branch):
+  CI builds the `.exe` only on a release tag or a manual run, so a major that breaks
+  packaging would otherwise be found at release time.
 - TypeScript `strict` is on across the workspace (`tsconfig.base.json`); packages use
   project references (`composite: true`, build with `tsc -b`).
 - Prettier: 100 col, 2-space, double quotes, semicolons, trailing commas, LF line endings
