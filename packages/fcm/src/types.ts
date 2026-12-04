@@ -41,6 +41,21 @@ export interface FcmCredentials {
 }
 
 /**
+ * A new push device not yet registered with Facepunch: what
+ * `FcmService.prepareDevice` returns, the first half of a registration. Held in
+ * memory only, never persisted, until `completeRegistration` turns it into
+ * {@link FcmCredentials}. Every field is secret: log it through `redact()`.
+ */
+export interface DeviceCandidate {
+  /** FCM subscription result + local keys (opaque outside the driver). */
+  fcm: unknown;
+  /** GCM subscription holding `androidId`/`securityToken` (opaque). */
+  gcm: unknown;
+  /** Expo push token (`ExponentPushToken[…]`) for the new device. */
+  expoPushToken: string;
+}
+
+/**
  * When a push was sent and received. Every decoded push carries it, copied from
  * the raw push the connection delivered.
  */

@@ -28,6 +28,9 @@ function makeDriver(options: { autoResolve?: boolean } = {}) {
     register: async () => {
       throw new Error("not used");
     },
+    testLogin: async () => {
+      throw new Error("not used");
+    },
     listen: (credentials, persistentIds, onPush, onStatus) =>
       new Promise((resolve, reject) => {
         const call: ListenCall = {

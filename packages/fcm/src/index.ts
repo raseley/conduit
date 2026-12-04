@@ -14,6 +14,7 @@ export { FcmService } from "./service.js";
 export type { FcmServiceDeps, FcmEventMap } from "./service.js";
 
 export type {
+  DeviceCandidate,
   FcmCredentials,
   FcmRawCredentials,
   FcmRegisterOptions,
@@ -26,6 +27,7 @@ export type {
 // The push driver seam + its real implementation.
 export {
   createMcsDriver,
+  samePushDevice,
   type McsDriverOptions,
   type PushDriver,
   type DriverStatus,

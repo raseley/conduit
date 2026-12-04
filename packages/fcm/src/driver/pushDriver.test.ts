@@ -18,6 +18,7 @@ import { DEFAULT_IDENTITY } from "../push/identity.js";
 import type { McsConnectOptions } from "../push/mcs-client.js";
 import {
   createMcsDriver,
+  samePushDevice,
   type AndroidFcmConfig,
   type DriverStatus,
   type McsDriverOptions,
@@ -403,5 +404,107 @@ describe("createMcsDriver.listen", () => {
     );
     expect(JSON.stringify(info.mock.calls)).not.toContain("SECRET");
     connection.destroy();
+  });
+});
+
+describe("createMcsDriver.testLogin", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+  });
+
+  it("checks in, connects, logs in and closes, resolving on a good login", async () => {
+    const h = makeListenHarness();
+    let settled = false;
+    const test = h.driver.testLogin(creds).then(() => {
+      settled = true;
+    });
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.checkins).toHaveLength(1);
+    const socket = h.sockets[0]!;
+    socket.open();
+    expect(settled).toBe(false);
+    // A push in the same chunk as the login is never delivered: the test
+    // connection closes at the login.
+    socket.send(loginResponse(), dataMessage({ persistentId: "p1" }));
+    await test;
+
+    expect(socket.destroyed).toBe(true);
+    expect(h.pushes).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("rejects with a credentials ConnectionError when Google rejects the login, and does not retry", async () => {
+    const h = makeListenHarness();
+    const test = h.driver.testLogin(creds).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(0);
+    h.sockets[0]!.open();
+    h.sockets[0]!.send(loginResponse({ error: { code: 1, type: "auth" } }));
+
+    const err = await test;
+    expect(err).toBeInstanceOf(ConnectionError);
+    expect(err).toMatchObject({ failure: "credentials" });
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(h.checkins).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("rejects with a credentials ConnectionError when the check-in is refused with 401", async () => {
+    const h = makeListenHarness({
+      httpsRequest: async () => ({ status: 401, headers: {}, body: new Uint8Array() }),
+    });
+    const test = h.driver.testLogin(creds).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(await test).toMatchObject({ failure: "credentials" });
+    expect(h.sockets).toHaveLength(0);
+  });
+
+  it("rejects with a network ConnectionError when Google cannot be reached", async () => {
+    const h = makeListenHarness({
+      httpsRequest: async () => {
+        throw new Error("ENOTFOUND");
+      },
+    });
+    const test = h.driver.testLogin(creds).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(await test).toMatchObject({ failure: "network" });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("rejects with a refused ConnectionError when the login gets no answer", async () => {
+    const h = makeListenHarness();
+    const test = h.driver.testLogin(creds).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(0);
+    h.sockets[0]!.open();
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(await test).toMatchObject({ failure: "refused" });
+    expect(h.sockets[0]!.destroyed).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("refuses unusable device ids at once, opening nothing", async () => {
+    const h = makeListenHarness();
+    const err = await h.driver.testLogin({ fcm: {}, gcm: {} }).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(ConnectionError);
+    expect(err).toMatchObject({ failure: "credentials" });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.checkins).toHaveLength(0);
+  });
+});
+
+describe("samePushDevice", () => {
+  it("compares only the androidId and securityToken, in either spelling", () => {
+    const a = { gcm: { androidId: "1", securityToken: "2" }, fcm: { token: "x" } };
+    expect(samePushDevice(a, { gcm: { android_id: "1", security_token: "2" } })).toBe(true);
+    expect(samePushDevice(a, { gcm: { androidId: "1", securityToken: "2", extra: true } })).toBe(
+      true,
+    );
+    expect(samePushDevice(a, { gcm: { androidId: "1", securityToken: "3" } })).toBe(false);
+    expect(samePushDevice(a, { gcm: { androidId: "9", securityToken: "2" } })).toBe(false);
   });
 });

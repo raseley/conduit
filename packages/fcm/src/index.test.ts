@@ -42,6 +42,7 @@ function makeFakeDriver(): {
         reconnectNow: () => {},
       };
     }),
+    testLogin: vi.fn(async () => {}),
   };
   return {
     driver,
@@ -185,6 +186,90 @@ describe("FcmService.register", () => {
 
     const creds = await svc.register({ onSteamLogin });
     expect(creds.steamAuthToken).toBe("STEAM-FRESH");
+  });
+});
+
+// Recovery from rejected push credentials needs a new device that can be
+// checked with Google before anything is sent to Facepunch, so registration
+// comes in three steps; register() is the three run in a row.
+describe("FcmService.prepareDevice / testDevice / completeRegistration", () => {
+  function makeService() {
+    const { driver } = makeFakeDriver();
+    const expoExchange = vi.fn(async () => "ExponentPushToken[new]");
+    const companionRegister = vi.fn(async () => ({
+      steamAuthToken: "STEAM-FRESH",
+      steamTokenExpiresAt: "2026-06-27T00:00:00.000Z",
+    }));
+    const lines: unknown[] = [];
+    const record = (obj: unknown, msg?: string): void => {
+      lines.push({ obj, msg });
+    };
+    const logger = { debug: record, info: record, warn: record, error: record };
+    const svc = new FcmService({ driver, expoExchange, companionRegister, logger });
+    return { svc, driver, expoExchange, companionRegister, lines };
+  }
+
+  it("prepareDevice registers with Google and Expo only, touching no Facepunch call", async () => {
+    const { svc, driver, expoExchange, companionRegister } = makeService();
+
+    const candidate = await svc.prepareDevice();
+
+    expect(driver.register).toHaveBeenCalledOnce();
+    expect(expoExchange).toHaveBeenCalledWith("device-token-abc");
+    expect(companionRegister).not.toHaveBeenCalled();
+    expect(candidate).toEqual({
+      fcm: { fcm: { token: "device-token-abc" }, keys: { privateKey: "pk" } },
+      gcm: { androidId: "111", securityToken: "222" },
+      expoPushToken: "ExponentPushToken[new]",
+    });
+  });
+
+  it("testDevice runs the driver's login test with the candidate's device ids", async () => {
+    const { svc, driver } = makeService();
+    const candidate = await svc.prepareDevice();
+
+    await svc.testDevice(candidate);
+
+    expect(driver.testLogin).toHaveBeenCalledWith({ fcm: candidate.fcm, gcm: candidate.gcm });
+  });
+
+  it("testDevice passes the driver's failure, with its kind, through unchanged", async () => {
+    const { svc, driver } = makeService();
+    const rejected = new ConnectionError("rejected", { failure: "credentials" });
+    vi.mocked(driver.testLogin).mockRejectedValueOnce(rejected);
+
+    await expect(svc.testDevice(await svc.prepareDevice())).rejects.toBe(rejected);
+  });
+
+  it("completeRegistration registers the candidate with Facepunch and returns the bundle", async () => {
+    const { svc, companionRegister } = makeService();
+    const candidate = await svc.prepareDevice();
+
+    const creds = await svc.completeRegistration(candidate, "STEAM-STORED");
+
+    expect(companionRegister).toHaveBeenCalledWith({
+      expoPushToken: "ExponentPushToken[new]",
+      steamAuthToken: "STEAM-STORED",
+      deviceId: "111",
+    });
+    expect(creds).toEqual({
+      ...candidate,
+      steamAuthToken: "STEAM-FRESH",
+      steamTokenExpiresAt: "2026-06-27T00:00:00.000Z",
+    });
+  });
+
+  it("never logs a candidate's secrets", async () => {
+    const { svc, lines } = makeService();
+    const candidate = await svc.prepareDevice();
+    await svc.testDevice(candidate);
+    await svc.completeRegistration(candidate, "STEAM-STORED");
+
+    const logged = JSON.stringify(lines);
+    expect(logged).toContain("fcm: device prepared");
+    for (const secret of ["device-token-abc", "ExponentPushToken[new]", "222", "pk", "STEAM"]) {
+      expect(logged).not.toContain(secret);
+    }
   });
 });
 
