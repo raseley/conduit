@@ -10,6 +10,11 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Propose a release only once it has been published for seven days: a
+    # hijacked or mistaken release is usually caught within days. Without this
+    # key Dependabot waits three days. Security updates are not held back by it.
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(deps)"
@@ -24,6 +29,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # The same seven-day wait as the npm entry above, for the same reason.
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "ci(deps)"
     groups:
