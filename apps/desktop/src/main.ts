@@ -237,8 +237,10 @@ export class DesktopApp {
 
   /**
    * Hand the PC's sleep and wake to the coordinator, which reconnects
-   * everything at once on waking. Called once the app is ready
-   * (`powerMonitor` cannot be used before).
+   * everything at once on waking. Called after {@link init} (the coordinator
+   * exists) and once the app is ready (`powerMonitor` cannot be used before),
+   * and before {@link start}: starting connects to Discord and every game
+   * server, and a PC that sleeps in the middle of that needs its wake too.
    */
   watchSleep(): void {
     powerMonitor.on("suspend", () => this.coordinator.onSuspend());
@@ -928,8 +930,10 @@ export async function runApp(): Promise<void> {
   await app.whenReady();
   const desktop = new DesktopApp(resolveDataDir());
   await desktop.init();
-  await desktop.start(isHiddenLaunch(process.argv));
+  // Before the start, not after it: the start waits on the network, and a
+  // sleep during it leaves sockets the wake has to restart (see watchSleep).
   desktop.watchSleep();
+  await desktop.start(isHiddenLaunch(process.argv));
 
   // Bring the wizard / status window forward when a second copy is launched.
   app.on("second-instance", (_event, argv) => {

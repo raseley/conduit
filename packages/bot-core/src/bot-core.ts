@@ -280,10 +280,10 @@ export interface BotCoreEventMap {
    */
   credentialsChanged: [CredentialsChange];
   /**
-   * The PC woke from sleep and every server's client was told to reconnect
-   * (see {@link BotCore.resumeFromSleep}). `suspendedAt` is when the sleep
-   * began, if the host saw it start; `resumedAt` is bot-core's clock at the
-   * wake. Both ms epoch.
+   * The PC woke from sleep, and every server's client and the push listener
+   * (if armed) were told to reconnect (see {@link BotCore.resumeFromSleep}).
+   * `suspendedAt` is when the sleep began, if the host saw it start;
+   * `resumedAt` is bot-core's clock at the wake. Both ms epoch.
    */
   systemResumed: [{ suspendedAt?: number; resumedAt: number }];
 }
@@ -594,14 +594,21 @@ export class BotCore extends EventEmitter {
       if (entry.graceTimer !== undefined) this.timers.clearTimer(entry.graceTimer);
     }
     this.connection.clear();
-    for (const managed of this.clients.values()) {
+    // Every client is told to disconnect, and forgotten, before the first
+    // close is waited for (a client stops for good the moment `disconnect()`
+    // is called). Closed one after another, a client still waiting its turn
+    // could reconnect meanwhile, by its own backoff or because the PC woke
+    // ({@link resumeFromSleep}), and report its server connected after the
+    // statuses above were cleared.
+    const closing = [...this.clients.values()].map(async (managed) => {
       try {
         await managed.client.disconnect();
       } catch (err) {
         this.log.warn({ err, serverId: managed.server.id }, "disconnect failed");
       }
-    }
+    });
     this.clients.clear();
+    await Promise.all(closing);
     await this.stopPushListener();
     this.started = false;
   }
@@ -747,33 +754,58 @@ export class BotCore extends EventEmitter {
     if (owned) this.log.info({ by: owned.by }, "push listener stopped");
   }
 
+  // ── wake from sleep ────────────────────────────────────────────────────────
+
   /**
    * The PC woke from sleep: every connection is suspect (a socket can look open
    * long after the network under it went away), so reconnect every server's
-   * client now rather than wait for each to notice. A sleep is not an outage
-   * either: each pending grace period restarts from the wake (a `reconnecting`
-   * server gets a fresh {@link BotCoreOptions.offlineGraceMs}), so a timer
-   * armed before the sleep cannot report a server offline the moment the PC
-   * wakes, before its reconnect has had a chance. A server already `offline`
-   * stays offline; its notice went out before the sleep. Emits
-   * `systemResumed` last.
+   * client and the push listener now rather than wait for each to notice. A
+   * sleep is not an outage either: each pending grace period restarts from the
+   * wake (a `reconnecting` server gets a fresh
+   * {@link BotCoreOptions.offlineGraceMs}), so a timer armed before the sleep
+   * cannot report a server offline the moment the PC wakes, before its
+   * reconnect has had a chance. A server already `offline` stays offline; its
+   * notice went out before the sleep. Emits `systemResumed` last.
+   *
+   * Synchronous, and safe to call at any moment, whatever else is in flight (a
+   * `connectServer`, a `stop()`, a `reset()`): the host calls it straight from
+   * the wake, not behind its own start-up or shutdown, since those may be
+   * waiting on a socket from before the sleep. It only pokes what is live. A
+   * client that was disconnected on purpose or has given up ignores
+   * `reconnectNow`; `stop()` forgets every client before it waits for anything;
+   * and the push listener is touched only while bot-core holds it armed (one
+   * poked in the moment before a stop closes it is closed all the same). So a
+   * wake creates nothing, and never brings back what a stop or reset took down.
    */
   resumeFromSleep(info: { suspendedAt?: number }): void {
     const resumedAt = this.now();
+    const pushListener = this.pushListener !== undefined;
     this.log.info(
       {
         servers: this.clients.size,
+        pushListener,
         ...(info.suspendedAt !== undefined ? { sleptMs: resumedAt - info.suspendedAt } : {}),
       },
       "system resumed: reconnecting every server",
     );
     for (const managed of this.clients.values()) {
-      // One client failing must not cost the others their reconnect, nor the
-      // graces their restart.
+      // One client failing must not cost the others their reconnect, the push
+      // listener its own, nor the graces their restart.
       try {
         managed.client.reconnectNow("resume");
       } catch (err) {
         this.log.warn({ err, serverId: managed.server.id }, "reconnect on resume failed");
+      }
+    }
+    // Only while armed: not armed means the host never started the listener, or
+    // a stop or reset took it down, and a wake must not start it. fcm keeps a
+    // connection or an attempt that is only moments old, so a wake reported
+    // twice, or one that lands as the listener is being armed, changes nothing.
+    if (pushListener) {
+      try {
+        this.fcm.reconnectNow();
+      } catch (err) {
+        this.log.warn({ err }, "push listener reconnect on resume failed");
       }
     }
     for (const [serverId, entry] of this.connection) {
@@ -2255,8 +2287,10 @@ export class BotCore extends EventEmitter {
       );
     });
     client.on("disconnected", (info: { code: number; reason: string }) => {
+      // With the route: a handshake the client gave up (reason "handshake
+      // timeout") never connected, so no other line says which route hung.
       this.log.info(
-        { serverId: server.id, code: info?.code, reason: info?.reason },
+        { serverId: server.id, route: client.route, code: info?.code, reason: info?.reason },
         "rust+ disconnected",
       );
       // A pending auto-revert can't actuate while offline; clear it so a stale

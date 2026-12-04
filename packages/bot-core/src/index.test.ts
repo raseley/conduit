@@ -89,6 +89,7 @@ class FakeTimers {
 class FakeFcm extends EventEmitter {
   startListening = vi.fn(async (_c: FcmCredentials, _ids?: string[]) => {});
   stopListening = vi.fn(async () => {});
+  reconnectNow = vi.fn((): void => {});
   refresh = vi.fn(async (c: FcmCredentials): Promise<FcmCredentials> => ({
     ...c,
     steamAuthToken: "rotated",
@@ -358,6 +359,22 @@ describe("@conduit/bot-core", () => {
 
     expect(fake.reconnectNow).toHaveBeenCalledWith("resume");
     expect(resumed).toEqual([{ suspendedAt: 1_000, resumedAt: expect.any(Number) }]);
+  });
+
+  it("resumeFromSleep reconnects the push listener only while it is armed", async () => {
+    const { fcm, core } = setup({ servers: [SERVER], credentials: makeStoredCreds() });
+    await core.start();
+
+    core.resumeFromSleep({});
+    expect(fcm.reconnectNow).not.toHaveBeenCalled();
+
+    await core.startPushListener();
+    core.resumeFromSleep({});
+    expect(fcm.reconnectNow).toHaveBeenCalledTimes(1);
+
+    await core.stop();
+    core.resumeFromSleep({});
+    expect(fcm.reconnectNow).toHaveBeenCalledTimes(1);
   });
 
   // ── toggle + state-lock close path ─────────────────────────────────────────

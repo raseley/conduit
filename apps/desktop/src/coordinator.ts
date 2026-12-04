@@ -13,7 +13,8 @@
  *  - it mirrors the start-on-login preference into the OS login item, at startup
  *    and whenever bot-core reports it changed (the Setup hub toggle);
  *  - it follows the PC's sleep (`onSuspend`/`onResume`) and on wake has
- *    bot-core reconnect every server;
+ *    bot-core reconnect every server and the push listener, at once and not
+ *    behind a `bringOnline`, `stop()` or `resetAll()` in flight;
  *  - it tracks per-source health so the tray can render a {@link StatusSnapshot}.
  *
  * This module imports NO `electron`/`discord.js`/`fcm` IO directly beyond the
@@ -376,10 +377,23 @@ export class Coordinator {
    * The PC woke from sleep (`main.ts` relays `powerMonitor` `resume`). Every
    * connection is suspect after a sleep, so reconnect them all now rather than
    * wait for each to notice its line is dead: bot-core reconnects every game
-   * server and restarts their grace periods from the wake, told when the sleep
-   * began if {@link onSuspend} saw it. This is also where the push listener's
-   * reconnect belongs. Discord needs nothing: discord.js reconnects its own
-   * gateway.
+   * server and the push listener and restarts the servers' grace periods from
+   * the wake, told when the sleep began if {@link onSuspend} saw it. Discord
+   * needs nothing: discord.js reconnects its own gateway.
+   *
+   * It acts at once, and is deliberately NOT a turn on the lifecycle queue. A
+   * `bringOnline` run in flight may be waiting on a step that began before the
+   * sleep (a game server's handshake, on a socket the sleep killed): a wake
+   * queued behind that run would wait for the very connection it is there to
+   * restart. Run now, it restarts that handshake, and the run carries on.
+   *
+   * That is safe beside the queue because the wake creates nothing. bot-core
+   * reconnects only what is live when it is called: a client that exists and
+   * was not disconnected on purpose, and the push listener only while armed.
+   * So during a `bringOnline` it touches what the run has made so far and
+   * nothing else; a `stop()` or `resetAll()` still to run takes those down
+   * exactly as it would have; and after one, nothing is left for a wake to
+   * touch. It never arms the listener, connects a server or starts the adapter.
    */
   onResume(): void {
     const suspendedAt = this.suspendedAt;
