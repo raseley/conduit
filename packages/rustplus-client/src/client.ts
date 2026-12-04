@@ -761,10 +761,13 @@ export class RustPlusClient extends EventEmitter {
    * {@link HANDSHAKE_TIMEOUT_REASON}, a pending `connect()` rejected with that
    * error, then the next attempt after the usual backoff.
    *
-   * A slow answer says nothing about the auth token and is not a silent line,
-   * so neither the auth-refusal count nor the heartbeat's kill count moves: a
-   * refusal sequence carries on where it was, and a host waiting for proof of
-   * life after a heartbeat kill still waits.
+   * A slow answer says nothing about the auth token, so it is not a refusal;
+   * and like every other failed connect it ends a run of refusals, because
+   * only refusals in a row count against the token (a relay that hangs between
+   * two refusals is the passing fault the retries exist for, and a wrong "sign
+   * in again" costs more than a later one). Nor is it a silent line: the
+   * heartbeat's kill count does not move, so a host waiting for proof of life
+   * after a heartbeat kill still waits.
    */
   private onHandshakeTimeout(ws: WebSocket, timer: ReturnType<typeof setTimeout>): void {
     // A timer for a socket that opened, closed or was replaced was cleared; one
@@ -788,6 +791,8 @@ export class RustPlusClient extends EventEmitter {
     this.state = "idle";
     this.emit("disconnected", { code: 1006, reason: HANDSHAKE_TIMEOUT_REASON });
     this.rejectPendingConnect(err);
+    // Only refusals in a row count against the token.
+    this.authRefusals = 0;
     this.scheduleReconnect();
   }
 

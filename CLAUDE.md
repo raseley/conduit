@@ -91,7 +91,8 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   WebSocket handshake, on the client's own timer since `ws` sets no limit: a socket that
   has not opened by then is terminated and handled as any failed connect (a
   `ConnectionError`, `disconnected` with reason `handshake timeout`, a pending `connect()`
-  rejected, the usual backoff), without counting as an auth refusal or a heartbeat kill.
+  rejected, the usual backoff; it ends a run of auth refusals), without counting as an
+  auth refusal or a heartbeat kill.
   So a server that accepts the connection and never answers cannot hang `connect()`.
   A connection check (`heartbeat: { idleMs, timeoutMs } | false`, default 20 s / 10 s,
   both routes) catches a line that dies without a close: the line is dead when a request

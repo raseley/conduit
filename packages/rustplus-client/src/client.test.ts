@@ -3411,7 +3411,7 @@ describe("RustPlusClient — handshake timeout", () => {
     expect(h.sockets).toHaveLength(2);
   });
 
-  it("is not an auth refusal: the refusal count carries on where it was", async () => {
+  it("is not an auth refusal, and starts the refusal count over like any failed connect", async () => {
     const h = companionHarness();
     const events = record(h.client);
     void rejection(h.client.connect());
@@ -3428,11 +3428,14 @@ describe("RustPlusClient — handshake timeout", () => {
     await vi.advanceTimersByTimeAsync(200);
     expect(h.sockets).toHaveLength(3);
 
-    // The next refusal is the second, not the first again (10 s, not 5 s)…
+    // Only refusals in a row count against the token: the next refusal is the
+    // first again (5 s, not 10 s)…
     h.socket().refuseHandshake(403);
-    expect(events.at(-1)).toBe(`reconnecting: 3 in ${AUTH_RETRY_DELAYS_MS[1]}`);
-    // …and the timeout did not count as one: two more refusals are still
-    // needed before the token is reported refused.
+    expect(events.at(-1)).toBe(`reconnecting: 3 in ${AUTH_RETRY_DELAYS_MS[0]}`);
+    // …and the whole sequence is needed again before the token is reported
+    // refused: three more refusals, not two.
+    await vi.advanceTimersByTimeAsync(AUTH_RETRY_DELAYS_MS[0]!);
+    h.socket().refuseHandshake(403);
     await vi.advanceTimersByTimeAsync(AUTH_RETRY_DELAYS_MS[1]!);
     h.socket().refuseHandshake(403);
     expect(events).not.toContain("authRejected");
