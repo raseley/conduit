@@ -6,11 +6,22 @@ import {
   InMemoryStateStore,
   defaultAppConfig,
   type PairedServer,
+  type PushHealth,
+  type ServerStatus,
   type StoredCredentials,
 } from "@conduit/bot-core";
 import { RustPlusClient } from "@conduit/rustplus-client";
 
-import { Coordinator, type Logger } from "./coordinator.js";
+import {
+  Coordinator,
+  DISCORD_RETRY_INITIAL_MS,
+  DISCORD_RETRY_MAX_MS,
+  discordRetryDelayMs,
+  overallCaption,
+  pushStatusRow,
+  type CoordinatorTimers,
+  type Logger,
+} from "./coordinator.js";
 import type { StatusSnapshot } from "./ipc-contract.js";
 
 /** Minimal fake bot-core: an EventEmitter with the surface the coordinator uses. */
@@ -40,10 +51,54 @@ class FakeCore extends EventEmitter {
   listServers = vi.fn(() => this.servers);
   listEntities = vi.fn(() => []);
   /** What `getServerStatus` reports per server (default: offline). */
-  readonly statuses = new Map<string, "connected" | "reconnecting" | "offline">();
-  getServerStatus = vi.fn((serverId: string) => ({
-    status: this.statuses.get(serverId) ?? "offline",
-  }));
+  readonly statuses = new Map<string, ServerStatus>();
+  getServerStatus = vi.fn(
+    (serverId: string): ServerStatus => this.statuses.get(serverId) ?? { status: "offline" },
+  );
+  /** Move a server to `next` and emit `serverStatusChanged`, as bot-core does. */
+  setServerStatus(serverId: string, next: ServerStatus): void {
+    const previous = this.getServerStatus(serverId).status;
+    this.statuses.set(serverId, next);
+    this.emit("serverStatusChanged", { serverId, previous, ...next });
+  }
+  /** The push health bot-core holds (default: stopped, as before the listener is armed). */
+  pushHealth: PushHealth = { level: "stopped" };
+  getPushHealth = vi.fn((): PushHealth => ({ ...this.pushHealth }));
+  /** Move push to `next` and emit `pushHealthChanged`, as bot-core does. */
+  setPushHealth(next: PushHealth): void {
+    const previous = this.pushHealth.level;
+    this.pushHealth = next;
+    this.emit("pushHealthChanged", { ...next, previous });
+  }
+  recoverPush = vi.fn().mockResolvedValue(undefined);
+}
+
+/** A manual timer seam: timers fire only when a test fires them. */
+function manualTimers() {
+  const pending = new Map<number, { cb: () => void; ms: number }>();
+  let next = 1;
+  const timers: CoordinatorTimers = {
+    setTimer: (cb, ms) => {
+      const id = next++;
+      pending.set(id, { cb, ms });
+      return id;
+    },
+    clearTimer: (handle) => {
+      pending.delete(handle as number);
+    },
+  };
+  return {
+    timers,
+    /** Delays of the timers still armed. */
+    pendingMs: (): number[] => [...pending.values()].map((t) => t.ms),
+    /** Fire (and consume) every armed timer. */
+    fireAll: (): void => {
+      for (const [id, timer] of [...pending]) {
+        pending.delete(id);
+        timer.cb();
+      }
+    },
+  };
 }
 
 function creds(steamExpiry: string): StoredCredentials {
@@ -136,6 +191,8 @@ function makeCoordinator(
      */
     resetWipesStore?: boolean;
     logger?: Logger;
+    /** The Discord retry's random source (default: the middle of the jitter band). */
+    random?: () => number;
   } = {},
 ) {
   const store = opts.store ?? new InMemoryStateStore();
@@ -149,6 +206,7 @@ function makeCoordinator(
   const createDiscordAdapter = vi.fn(opts.createAdapter ?? (() => adapter));
   /** Every value handed to the OS login-item seam, in order. */
   const loginItem: boolean[] = [];
+  const clock = manualTimers();
   const coordinator = new Coordinator({
     applyStartOnLogin: opts.applyStartOnLogin ?? ((enabled) => loginItem.push(enabled)),
     store,
@@ -160,9 +218,11 @@ function makeCoordinator(
     } as never,
     createDiscordAdapter: createDiscordAdapter as never,
     now: () => opts.now ?? Date.now(),
+    timers: clock.timers,
+    random: opts.random ?? (() => 0.5),
     ...(opts.logger ? { logger: opts.logger } : {}),
   });
-  return { coordinator, store, core, adapter, createDiscordAdapter, loginItem };
+  return { coordinator, store, core, adapter, createDiscordAdapter, loginItem, clock };
 }
 
 // The Steam sign-in (companion auth token) must be renewed every 14 days:
@@ -1233,18 +1293,45 @@ describe("Coordinator", () => {
     await new Promise((r) => setTimeout(r, 0));
   });
 
-  it("a failed push-listener start marks the push row down and still brings the rest online", async () => {
+  it("a failed push-listener start still brings the rest online; the push row is bot-core's", async () => {
     const store = bootstrappedStore("2099-01-01T00:00:00.000Z");
     const core = new FakeCore();
     core.servers = [{ id: "srv-1", name: "Server One" }];
-    core.startPushListener.mockRejectedValueOnce(new Error("push service unreachable"));
+    core.startPushListener.mockRejectedValueOnce(new Error("unusable device ids"));
     const { coordinator, adapter } = makeCoordinator({ store, core });
 
     await coordinator.start();
 
-    expect(coordinator.snapshot().rows.find((r) => r.id === "fcm")?.level).toBe("down");
+    expect(coordinator.snapshot().rows.find((r) => r.id === "fcm")).toMatchObject({
+      level: "down",
+      caption: "stopped",
+    });
     expect(adapter.start).toHaveBeenCalled();
     expect(core.connectServer).toHaveBeenCalledWith("srv-1");
+  });
+
+  it("arming the push listener does not turn the row green: bot-core's health does", async () => {
+    const store = bootstrappedStore("2099-01-01T00:00:00.000Z");
+    const core = new FakeCore();
+    const { coordinator } = makeCoordinator({ store, core });
+    await coordinator.start();
+    const row = () => coordinator.snapshot().rows.find((r) => r.id === "fcm");
+
+    expect(core.startPushListener).toHaveBeenCalled();
+    expect(row()?.level).toBe("down"); // still stopped in bot-core
+    const snaps: StatusSnapshot[] = [];
+    coordinator.onStatus((snap) => snaps.push(snap));
+
+    core.setPushHealth({ level: "connecting", since: 1 });
+    expect(snaps.at(-1)?.rows.find((r) => r.id === "fcm")).toMatchObject({
+      level: "idle",
+      caption: "connecting…",
+    });
+    core.setPushHealth({ level: "listening" });
+    expect(snaps.at(-1)?.rows.find((r) => r.id === "fcm")).toMatchObject({
+      level: "online",
+      caption: "listening",
+    });
   });
 
   // bot-core is the only writer of the stored credentials.
@@ -1276,9 +1363,11 @@ describe("Coordinator", () => {
     await coordinator.start(); // not bootstrapped → fcm/discord down
 
     const snap = coordinator.snapshot();
-    // fcm + discord are "down" since we never brought the runtime online.
+    // push + discord are "down" since we never brought the runtime online.
     expect(snap.overall).toBe("down");
-    expect(snap.rows.some((r) => r.label === "Push listener (FCM)")).toBe(true);
+    expect(snap.rows.some((r) => r.label === "Push notifications (pairing & death notices)")).toBe(
+      true,
+    );
     expect(snap.rows.some((r) => r.label === "Discord gateway")).toBe(true);
   });
 
@@ -1289,14 +1378,82 @@ describe("Coordinator", () => {
     await coordinator.start();
     const row = () => coordinator.snapshot().rows.find((r) => r.id === "server:srv-1");
 
-    core.emit("serverStatusChanged", { serverId: "srv-1", status: "connected" });
+    core.setServerStatus("srv-1", { status: "connected" });
     expect(row()).toMatchObject({ level: "online", caption: "connected" });
 
-    core.emit("serverStatusChanged", { serverId: "srv-1", status: "reconnecting" });
+    core.setServerStatus("srv-1", { status: "reconnecting", lastSeenAt: 1 });
     expect(row()).toMatchObject({ level: "idle", caption: "reconnecting…" });
 
-    core.emit("serverStatusChanged", { serverId: "srv-1", status: "offline" });
+    core.setServerStatus("srv-1", { status: "offline", lastSeenAt: 1 });
     expect(row()).toMatchObject({ level: "down", caption: "disconnected" });
+  });
+
+  it("game server rows follow bot-core only: a start-up connect is amber, a failed one stays so", async () => {
+    const store = bootstrappedStore("2099-01-01T00:00:00.000Z");
+    const core = new FakeCore();
+    core.servers = [{ id: "srv-1", name: "Server One" }];
+    // bot-core counts the start-up as a fresh drop, and keeps it there when the
+    // first connect fails (the client keeps trying).
+    core.connectServer.mockImplementationOnce(async (serverId: string) => {
+      core.setServerStatus(serverId, { status: "reconnecting", connectingSince: 1 });
+      throw new Error("connect ECONNREFUSED");
+    });
+    const { coordinator } = makeCoordinator({ store, core });
+    await coordinator.start();
+
+    expect(coordinator.snapshot().rows.find((r) => r.id === "server:srv-1")).toMatchObject({
+      level: "idle",
+      caption: "connecting…",
+    });
+
+    core.setServerStatus("srv-1", { status: "offline", connectingSince: 1 });
+    expect(coordinator.snapshot().rows.find((r) => r.id === "server:srv-1")?.level).toBe("down");
+    await coordinator.stop();
+  });
+
+  it("names the worst row in the overall caption", async () => {
+    const core = new FakeCore();
+    core.servers = [{ id: "srv-1", name: "Server One" }];
+    core.statuses.set("srv-1", { status: "connected" });
+    const { coordinator } = makeCoordinator({ core });
+    await coordinator.start();
+
+    core.setPushHealth({ level: "unreachable", since: 1 });
+    // Discord is down too (never brought online): both are named by count.
+    expect(coordinator.snapshot().overallCaption).toBe(
+      "Push notifications: can't reach Google (+1 more)",
+    );
+  });
+
+  it("offers the push fix while Google rejects the registration", async () => {
+    const core = new FakeCore();
+    const { coordinator } = makeCoordinator({ core });
+    await coordinator.start();
+    expect(coordinator.snapshot().pushAction).toBeUndefined();
+
+    core.setPushHealth({ level: "rejected", since: 1, needsAction: { cause: "steam" } });
+    expect(coordinator.snapshot().pushAction).toBe("steam");
+    core.setPushHealth({ level: "rejected", since: 1, needsAction: { cause: "ourBug" } });
+    expect(coordinator.snapshot().pushAction).toBe("retry");
+    core.setPushHealth({ level: "recovering", since: 1 });
+    expect(coordinator.snapshot().pushAction).toBeUndefined();
+  });
+
+  it("recoverPush hands the Steam sign-in to bot-core and refreshes the tray either way", async () => {
+    const core = new FakeCore();
+    const { coordinator } = makeCoordinator({ core });
+    await coordinator.start();
+    const snaps: StatusSnapshot[] = [];
+    coordinator.onStatus((snap) => snaps.push(snap));
+    const onSteamLogin = async () => ({ token: "t" });
+
+    await coordinator.recoverPush({ onSteamLogin });
+    expect(core.recoverPush).toHaveBeenCalledWith({ onSteamLogin });
+
+    core.recoverPush.mockRejectedValueOnce(new Error("google refused"));
+    const before = snaps.length;
+    await expect(coordinator.recoverPush({})).rejects.toThrow("google refused");
+    expect(snaps.length).toBeGreaterThan(before);
   });
 
   it("degrades the Discord row when a post error is reported", async () => {
@@ -1483,5 +1640,143 @@ describe("Coordinator", () => {
     const in9 = new Date(now + 9 * 24 * 60 * 60 * 1000).toISOString();
     expect(coordinator.tokenCaptionFor(in9)).toBe("Steam token renews in 9 days");
     expect(coordinator.tokenCaptionFor(undefined)).toBe("Not connected yet");
+  });
+});
+
+describe("tray rows and captions", () => {
+  it.each<[PushHealth, "online" | "idle" | "down", string]>([
+    [{ level: "listening" }, "online", "listening"],
+    [{ level: "connecting", since: 1 }, "idle", "connecting…"],
+    [{ level: "unreachable", since: 1 }, "down", "can't reach Google · retrying"],
+    [{ level: "googleErrors", since: 1 }, "down", "Google not responding · retrying"],
+    [{ level: "recovering", since: 1 }, "idle", "rejected by Google · re-registering"],
+    [
+      { level: "rejected", since: 1, needsAction: { cause: "steam" } },
+      "down",
+      "rejected by Google · sign in with Steam again",
+    ],
+    [
+      { level: "rejected", since: 1, needsAction: { cause: "google" } },
+      "down",
+      "rejected by Google · retrying daily, or retry now",
+    ],
+    [{ level: "stopped" }, "down", "stopped"],
+  ])("push %j is %s, %s", (health, level, caption) => {
+    expect(pushStatusRow(health)).toEqual({
+      id: "fcm",
+      level,
+      label: "Push notifications (pairing & death notices)",
+      shortLabel: "Push notifications",
+      caption,
+    });
+  });
+
+  it("the overall caption names the worst row, or says all is well", () => {
+    const push = pushStatusRow({ level: "unreachable", since: 1 });
+    const server = { id: "server:a", level: "idle" as const, label: "A", caption: "reconnecting…" };
+    const discord = {
+      id: "discord",
+      level: "online" as const,
+      label: "Discord gateway",
+      caption: "connected",
+    };
+    expect(overallCaption([server, push, discord])).toBe("Push notifications: can't reach Google");
+    expect(overallCaption([server, discord])).toBe("A: reconnecting…");
+    expect(overallCaption([discord])).toBe("all systems go");
+  });
+});
+
+describe("Discord start retries", () => {
+  it("waits 5 s, doubling, capped at 5 minutes, spread by ±30%", () => {
+    expect(discordRetryDelayMs(0, 0.5)).toBe(DISCORD_RETRY_INITIAL_MS);
+    expect(discordRetryDelayMs(1, 0.5)).toBe(10_000);
+    expect(discordRetryDelayMs(3, 0.5)).toBe(40_000);
+    expect(discordRetryDelayMs(20, 0.5)).toBe(DISCORD_RETRY_MAX_MS);
+    expect(discordRetryDelayMs(0, 0)).toBe(3_500);
+    expect(discordRetryDelayMs(0, 0.999_999)).toBe(6_500);
+    expect(discordRetryDelayMs(20, 0)).toBe(210_000);
+  });
+
+  /** A runtime whose Discord starts fail as `outcomes` say (true: it starts). */
+  async function failingStart(outcomes: (Error | true)[]) {
+    const store = bootstrappedStore("2099-01-01T00:00:00.000Z");
+    const core = new FakeCore();
+    const adapters: FakeAdapter[] = [];
+    const made = makeCoordinator({
+      store,
+      core,
+      createAdapter: () => {
+        const outcome = outcomes[adapters.length] ?? true;
+        const adapter = new FakeAdapter(core, () =>
+          outcome === true ? undefined : Promise.reject(outcome),
+        );
+        adapters.push(adapter);
+        return adapter;
+      },
+    });
+    await made.coordinator.start();
+    /** Fire the armed retry and let its turn on the lifecycle queue run. */
+    const retry = async (): Promise<void> => {
+      made.clock.fireAll();
+      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
+    };
+    return { ...made, adapters, retry };
+  }
+
+  const offline = (): Error =>
+    Object.assign(new Error("getaddrinfo ENOTFOUND discord.com"), { code: "ENOTFOUND" });
+
+  it("a start that fails offline is retried with backoff until it starts", async () => {
+    const h = await failingStart([offline(), offline(), true]);
+    const discordRow = () => h.coordinator.snapshot().rows.find((r) => r.id === "discord");
+    expect(discordRow()?.level).toBe("down");
+    expect(h.clock.pendingMs()).toEqual([5_000]);
+
+    await h.retry();
+    expect(h.adapters).toHaveLength(2);
+    expect(h.clock.pendingMs()).toEqual([10_000]);
+
+    await h.retry();
+    expect(h.adapters).toHaveLength(3);
+    expect(h.adapters.map((a) => a.running)).toEqual([false, false, true]);
+    expect(discordRow()?.level).toBe("online");
+    expect(h.clock.pendingMs()).toEqual([]);
+    // Each failed adapter was stopped before the next was made.
+    expect(h.adapters[0]!.stop).toHaveBeenCalled();
+    expect(h.adapters[1]!.stop).toHaveBeenCalled();
+    await h.coordinator.stop();
+  });
+
+  it("a refused token is not retried by itself", async () => {
+    const h = await failingStart([
+      Object.assign(new Error("An invalid token was provided."), { code: "TokenInvalid" }),
+    ]);
+    expect(h.clock.pendingMs()).toEqual([]);
+    expect(h.adapters).toHaveLength(1);
+    await h.coordinator.stop();
+  });
+
+  it("a stop cancels the pending retry, and a late one does nothing", async () => {
+    const h = await failingStart([offline()]);
+    expect(h.clock.pendingMs()).toHaveLength(1);
+    await h.coordinator.stop();
+    expect(h.clock.pendingMs()).toEqual([]);
+    expect(h.adapters).toHaveLength(1);
+  });
+
+  it("a reset cancels the pending retry", async () => {
+    const h = await failingStart([offline()]);
+    await h.coordinator.resetAll();
+    expect(h.clock.pendingMs()).toEqual([]);
+    expect(h.adapters).toHaveLength(1);
+  });
+
+  it("the wizard's finish while a retry waits starts Discord once, and the retry stands down", async () => {
+    const h = await failingStart([offline(), true]);
+    await h.coordinator.bringOnline("tok");
+    expect(h.adapters).toHaveLength(2);
+    expect(h.clock.pendingMs()).toEqual([]);
+    await h.coordinator.stop();
   });
 });

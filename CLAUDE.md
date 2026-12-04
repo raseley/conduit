@@ -127,8 +127,10 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   events, including `pushHandled` (the id to persist so a restart does not replay it).
   Current pairing pushes carry **no `ip`/`port`**; a payload that fails to decode is
   logged with its `payloadShape` (field names and value shapes, never values).
-  `register()` is first-run setup; `refresh()` renews the Steam token; `renew()` signs in
-  with Steam again on the existing device registration. No Discord/Electron/Rust+ client.
+  `register()` is first-run setup, in three steps also offered apart (`prepareDevice()`:
+  Google and Expo; `testDevice()`: one push login on the new device, `PushDriver.testLogin`;
+  `completeRegistration()`: Facepunch); `refresh()` renews the Steam token; `renew()` signs
+  in with Steam again on the existing device registration. No Discord/Electron/Rust+ client.
 - **`packages/bot-core`** — **the coordinator core and the single bridge** between Discord
   and the Rust server. Owns one `RustPlusClient` per paired server and routes **every**
   server through the companion socket (falling back to a direct address once the client
@@ -140,7 +142,11 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   subscribes to. It re-subscribes its entities itself on every reconnect (re-arming
   auto-revert timers); a pass still running when a new socket opens starts over, since the
   server broadcasts an entity only on the socket that asked for it. A dropped server is `reconnecting` for a 60 s grace before it is
-  `offline`; after the client dropped a silent line it stays `reconnecting` until the new
+  `offline`. **Start-up counts as a fresh drop**: a server bot-core begins connecting (at
+  start-up, or a new pairing) is `reconnecting` with the same grace and `connectingSince`,
+  so one that connects in time shows no red and writes no line, and one that does not goes
+  `offline` once ("since Conduit started at 09:14", or for a server paired mid-session,
+  `connectingAfterPairing`, "since it was paired at 14:32"); there is no start-up "online" line; after the client dropped a silent line it stays `reconnecting` until the new
   socket's first frame (an open socket proves nothing then; with no entity to re-request it
   asks the time, so a server that is back has something to answer at once), so a server
   that accepts the socket and never answers goes offline once instead of flapping. On wake
@@ -164,7 +170,33 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   new device) share one slot that a stop waits for, and an arm that arrives during a stop
   waits for the stop. A failed re-open (fcm rejects only unusable device ids, and then
   leaves the old device's connection running) keeps the listener owned but not open, and the next
-  `startPushListener()`/`beginPairing()` opens it again (no retry timer). **bot-core is the
+  `startPushListener()`/`beginPairing()` opens it again (no retry timer). **Push health
+  lives in bot-core** (`push-health.ts`; `getPushHealth()`, `pushHealthChanged`), mapped
+  from fcm's `pushStatusChanged` with the same 60 s grace as a server: `connecting` (amber)
+  for 60 s after a drop or an arm, then `unreachable` or `googleErrors` (red) by the last
+  failure; a login counts as `listening` only once it has held 10 s; three credential
+  rejections in a row are `rejected` (red, `needsAction.cause`: `steam`, `google`, `ourBug`)
+  or `recovering` (amber); `stopped` when not armed. `since` is when the drop was detected.
+  The tray, the panels and `#conduit-log` all read this one status; nothing downstream
+  keeps its own copy. bot-core also decides the `#conduit-log` push notices
+  (`getDuePushNotice()`, `pushNoticeDue`: an offline/back pair at most once per 15 min, a
+  rejected notice and its recovered line); the adapter records each post with
+  `recordPushNoticePosted` only after it went out, persisted in `AppConfig.pushRecovery` so
+  a restart closes a dangling one. **Recovery**: rejected device credentials are fixed only
+  by a new device registration, so after a 10-minute dwell with no good login, at most once
+  per 24 h (persisted, and written before any network call, since a swap cannot be undone
+  and loses the pushes Google still holds for the old device), unless the Steam token is
+  known bad, another credential job runs or the wizard holds the listener, bot-core
+  prepares a device with Google and Expo, tests its login (a new device rejected too stops
+  there, nothing sent to Facepunch), registers it with Facepunch on the stored Steam token,
+  saves the bundle in one write on the credential queue (clearing the handled push ids only
+  when `androidId`/`securityToken` changed) and restarts the listener on it
+  (`pushRecovered`). A failure leaves the stored credentials unchanged and asks for action.
+  `recoverPush(opts)` runs the same flow by hand (the tray's "Try again now", or "Sign in
+  with Steam again" while the fix is a Steam sign-in), reusing a device a failed run kept
+  in this rejection (dropped when it ends); its
+  `onSteamLogin` returns the Steam window's token straight to the registration, after the
+  account check. **bot-core is the
   single writer of the stored credentials**: refresh, renewal, the wizard's first
   registration (`registerCredentials`), the Discord bot token save (`saveDiscordBotToken`)
   and the reset all go through one **credential queue**. Each job runs through
@@ -207,7 +239,15 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   deletes or reposts panels runs through one `PanelQueue` per control channel
   (`panel-queue.ts`); only Discord's 10008 Unknown Message counts as a panel being gone, and
   `reconstructPanels` migrates old per-device panels and sweeps untracked Conduit panels from
-  the channel. Allowed
+  the channel. Push status: the Server message carries one `-#` ⚠️ line while push is red
+  (`pushPanelLine`, read from bot-core's `getPushHealth()` at render time, kept at every fit
+  level and counted in the limits), the Setup hub and the zero-servers status line show it
+  (`pushStatusText`), and an alarm reads "state unknown" while its server is not connected.
+  bot-core's push notices are posted one at a time, only while the gateway is connected and
+  again on `ShardReady`/`ShardResume`; `sendText` reports whether a line went out, and a
+  notice is recorded with bot-core only once posted (a closing line goes where its opener
+  went; a rejected notice whose fix is the Steam sign-in already asked for folds into that
+  notice). Allowed
   to import `discord.js`; **never reaches past `bot-core`**.
 - **`apps/desktop`** — Electron shell (the shipped `.exe`). At runtime a **headless
   coordinator** in the tray; the only visible surfaces are the one-time bootstrap wizard,
@@ -229,7 +269,11 @@ unit-test without an Electron binary:
   credentials, and clears its Steam row after a successful refresh or renewal, or on
   bot-core's `credentialsChanged` with a new Steam token), mirrors the start-on-login preference into the OS (at startup,
   on bot-core's `startOnLoginChanged`, and on reset — through the injected
-  `applyStartOnLogin` seam), tracks per-source health for the tray snapshot, surfaces
+  `applyStartOnLogin` seam), tracks per-source health for the tray snapshot (game servers
+  and push read from bot-core alone: `getServerStatus`, `getPushHealth`; the overall caption
+  and the tray tooltip name the worst row; a rejected push offers its fix as `pushAction`,
+  which `recoverPush()` runs), retries a Discord start that failed (5 s, doubling, capped at
+  5 min, ±30%; not for a refused token), surfaces
   bot-core's `authRenewalNeeded` as a "Steam sign-in" row plus `renewSteamSignIn()`, and
   follows the PC's sleep (`onSuspend` records when, on its injected clock; `onResume` has
   bot-core reconnect every server and the push listener). `onResume` acts at once and is
@@ -241,7 +285,14 @@ unit-test without an Electron binary:
   Imports no electron/discord.js/fcm IO directly beyond the workspace packages; all deps
   are injected.
 - **`wizard-machine.ts`** — pure reducer for the bootstrap wizard (Create bot → Enable
-  intents → Invite bot → Connect Steam → Pair server → Finish).
+  intents → Invite bot → Connect Steam → Pair server → Finish). The pair step's caption
+  follows bot-core's push health (`pairCaption`: connecting to Google's push service until
+  listening); `beginPairing` resolving `{ paired: false }` after 5 minutes offers Try again,
+  and a rejection sends the user back to the Steam step.
+- **`pairing-wait.ts`** — `PairingWait`, the pair step's wait on bot-core: one wait at a
+  time, each answering only for itself (one a reset ended changes nothing when it settles
+  later), and a timed-out wait still listens, so a pairing that arrives late moves the
+  wizard on.
 - **`discord-probe.ts`** — the wizard's Discord REST calls (`/applications/@me` checks
   the bot token and yields the Application ID, bot user id and intent flags;
   `/users/@me/guilds` finds the invited server and the bot's permissions there;
@@ -260,7 +311,8 @@ unit-test without an Electron binary:
   tokens and Pushover keys encrypted), **`secret-box.ts`** (the `SecretBox` encryption seam +
   `FakeSecretBox`), **`panel-store-bridge.ts`** (`BotCorePanelStore`: persists Discord panel
   message ids through bot-core), **`diagnostics.ts`** (the secret-free "Copy diagnostics"
-  blob).
+  blob, with push health, the last failure kind, last connect time and port that
+  `PushStatusMemory` keeps from fcm's statuses).
 - **`pushover.ts`** — the concrete `PushoverNotifier` injected into `BotCore`: one
   form-encoded POST with an injectable `fetch` seam (mirrors fcm's `net/` pattern); throws
   `PushoverError`.
@@ -286,8 +338,12 @@ Besides `main.ts`, the modules that import `electron` are deliberately thin glue
   `isAppStep`, `loginFailedReason`, `withAppStepHeaders`, `appStepUserAgent`,
   `redirectTargetForLog`) are unit-tested in `steam-window.test.ts`.
 - **`windows/tray.ts`** — the tray icon (the Conduit mark, its ring and bar in the worst
-  current status's color on the navy tile, drawn at 16 and 32px by `conduit-mark.ts`) and
-  its menu (Status…, Sign in with Steam again…, Quit).
+  current status's color on the navy tile, drawn at 16 and 32px by `conduit-mark.ts`), its
+  tooltip (the snapshot's overall caption) and its menu (Status…, Sign in with Steam
+  again…, Try again now while push is rejected, Quit). "Try again now" runs push recovery,
+  and so does "Sign in with Steam again" while push is rejected for want of a Steam
+  sign-in; otherwise it renews the Steam sign-in (`steamSlotRun` in `steam-sign-in.ts`),
+  all through `main.ts`'s one single-flight slot.
 - **`preload.mts`** — the `contextBridge` exposing the typed `window.conduit` bridge. It must
   stay `.mts` (emitted as `.mjs`): Electron picks ESM vs CJS for a preload by extension
   alone.

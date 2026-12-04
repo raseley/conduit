@@ -11,7 +11,8 @@
  * caller's job, keeping this pure.
  */
 
-import { redact, REDACTED, SENSITIVE_KEYS } from "@conduit/fcm";
+import type { PushHealth } from "@conduit/bot-core";
+import { redact, REDACTED, SENSITIVE_KEYS, type PushStatus } from "@conduit/fcm";
 
 import type { StatusSnapshot } from "./ipc-contract.js";
 
@@ -38,6 +39,8 @@ export interface DiagnosticsInput {
   };
   /** Steam token expiry (ISO) — a timestamp, not a secret. */
   steamTokenExpiresAt?: string;
+  /** The push listener: bot-core's health and the connection's last facts (no secrets). */
+  push?: PushDiagnostics;
   /** The tail of the rotating log file, already line-split. */
   recentLogLines: string[];
   /** When the bundle was assembled (ms epoch); injectable for stable tests. */
@@ -80,6 +83,22 @@ export function assembleDiagnostics(input: DiagnosticsInput): string {
   lines.push(`steam token expires: ${input.steamTokenExpiresAt ?? "unknown"}`);
   lines.push("");
 
+  if (input.push) {
+    const { health, lastFailure, lastConnectedAt, port } = input.push;
+    const at = (ms: number | undefined) =>
+      ms === undefined ? "never" : new Date(ms).toISOString();
+    lines.push("----- push -----");
+    lines.push(
+      `health:         ${health.level}` +
+        (health.needsAction ? ` (needs action: ${health.needsAction.cause})` : ""),
+    );
+    if (health.since !== undefined) lines.push(`since:          ${at(health.since)}`);
+    lines.push(`last failure:   ${lastFailure ?? "none"}`);
+    lines.push(`last connected: ${at(lastConnectedAt)}`);
+    lines.push(`port:           ${port ?? "unknown"}`);
+    lines.push("");
+  }
+
   lines.push("----- recent log -----");
   for (const raw of input.recentLogLines) {
     lines.push(scrubLogLine(raw));
@@ -90,6 +109,47 @@ export function assembleDiagnostics(input: DiagnosticsInput): string {
   void redact({});
 
   return lines.join("\n");
+}
+
+/** The push section of the diagnostics: health, and the connection's last facts. */
+export interface PushDiagnostics {
+  health: PushHealth;
+  /** The kind of the last failure seen this session (`network`, `refused`, `credentials`). */
+  lastFailure?: PushStatus["lastFailure"];
+  /** When the connection was last connected (ms epoch). */
+  lastConnectedAt?: number;
+  /** The port of the last connection (5228, or 443 as the fallback). */
+  port?: PushStatus["port"];
+}
+
+/**
+ * Remembers what the push connection's statuses said, for diagnostics: fcm's
+ * status clears its failure 10 s into a login and drops the port and connect
+ * time once disconnected, so the last ones seen are kept here. Holds no
+ * secrets: kinds, times and a port.
+ */
+export class PushStatusMemory {
+  private lastFailure?: PushStatus["lastFailure"];
+  private lastConnectedAt?: number;
+  private port?: PushStatus["port"];
+
+  /** Note one status (fcm's `pushStatusChanged`, or its current `pushStatus`). */
+  observe(status: PushStatus | undefined): void {
+    if (!status) return;
+    if (status.lastFailure !== undefined) this.lastFailure = status.lastFailure;
+    if (status.connectedAt !== undefined) this.lastConnectedAt = status.connectedAt;
+    if (status.port !== undefined) this.port = status.port;
+  }
+
+  /** The push section, with bot-core's current health. */
+  diagnostics(health: PushHealth): PushDiagnostics {
+    return {
+      health,
+      ...(this.lastFailure !== undefined ? { lastFailure: this.lastFailure } : {}),
+      ...(this.lastConnectedAt !== undefined ? { lastConnectedAt: this.lastConnectedAt } : {}),
+      ...(this.port !== undefined ? { port: this.port } : {}),
+    };
+  }
 }
 
 /**

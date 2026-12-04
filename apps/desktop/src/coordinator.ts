@@ -15,7 +15,11 @@
  *  - it follows the PC's sleep (`onSuspend`/`onResume`) and on wake has
  *    bot-core reconnect every server and the push listener, at once and not
  *    behind a `bringOnline`, `stop()` or `resetAll()` in flight;
- *  - it tracks per-source health so the tray can render a {@link StatusSnapshot}.
+ *  - it retries a Discord start that failed (offline at launch), with backoff;
+ *  - it tracks per-source health so the tray can render a {@link StatusSnapshot}:
+ *    game servers and push notifications as bot-core reports them
+ *    (`serverStatusChanged`, `pushHealthChanged`), Discord and the Steam
+ *    sign-in from its own wiring.
  *
  * This module imports NO `electron`/`discord.js`/`fcm` IO directly beyond the
  * already-electron-free workspace packages, so it unit-tests with fakes. The
@@ -25,7 +29,9 @@
 import {
   BotCore,
   type AuthRenewalNotice,
-  type ServerConnectionStatus,
+  type PushHealth,
+  type PushRecoveryOptions,
+  type ServerStatus,
   type StateStore,
 } from "@conduit/bot-core";
 import type { FcmRegisterOptions } from "@conduit/fcm";
@@ -52,6 +58,101 @@ const noopLogger: Logger = {
 
 /** Health level shared with the tray (status tokens). */
 type Level = "online" | "idle" | "down";
+
+/** The timer seam (the workspace packages' `TimerProvider` shape). */
+export interface CoordinatorTimers {
+  setTimer(cb: () => void, ms: number): unknown;
+  clearTimer(handle: unknown): void;
+}
+
+const realTimers: CoordinatorTimers = {
+  setTimer: (cb, ms) => setTimeout(cb, ms),
+  clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+/**
+ * Waits before retrying a Discord start that failed: 5 s, doubling, capped at
+ * 5 minutes, each spread by ±30% so many Conduits that lost the same network
+ * do not all come back at Discord in the same instant.
+ */
+export const DISCORD_RETRY_INITIAL_MS = 5_000;
+export const DISCORD_RETRY_MAX_MS = 5 * 60_000;
+export const DISCORD_RETRY_JITTER = 0.3;
+
+/**
+ * The wait before Discord start retry number `attempt` (0 for the first),
+ * with `random` in [0, 1) choosing where in the ±30% band it falls.
+ */
+export function discordRetryDelayMs(attempt: number, random: number): number {
+  const base = Math.min(DISCORD_RETRY_MAX_MS, DISCORD_RETRY_INITIAL_MS * 2 ** attempt);
+  return Math.round(base * (1 + (random * 2 - 1) * DISCORD_RETRY_JITTER));
+}
+
+/**
+ * Whether a failed Discord start is worth retrying by itself. discord.js's
+ * `login` rejects when Discord cannot be reached (its gateway lookup is an
+ * HTTP request that fails offline) and when the token is refused
+ * (`TokenInvalid`): only the first comes right by waiting. A refused token
+ * waits for the wizard, which brings the runtime online again with a new one.
+ */
+export function isRetryableDiscordStartError(err: unknown): boolean {
+  return (err as { code?: unknown } | undefined)?.code !== "TokenInvalid";
+}
+
+/** The tray row's label for push notifications (pairings and death notices ride on them). */
+export const PUSH_ROW_LABEL = "Push notifications (pairing & death notices)";
+
+/**
+ * The tray row for bot-core's push health: its colour and caption. Amber
+ * while it is connecting within its grace period or recovering by itself; red
+ * once it has been down for the grace period, is rejected and needs someone,
+ * or is not running at all.
+ */
+export function pushStatusRow(health: PushHealth): StatusRow {
+  const row = (level: Level, caption: string): StatusRow => ({
+    id: "fcm",
+    level,
+    label: PUSH_ROW_LABEL,
+    shortLabel: "Push notifications",
+    caption,
+  });
+  switch (health.level) {
+    case "listening":
+      return row("online", "listening");
+    case "connecting":
+      return row("idle", "connecting…");
+    case "unreachable":
+      return row("down", "can't reach Google · retrying");
+    case "googleErrors":
+      return row("down", "Google not responding · retrying");
+    case "recovering":
+      return row("idle", "rejected by Google · re-registering");
+    case "rejected":
+      return row(
+        "down",
+        health.needsAction?.cause === "steam"
+          ? "rejected by Google · sign in with Steam again"
+          : "rejected by Google · retrying daily, or retry now",
+      );
+    case "stopped":
+      return row("down", "stopped");
+  }
+}
+
+/**
+ * The overall caption (the status window's header and the tray tooltip): the
+ * worst row, by name, with the first part of its caption, e.g. "Push
+ * notifications: can't reach Google", and how many more rows are as bad.
+ */
+export function overallCaption(rows: readonly StatusRow[]): string {
+  const level = worst(rows.map((r) => r.level));
+  if (level === "online") return "all systems go";
+  const bad = rows.filter((r) => r.level === level);
+  const [first] = bad;
+  if (!first) return "all systems go";
+  const what = `${first.shortLabel ?? first.label}: ${first.caption.split(" · ")[0]}`;
+  return bad.length > 1 ? `${what} (+${bad.length - 1} more)` : what;
+}
 
 /**
  * How long a quit waits for the graceful stop ({@link Coordinator.stopForQuit}).
@@ -84,6 +185,10 @@ export interface CoordinatorDeps {
   logger?: Logger;
   /** Current time source (for the token caption + scheduler). */
   now?: () => number;
+  /** Timer seam for the Discord start retry; defaults to `setTimeout`. */
+  timers?: CoordinatorTimers;
+  /** Random source in [0, 1) for the retry's jitter; defaults to `Math.random`. */
+  random?: () => number;
 }
 
 /** A consumer of status updates (the tray window). */
@@ -100,14 +205,19 @@ export class Coordinator {
   private readonly applyStartOnLogin: (enabled: boolean) => void;
   private readonly log: Logger;
   private readonly now: () => number;
+  private readonly timers: CoordinatorTimers;
+  private readonly random: () => number;
 
   private discord?: DiscordAdapter;
   private scheduler?: RefreshScheduler;
 
-  /** Per-server connection health, keyed by server id. */
-  private readonly serverHealth = new Map<string, Level>();
-  private fcmHealth: Level = "down";
   private discordHealth: Level = "down";
+  /**
+   * The pending Discord start retry, if any. Armed when a start fails for a
+   * reason waiting can fix; cleared by a stop or reset, which also move the
+   * epoch it was armed in, so a retry that fires late does nothing.
+   */
+  private discordRetry?: { handle: unknown; attempt: number };
   /**
    * Set when the adapter reports a failed channel send (e.g. the bot lacks
    * permission to post in the control channel). The gateway can be connected
@@ -164,6 +274,8 @@ export class Coordinator {
     this.applyStartOnLogin = deps.applyStartOnLogin ?? (() => {});
     this.log = deps.logger ?? noopLogger;
     this.now = deps.now ?? (() => Date.now());
+    this.timers = deps.timers ?? realTimers;
+    this.random = deps.random ?? Math.random;
   }
 
   /**
@@ -260,11 +372,11 @@ export class Coordinator {
 
     // 1. Have bot-core arm the push listener (with the stored credentials and
     // persistent ids). Already armed by the wizard's pairing step, it is kept.
+    // Arming does not wait for Google: how the connection is doing reaches the
+    // tray through bot-core's push health, never through this call.
     try {
       await this.core.startPushListener();
-      this.fcmHealth = "online";
     } catch (err) {
-      this.fcmHealth = "down";
       this.log.error({ err }, "coordinator: starting the push listener failed");
     }
     if (overtaken("after arming the push listener")) return;
@@ -274,18 +386,8 @@ export class Coordinator {
     // (The onReady reconcile reads live state too, so this is belt-and-suspenders.)
     // An adapter is still held only when an earlier run's start failed; it is
     // stopped first, so two adapters are never alive at once.
-    await this.stopDiscord("left by a failed start");
-    if (overtaken("before starting the discord adapter")) return;
-    try {
-      this.discord = this.createDiscordAdapter(discordToken);
-      await this.discord.start();
-      this.discordHealth = "online";
-      this.discordPostError = undefined;
-      this.online = true;
-    } catch (err) {
-      this.discordHealth = "down";
-      this.log.error({ err }, "coordinator: discord adapter start failed");
-    }
+    this.cancelDiscordRetry("coming online again");
+    await this.startDiscord(discordToken, epoch, 0);
 
     // 3. Connect every paired server.
     for (const server of this.core.listServers()) {
@@ -331,8 +433,72 @@ export class Coordinator {
     }
   }
 
+  /**
+   * Start the discord adapter (stopping one an earlier failed start left
+   * behind first). A start that fails for a reason waiting can fix (Discord
+   * unreachable) arms a retry ({@link discordRetryDelayMs}); the retry runs on
+   * the lifecycle queue, so never beside a stop or reset, and gives up when one
+   * has been asked for since. Never throws.
+   */
+  private async startDiscord(discordToken: string, epoch: number, attempt: number): Promise<void> {
+    await this.stopDiscord("left by a failed start");
+    if (epoch !== this.teardownEpoch) return;
+    try {
+      this.discord = this.createDiscordAdapter(discordToken);
+      await this.discord.start();
+      this.discordHealth = "online";
+      this.discordPostError = undefined;
+      this.online = true;
+      if (attempt > 0)
+        this.log.info({ attempt }, "coordinator: discord adapter started on a retry");
+    } catch (err) {
+      this.discordHealth = "down";
+      if (!isRetryableDiscordStartError(err)) {
+        this.log.error({ err }, "coordinator: discord adapter start failed; the token was refused");
+        return;
+      }
+      const delayMs = discordRetryDelayMs(attempt, this.random());
+      this.log.error(
+        { err, attempt: attempt + 1, retryInMs: delayMs },
+        "coordinator: discord adapter start failed; retrying",
+      );
+      this.cancelDiscordRetry("rescheduled");
+      const handle = this.timers.setTimer(() => {
+        if (this.discordRetry?.handle !== handle) return;
+        this.discordRetry = undefined;
+        void this.inLifecycle(() => this.retryDiscordStart(epoch, attempt + 1));
+      }, delayMs);
+      this.discordRetry = { handle, attempt: attempt + 1 };
+    }
+  }
+
+  /** One Discord start retry, alone on the lifecycle queue. Never throws. */
+  private async retryDiscordStart(epoch: number, attempt: number): Promise<void> {
+    if (epoch !== this.teardownEpoch || this.online) return;
+    let token: string | undefined;
+    try {
+      token = (await this.store.getCredentials())?.discordBotToken || undefined;
+    } catch (err) {
+      this.log.warn({ err }, "coordinator: reading the bot token for a discord retry failed");
+    }
+    if (!token || epoch !== this.teardownEpoch) return;
+    this.log.info({ attempt }, "coordinator: retrying the discord adapter start");
+    await this.startDiscord(token, epoch, attempt);
+    this.emitStatus();
+  }
+
+  /** Disarm a pending Discord start retry, if any. */
+  private cancelDiscordRetry(why: string): void {
+    const retry = this.discordRetry;
+    if (!retry) return;
+    this.discordRetry = undefined;
+    this.timers.clearTimer(retry.handle);
+    this.log.info({ why, attempt: retry.attempt }, "coordinator: discord start retry cancelled");
+  }
+
   /** The body of `stop()`, for the lifecycle queue. */
   private async teardown(): Promise<void> {
+    this.cancelDiscordRetry("coordinator stopping");
     this.scheduler?.stop();
     await this.stopDiscord("coordinator stopping");
     // Cleared with the adapter it stands for, whatever bot-core's stop does.
@@ -463,10 +629,9 @@ export class Coordinator {
     // wired, scheduler running), it's just idle until the wizard re-bootstraps it.
     this.started = true;
 
-    // 5. Reset in-memory health and notify the tray immediately.
-    this.serverHealth.clear();
+    // 5. Reset in-memory health and notify the tray immediately. Servers and
+    // push follow bot-core, which the reset has stopped.
     this.steamRenewal = undefined;
-    this.fcmHealth = "down";
     this.discordHealth = "down";
     this.emitStatus();
     this.log.info({}, "coordinator: reset to vanilla state");
@@ -510,22 +675,14 @@ export class Coordinator {
   snapshot(): StatusSnapshot {
     const rows: StatusRow[] = [];
 
+    // Game servers as bot-core reports them, and nothing else: a start-up
+    // counts as a fresh drop there (reconnecting, within the grace period).
     for (const server of this.core.listServers()) {
-      const level = this.serverHealth.get(server.id) ?? "down";
-      rows.push({
-        id: `server:${server.id}`,
-        level,
-        label: server.name || "Rust server",
-        caption: captionFor(level, "connected", "reconnecting…", "disconnected"),
-      });
+      rows.push(serverStatusRow(server, this.core.getServerStatus(server.id)));
     }
 
-    rows.push({
-      id: "fcm",
-      level: this.fcmHealth,
-      label: "Push listener (FCM)",
-      caption: captionFor(this.fcmHealth, "listening", "reconnecting…", "stopped"),
-    });
+    const push = this.core.getPushHealth();
+    rows.push(pushStatusRow(push));
 
     // A post failure (e.g. missing channel permission) degrades the row even when
     // the gateway is connected: the bot is online but can't do its job. A note
@@ -563,12 +720,19 @@ export class Coordinator {
       });
     }
 
-    return {
+    const snapshot: StatusSnapshot = {
       overall: worst(rows.map((r) => r.level)),
+      overallCaption: overallCaption(rows),
       rows,
       tokenCaption: this.tokenCaption(),
       steamSignInNeeded: this.steamRenewal !== undefined,
     };
+    // Google rejects the push registration and someone must act: the status
+    // window offers the fix, as it does the Steam sign-in.
+    if (push.level === "rejected" && push.needsAction) {
+      snapshot.pushAction = push.needsAction.cause === "steam" ? "steam" : "retry";
+    }
+    return snapshot;
   }
 
   /**
@@ -582,6 +746,21 @@ export class Coordinator {
     this.steamRenewal = undefined;
     this.emitStatus();
     this.log.info({}, "coordinator: steam sign-in renewed");
+  }
+
+  /**
+   * Re-register rejected push credentials now (the tray's "Retry push notifications now", or
+   * "Sign in with Steam again" while push is rejected): bot-core's
+   * `recoverPush`, with `opts.onSteamLogin` opening the Steam window when
+   * Facepunch refuses the stored token. Throws whatever bot-core threw.
+   */
+  async recoverPush(opts: PushRecoveryOptions): Promise<void> {
+    try {
+      await this.core.recoverPush(opts);
+      this.log.info({}, "coordinator: push notifications recovered");
+    } finally {
+      this.emitStatus();
+    }
   }
 
   private tokenCaption(): string {
@@ -616,9 +795,15 @@ export class Coordinator {
 
   private wireCoreHealth(): void {
     // A short drop is `reconnecting` (amber, "reconnecting…"); only one that
-    // outlasts bot-core's grace period turns the row red, so a short disconnect does not flap it.
-    this.core.on("serverStatusChanged", ({ serverId, status }) => {
-      this.serverHealth.set(serverId, healthFor(status));
+    // outlasts bot-core's grace period turns the row red, so a short disconnect
+    // does not flap it. The snapshot reads the status from bot-core.
+    this.core.on("serverStatusChanged", () => {
+      this.emitStatus();
+    });
+    // Push health lives in bot-core (its 60 s grace included); the row reads it.
+    this.core.on("pushHealthChanged", ({ level, previous }) => {
+      // Logged as "health", not "level": pino would overwrite the line's own log level.
+      this.log.info({ health: level, previous }, "coordinator: push health changed");
       this.emitStatus();
     });
     this.core.on("serverPaired", (server) => {
@@ -629,16 +814,19 @@ export class Coordinator {
     });
   }
 
-  /** Connect one paired server, tracking its health. Never throws. */
+  /**
+   * Connect one paired server. Never throws. Its row follows bot-core alone:
+   * a first connect that fails is still `reconnecting` there (the client keeps
+   * trying) until the grace period says otherwise.
+   */
   private async connectPairedServer(serverId: string): Promise<void> {
-    this.serverHealth.set(serverId, "idle");
     try {
       await this.core.connectServer(serverId);
-      // Already connected (a re-pair) changes nothing, so no event says so.
-      this.serverHealth.set(serverId, healthFor(this.core.getServerStatus(serverId).status));
     } catch (err) {
-      this.serverHealth.set(serverId, "down");
-      this.log.warn({ err, serverId }, "coordinator: connectServer failed");
+      this.log.warn(
+        { err, serverId },
+        "coordinator: connectServer failed; the client keeps trying",
+      );
     }
   }
 
@@ -705,6 +893,22 @@ export class Coordinator {
   }
 }
 
+/**
+ * A game server's tray row, from bot-core's status: amber while reconnecting
+ * ("connecting…" for one that has not connected since Conduit began
+ * connecting it), red once offline.
+ */
+function serverStatusRow(server: { id: string; name: string }, status: ServerStatus): StatusRow {
+  const level = healthFor(status.status);
+  const idle = status.connectingSince !== undefined ? "connecting…" : "reconnecting…";
+  return {
+    id: `server:${server.id}`,
+    level,
+    label: server.name || "Rust server",
+    caption: captionFor(level, "connected", idle, "disconnected"),
+  };
+}
+
 /** Pick a caption for a level. */
 function captionFor(level: Level, online: string, idle: string, down: string): string {
   switch (level) {
@@ -718,7 +922,7 @@ function captionFor(level: Level, online: string, idle: string, down: string): s
 }
 
 /** The tray level for a server's connection: amber while reconnecting. */
-function healthFor(status: ServerConnectionStatus): Level {
+function healthFor(status: ServerStatus["status"]): Level {
   switch (status) {
     case "connected":
       return "online";

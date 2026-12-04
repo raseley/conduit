@@ -46,6 +46,7 @@ import {
   type RendererSurface,
   type StatusSnapshot,
   type SteamRenewalResult,
+  type SteamSlotAction,
   type SubmitResult,
   type WizardSnapshot,
 } from "./ipc-contract.js";
@@ -93,7 +94,8 @@ const bridge: ConduitBridge = {
   // ── status ────────────────────────────────────────────────────────────────
   getStatus: () => ipcRenderer.invoke(IPC_STATUS_GET) as Promise<StatusSnapshot>,
   copyDiagnostics: () => ipcRenderer.invoke(IPC_STATUS_COPY_DIAGNOSTICS) as Promise<string>,
-  renewSteamSignIn: () => ipcRenderer.invoke(IPC_STATUS_RENEW_STEAM) as Promise<SteamRenewalResult>,
+  renewSteamSignIn: (action?: SteamSlotAction) =>
+    ipcRenderer.invoke(IPC_STATUS_RENEW_STEAM, action) as Promise<SteamRenewalResult>,
   onStatus: (cb: (snapshot: StatusSnapshot) => void) => {
     const handler = (_e: unknown, snapshot: StatusSnapshot): void => cb(snapshot);
     ipcRenderer.on(IPC_EVENT_STATUS, handler);

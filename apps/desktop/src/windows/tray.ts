@@ -11,13 +11,15 @@
  * The bitmaps are drawn at runtime by the electron-free `conduit-mark.ts`, at
  * 16px and 32px (scale factors 1 and 2) so high-DPI trays stay crisp; no
  * per-state asset is shipped. Clicking the tray toggles the read-only status
- * window.
+ * window. The tooltip names the worst row ("Conduit — Push notifications:
+ * can't reach Google"), from the coordinator's snapshot.
  */
 
 import { Tray, Menu, nativeImage, type NativeImage } from "electron";
 
 import { rasterizeMark, statusVariant, toBgra, type MarkLevel } from "../conduit-mark.js";
 import { APP_NAME } from "../constants.js";
+import type { SteamSlotAction } from "../ipc-contract.js";
 
 /** The three status levels. */
 export type TrayLevel = MarkLevel;
@@ -48,12 +50,18 @@ export function buildTrayIcon(level: TrayLevel): NativeImage {
 export class ConduitTray {
   private tray?: Tray;
   private level: TrayLevel = "down";
+  /** Whether the menu offers "Retry push notifications now" (push rejected, fixed by re-registering). */
+  private offerRetry = false;
 
   constructor(
     private readonly onShowStatus: () => void,
     private readonly onQuit: () => void,
-    /** Re-run the Steam sign-in, to renew an expiring or expired token. */
-    private readonly onSignInAgain: () => void,
+    /**
+     * "Sign in with Steam again…" (`signIn`), to renew an expiring or expired
+     * token, or "Retry push notifications now" (`retry`), to re-register rejected push
+     * notifications; main decides what each runs (`steamSlotRun`).
+     */
+    private readonly onSignInAgain: (action: SteamSlotAction) => void,
   ) {}
 
   /** Create the tray (call once the app is ready). */
@@ -64,19 +72,31 @@ export class ConduitTray {
     this.rebuildMenu();
   }
 
-  /** Recolor the icon + tooltip to reflect the worst current state. */
-  setLevel(level: TrayLevel): void {
+  /**
+   * Recolor the icon and set the tooltip to the worst current state, named
+   * (`caption`, the snapshot's overall caption). `offerRetry` shows "Try again
+   * now" in the menu, while Google rejects the push registration.
+   */
+  setStatus(level: TrayLevel, caption: string, offerRetry = false): void {
     this.level = level;
+    const menuChanged = offerRetry !== this.offerRetry;
+    this.offerRetry = offerRetry;
     if (!this.tray) return;
     this.tray.setImage(buildTrayIcon(level));
-    this.tray.setToolTip(`${APP_NAME} — ${captionForLevel(level)}`);
+    this.tray.setToolTip(`${APP_NAME} — ${caption}`);
+    if (menuChanged) this.rebuildMenu();
   }
 
   private rebuildMenu(): void {
     if (!this.tray) return;
     const menu = Menu.buildFromTemplate([
       { label: "Status…", click: () => this.onShowStatus() },
-      { label: "Sign in with Steam again…", click: () => this.onSignInAgain() },
+      { label: "Sign in with Steam again…", click: () => this.onSignInAgain("signIn") },
+      {
+        label: "Retry push notifications now",
+        visible: this.offerRetry,
+        click: () => this.onSignInAgain("retry"),
+      },
       { type: "separator" },
       { label: `Quit ${APP_NAME}`, click: () => this.onQuit() },
     ]);
@@ -86,16 +106,5 @@ export class ConduitTray {
   destroy(): void {
     this.tray?.destroy();
     this.tray = undefined;
-  }
-}
-
-function captionForLevel(level: TrayLevel): string {
-  switch (level) {
-    case "online":
-      return "all systems go";
-    case "idle":
-      return "reconnecting…";
-    case "down":
-      return "connection lost";
   }
 }

@@ -1,3 +1,4 @@
+import { PushRecoveryStoppedError } from "@conduit/bot-core";
 import { describe, it, expect } from "vitest";
 
 import {
@@ -6,7 +7,9 @@ import {
   refuseWrongSteamAccount,
   steamFailureCopy,
   steamFailureEvent,
+  pushRecoveryResult,
   steamRenewalResult,
+  steamSlotRun,
   type SteamSignInFailure,
 } from "./steam-sign-in.js";
 
@@ -50,6 +53,74 @@ const ALL_FAILURES: SteamSignInFailure[] = [
   { kind: "unreachable" },
   { kind: "wrong-account" },
 ];
+
+describe("pushRecoveryResult (re-registering rejected push from the tray)", () => {
+  const recoveryError = (failure: string) =>
+    Object.assign(new Error("push recovery failed"), { name: "PushRecoveryError", failure });
+
+  it("success says pairings sent meanwhile need pairing again", () => {
+    const result = pushRecoveryResult(undefined);
+    expect(result.ok).toBe(true);
+    expect(result.message).toContain("Push notifications are back");
+    expect(result.message).toContain("Pair again");
+  });
+
+  it.each([
+    ["steam", "Sign in with Steam again"],
+    ["google", "Conduit tries again daily"],
+    ["ourBug", "Check for a Conduit update"],
+    ["wrongAccount", "different Steam account"],
+  ])("a %s failure says what to do", (failure, says) => {
+    const result = pushRecoveryResult(recoveryError(failure));
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain(says);
+  });
+
+  it("a cancelled Steam window is not an error", () => {
+    expect(pushRecoveryResult(new SteamSignInError({ kind: "cancelled" }))).toEqual({
+      ok: false,
+      message: "Sign-in was cancelled. Nothing was changed.",
+    });
+  });
+
+  it("push that is no longer rejected changes nothing", () => {
+    const err = Object.assign(new Error("not rejected"), { name: "StateError" });
+    expect(pushRecoveryResult(err).message).toContain("nothing was changed");
+  });
+
+  it("a stop or reset during the run says push is not fixed yet, not that it needs no fixing", () => {
+    const result = pushRecoveryResult(new PushRecoveryStoppedError("stopped"));
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain("stopped or reset before push notifications were fixed");
+    expect(result.message).not.toContain("don't need fixing");
+  });
+});
+
+describe("steamSlotRun (what the Steam sign-in slot's buttons run)", () => {
+  const rejected = (cause: "steam" | "google" | "ourBug") =>
+    ({ level: "rejected", since: 1, needsAction: { cause } }) as const;
+
+  it("Retry push notifications now always re-registers push", () => {
+    expect(steamSlotRun("retry", rejected("google"))).toBe("recoverPush");
+    expect(steamSlotRun("retry", { level: "listening" })).toBe("recoverPush");
+  });
+
+  it("the Steam button re-registers push while its fix is a Steam sign-in", () => {
+    expect(steamSlotRun("signIn", rejected("steam"))).toBe("recoverPush");
+  });
+
+  it.each(["google", "ourBug"] as const)(
+    "the Steam button renews the Steam sign-in while push is rejected for %s, whose recovery never opens the Steam window",
+    (cause) => {
+      expect(steamSlotRun("signIn", rejected(cause))).toBe("renewSteam");
+    },
+  );
+
+  it("the Steam button renews the Steam sign-in while push is not rejected", () => {
+    expect(steamSlotRun("signIn", { level: "listening" })).toBe("renewSteam");
+    expect(steamSlotRun("signIn", { level: "recovering", since: 1 })).toBe("renewSteam");
+  });
+});
 
 describe("classifySteamConnectError", () => {
   it("finds the window's failure through fcm's AuthError wrapper", () => {

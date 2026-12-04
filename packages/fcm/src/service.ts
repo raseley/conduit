@@ -35,6 +35,7 @@ import { noopLogger, redact, type Logger } from "./redact.js";
 import type {
   AlarmNotification,
   DeathNotification,
+  DeviceCandidate,
   FcmCredentials,
   FcmRegisterOptions,
   PairingNotification,
@@ -163,8 +164,9 @@ export class FcmService extends EventEmitter {
 
   /**
    * First-run registration. Drives: FCM/GCM device registration →
-   * Expo token exchange → Steam login (via `onSteamLogin`, UI hosted by the
-   * desktop app) → Companion `/api/push/register`. Returns the full
+   * Expo token exchange ({@link prepareDevice}) → Steam login (via
+   * `onSteamLogin`, UI hosted by the desktop app) → Companion
+   * `/api/push/register` ({@link completeRegistration}). Returns the full
    * {@link FcmCredentials} for the caller to persist encrypted.
    *
    * **Steam token round-trip.** fcm stays UI-free, so the host owns the browser
@@ -177,6 +179,26 @@ export class FcmService extends EventEmitter {
    * desktop integrate against.
    */
   async register(opts: FcmRegisterOptions): Promise<FcmCredentials> {
+    // 1–2. A new device: FCM/GCM registration and the Expo exchange.
+    const candidate = await this.prepareDevice();
+
+    // 3. Steam login. Arm the round-trip resolver, then invoke the host's
+    //    browser-hosting callback. Resolve when the token has been submitted.
+    const steamAuthToken = await this.awaitSteamToken(opts.onSteamLogin);
+
+    // 4. Companion API registration → refreshed Steam token (~2-week life).
+    return this.completeRegistration(candidate, steamAuthToken);
+  }
+
+  /**
+   * The first half of {@link register}: register a new device with Google's
+   * push service (behind the driver), then exchange its FCM token for an Expo
+   * push token. Touches Google and Expo only: nothing is sent to Facepunch, and
+   * nothing is persisted, so a candidate that is never completed costs nothing
+   * but the registration itself. Hand it to {@link testDevice} to check Google
+   * accepts its login, and to {@link completeRegistration} to finish.
+   */
+  async prepareDevice(): Promise<DeviceCandidate> {
     this.log.info({ senderId: this.senderId }, "fcm: registering device");
 
     // 1. FCM/GCM device registration (behind the driver).
@@ -187,22 +209,44 @@ export class FcmService extends EventEmitter {
     const expoPushToken = await this.expoExchange(deviceToken);
     this.log.debug({ expoPushToken: "[set]" }, "fcm: obtained Expo push token");
 
-    // 3. Steam login. Arm the round-trip resolver, then invoke the host's
-    //    browser-hosting callback. Resolve when the token has been submitted.
-    const steamAuthToken = await this.awaitSteamToken(opts.onSteamLogin);
+    const candidate: DeviceCandidate = { fcm: raw.fcm, gcm: raw.gcm, expoPushToken };
+    this.log.info({ candidate: redact(candidate) }, "fcm: device prepared");
+    return candidate;
+  }
 
-    // 4. Companion API registration → refreshed Steam token (~2-week life).
-    const deviceId = this.extractDeviceId(raw.gcm);
+  /**
+   * Check that Google accepts a login from `candidate`: one check-in, connect
+   * and login through the driver, then close. Rejects with a
+   * {@link ConnectionError} carrying the failure kind; failure `credentials`
+   * means Google rejected the device. Leaves the running listener alone.
+   */
+  async testDevice(candidate: DeviceCandidate): Promise<void> {
+    this.log.info({ candidate: redact(candidate) }, "fcm: testing a device's push login");
+    await this.driver.testLogin({ fcm: candidate.fcm, gcm: candidate.gcm });
+  }
+
+  /**
+   * The second half of {@link register}: register `candidate`'s Expo token
+   * with the Rust+ Companion API using `steamAuthToken`, and return the full
+   * {@link FcmCredentials} for the caller to persist encrypted. Facepunch
+   * refusing the Steam token rejects with an `AuthError`; no response, with a
+   * `ConnectionError`.
+   */
+  async completeRegistration(
+    candidate: DeviceCandidate,
+    steamAuthToken: string,
+  ): Promise<FcmCredentials> {
+    const deviceId = this.extractDeviceId(candidate.gcm);
     const { steamAuthToken: refreshed, steamTokenExpiresAt } = await this.companionRegister({
-      expoPushToken,
+      expoPushToken: candidate.expoPushToken,
       steamAuthToken,
       deviceId,
     });
 
     const credentials: FcmCredentials = {
-      fcm: raw.fcm,
-      gcm: raw.gcm,
-      expoPushToken,
+      fcm: candidate.fcm,
+      gcm: candidate.gcm,
+      expoPushToken: candidate.expoPushToken,
       steamAuthToken: refreshed,
       steamTokenExpiresAt,
     };

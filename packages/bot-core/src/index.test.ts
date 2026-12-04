@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 
+import type { DeviceCandidate, PushStatus } from "@conduit/fcm";
 import { describe, it, expect, vi } from "vitest";
 
 import {
@@ -112,6 +113,19 @@ class FakeFcm extends EventEmitter {
         steamTokenExpiresAt: "2099-03-01T00:00:00.000Z",
       };
     },
+  );
+  prepareDevice = vi.fn(async (): Promise<DeviceCandidate> => ({
+    fcm: { token: "candidate" },
+    gcm: { androidId: "4000", securityToken: "5000" },
+    expoPushToken: "ExponentPushToken[candidate]",
+  }));
+  testDevice = vi.fn(async (_c: DeviceCandidate): Promise<void> => {});
+  completeRegistration = vi.fn(
+    async (c: DeviceCandidate, steamAuthToken: string): Promise<FcmCredentials> => ({
+      ...c,
+      steamAuthToken,
+      steamTokenExpiresAt: "2099-04-01T00:00:00.000Z",
+    }),
   );
 }
 
@@ -333,7 +347,7 @@ describe("@conduit/bot-core", () => {
     core.on("teamChat", (e) => chats.push(e.message));
     core.on("serverStatusChanged", (e) => statuses.push(e.status));
 
-    await core.connectServer(SERVER.id); // emits connected
+    await core.connectServer(SERVER.id); // start-up counts as a drop: reconnecting, then connected
     fake.emit("teamChat", {
       steamId: "1",
       name: "Alice",
@@ -344,7 +358,7 @@ describe("@conduit/bot-core", () => {
     fake.emit("disconnected", { code: 1006, reason: "drop" });
 
     expect(chats.map((c) => c.message)).toEqual(["hi"]);
-    expect(statuses).toEqual(["connected", "reconnecting"]);
+    expect(statuses).toEqual(["reconnecting", "connected", "reconnecting"]);
   });
 
   // ── wake from sleep ──────────────────────────────────────────────────────────
@@ -958,7 +972,57 @@ describe("@conduit/bot-core", () => {
       entityId: 1,
       entityType: 1,
     });
-    await expect(p).resolves.toBeUndefined();
+    await expect(p).resolves.toEqual({ paired: true });
+  });
+
+  // ── push health and recovery ────────────────────────────────────────────────
+  it("push health follows fcm's status, and rejected credentials are re-registered", async () => {
+    const timers = new FakeTimers();
+    const { fcm, core, store } = setup(
+      {
+        credentials: {
+          ...makeStoredCreds(),
+          fcm: { ...makeFcmCreds(), steamTokenExpiresAt: "2099-01-01T00:00:00.000Z" },
+          steamTokenExpiresAt: "2099-01-01T00:00:00.000Z",
+        },
+      },
+      { timers },
+    );
+    const levels: string[] = [];
+    const recovered: unknown[] = [];
+    core.on("pushHealthChanged", (e) => levels.push(e.level));
+    core.on("pushRecovered", (e) => recovered.push(e));
+    await core.start();
+    expect(core.getPushHealth()).toEqual({ level: "stopped" });
+
+    await core.startPushListener();
+    expect(core.getPushHealth().level).toBe("connecting");
+    for (let n = 1; n <= 3; n++) {
+      const status: PushStatus = {
+        generation: 1,
+        state: "connecting",
+        consecutiveFailures: n,
+        consecutiveRejections: n,
+        lastFailure: "credentials",
+      };
+      fcm.emit("pushStatusChanged", status);
+    }
+    expect(core.getPushHealth().level).toBe("recovering");
+
+    // The dwell (and the grace) run out.
+    await timers.flush();
+    await vi.waitFor(() => expect(recovered).toHaveLength(1));
+
+    expect(fcm.completeRegistration).toHaveBeenCalledWith(
+      expect.objectContaining({ expoPushToken: "ExponentPushToken[candidate]" }),
+      "steam",
+    );
+    expect((await store.getCredentials())?.fcm.gcm).toEqual({
+      androidId: "4000",
+      securityToken: "5000",
+    });
+    expect(levels).toEqual(["connecting", "recovering", "connecting"]);
+    expect(core.getDuePushNotice()).toMatchObject({ kind: "recovered", reregistered: true });
   });
 
   // ── credential refresh hook ─────────────────────────────────────────────────

@@ -16,6 +16,12 @@ import {
   EntityNotFoundError,
   RustPlusClient,
 } from "@conduit/rustplus-client";
+import {
+  AuthError as FcmAuthError,
+  ConnectionError as FcmConnectionError,
+  type DeviceCandidate,
+  type PushStatus,
+} from "@conduit/fcm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -24,9 +30,20 @@ import {
   BotCore,
   BotCoreError,
   CameraUnavailableError,
+  DEFAULT_PAIRING_TIMEOUT_MS,
   InMemoryStateStore,
   MAX_PERSISTENT_IDS,
   nextAuthRenewalMilestoneAt,
+  PUSH_AUTO_RECOVERY_INTERVAL_MS,
+  PUSH_HELD_MS,
+  PUSH_NOTICE_MIN_INTERVAL_MS,
+  PUSH_OFFLINE_GRACE_MS,
+  PUSH_RECOVERY_DWELL_MS,
+  PUSH_RECOVERY_REGISTER_RETRY_MS,
+  PUSH_RECOVERY_WRITE_RETRY_INITIAL_MS,
+  PUSH_REJECTIONS_FOR_RECOVERY,
+  PushRecoveryError,
+  PushRecoveryStoppedError,
   StateError,
   SERVER_OFFLINE_GRACE_MS,
   SWITCH_AUTO_DELAY_DEFAULT,
@@ -44,6 +61,7 @@ import {
   type PairedEntity,
   type PairedServer,
   type PairingNotification,
+  type PushNotice,
   type PushoverNotifier,
   type StoredCredentials,
   type TeamChatMessage,
@@ -137,6 +155,27 @@ class FakeFcm extends EventEmitter {
       steamTokenExpiresAt: "2099-03-01T00:00:00.000Z",
     });
   });
+  prepareDevice = vi.fn(async (): Promise<DeviceCandidate> => makeCandidate());
+  testDevice = vi.fn(async (_candidate: DeviceCandidate): Promise<void> => {});
+  completeRegistration = vi.fn(
+    async (candidate: DeviceCandidate, steamAuthToken: string): Promise<FcmCredentials> =>
+      makeFcmCreds({
+        fcm: candidate.fcm,
+        gcm: candidate.gcm,
+        expoPushToken: candidate.expoPushToken,
+        steamAuthToken,
+        steamTokenExpiresAt: "2099-04-01T00:00:00.000Z",
+      }),
+  );
+}
+
+/** A new push device as `prepareDevice` hands it back (Google and Expo done). */
+function makeCandidate(): DeviceCandidate {
+  return {
+    fcm: { token: "candidate" },
+    gcm: { androidId: "4000", securityToken: "5000" },
+    expoPushToken: "ExponentPushToken[candidate]",
+  };
 }
 
 /** A promise with its resolve/reject exposed, to hold a step open in a test. */
@@ -770,9 +809,12 @@ describe("BotCore connectServer and entity interest", () => {
     const refreshed: number[] = [];
     core.on("entityRefreshed", (e) => refreshed.push(e.entityId));
 
-    // The caller is told why, and the server reads offline meanwhile.
+    // The caller is told why; the server is in its start-up grace meanwhile.
     await expect(core.connectServer("a")).rejects.toBe(unreachable);
-    expect(core.getServerStatus("a")).toEqual({ status: "offline" });
+    expect(core.getServerStatus("a")).toEqual({
+      status: "reconnecting",
+      connectingSince: CLOCK_NOW,
+    });
     const client = clientFactory.mock.results[0]!.value as FakeClient;
     expect(client.getEntityInfo).not.toHaveBeenCalled();
 
@@ -782,7 +824,7 @@ describe("BotCore connectServer and entity interest", () => {
     await flushMicrotasks();
 
     expect(client.connect).toHaveBeenCalledTimes(1);
-    expect(statuses).toEqual(["offline→connected"]);
+    expect(statuses).toEqual(["offline→reconnecting", "reconnecting→connected"]);
     expect(core.isServerConnected("a")).toBe(true);
     // Its paired devices are requested, so the server broadcasts their changes.
     expect(client.getEntityInfo.mock.calls.map(([id]) => id)).toEqual([1, 2]);
@@ -937,8 +979,10 @@ describe("BotCore event fan-out", () => {
     clientFor("a").emit("disconnected", { code: 1006, reason: "socket dropped" });
 
     expect(statuses).toEqual([
-      { serverId: "a", status: "connected", previous: "offline" },
-      { serverId: "bb", status: "connected", previous: "offline" },
+      { serverId: "a", status: "reconnecting", previous: "offline", connectingSince: CLOCK_NOW },
+      { serverId: "a", status: "connected", previous: "reconnecting" },
+      { serverId: "bb", status: "reconnecting", previous: "offline", connectingSince: CLOCK_NOW },
+      { serverId: "bb", status: "connected", previous: "reconnecting" },
       {
         serverId: "a",
         status: "reconnecting",
@@ -2829,7 +2873,12 @@ describe("BotCore auto-revert timers", () => {
     clientFor("a").emit("entityChanged", change(1, true));
     clientFor("a").emit("entityChanged", change(2, true));
 
-    expect(timers.armedDelays).toEqual([45_000, SWITCH_AUTO_DELAY_DEFAULT * 1000]);
+    // After the start-up's offline grace, cleared by the connect.
+    expect(timers.armedDelays).toEqual([
+      SERVER_OFFLINE_GRACE_MS,
+      45_000,
+      SWITCH_AUTO_DELAY_DEFAULT * 1000,
+    ]);
   });
 
   it("auto-on mirrors auto-off: OFF is the trigger and the revert turns it ON", async () => {
@@ -2866,7 +2915,8 @@ describe("BotCore auto-revert timers", () => {
     clientFor("a").emit("entityChanged", change(1, true));
 
     expect(timers.armed).toBe(1);
-    expect(timers.armedDelays).toEqual([60_000, 60_000]);
+    // The start-up's offline grace, then the countdown twice.
+    expect(timers.armedDelays).toEqual([SERVER_OFFLINE_GRACE_MS, 60_000, 60_000]);
   });
 
   it("a disconnect clears only that server's timers", async () => {
@@ -3020,7 +3070,7 @@ describe("BotCore server connection status", () => {
     h.clientFor("a").connected = true;
     h.clientFor("a").emit("connected");
 
-    expect(h.statuses()).toEqual(["connected", "reconnecting", "connected"]);
+    expect(h.statuses()).toEqual(["reconnecting", "connected", "reconnecting", "connected"]);
     expect(h.events.at(-1)).toEqual({
       serverId: "a",
       status: "connected",
@@ -3039,7 +3089,7 @@ describe("BotCore server connection status", () => {
     h.clientFor("a").emit("disconnected", { code: 1006, reason: "" });
     h.timers.fire(SERVER_OFFLINE_GRACE_MS);
 
-    expect(h.statuses()).toEqual(["connected", "reconnecting", "offline"]);
+    expect(h.statuses()).toEqual(["reconnecting", "connected", "reconnecting", "offline"]);
     expect(h.events.at(-1)).toEqual({
       serverId: "a",
       status: "offline",
@@ -3061,8 +3111,9 @@ describe("BotCore server connection status", () => {
     h.clientFor("a").emit("disconnected", { code: 1006, reason: "" });
     h.clientFor("a").emit("disconnected", { code: 1006, reason: "" });
 
-    expect(h.statuses()).toEqual(["connected", "reconnecting"]);
-    expect(h.timers.armedDelays.filter((ms) => ms === SERVER_OFFLINE_GRACE_MS)).toHaveLength(1);
+    expect(h.statuses()).toEqual(["reconnecting", "connected", "reconnecting"]);
+    // The start-up's grace, and the one drop's.
+    expect(h.timers.armedDelays.filter((ms) => ms === SERVER_OFFLINE_GRACE_MS)).toHaveLength(2);
   });
 
   it("honours an injected grace period", async () => {
@@ -3093,10 +3144,15 @@ describe("BotCore server connection status", () => {
     });
 
     await h.core.refreshCredentials();
-    expect(events.map((e) => e.status)).toEqual(["connected", "reconnecting"]);
+    expect(events.map((e) => e.status)).toEqual(["reconnecting", "connected", "reconnecting"]);
 
     h.timers.fire(SERVER_OFFLINE_GRACE_MS);
-    expect(events.map((e) => e.status)).toEqual(["connected", "reconnecting", "offline"]);
+    expect(events.map((e) => e.status)).toEqual([
+      "reconnecting",
+      "connected",
+      "reconnecting",
+      "offline",
+    ]);
   });
 
   it("stop() disarms the grace timer and forgets every status", async () => {
@@ -3106,7 +3162,7 @@ describe("BotCore server connection status", () => {
     await h.core.stop();
 
     h.timers.fire(SERVER_OFFLINE_GRACE_MS);
-    expect(h.statuses()).toEqual(["connected", "reconnecting"]);
+    expect(h.statuses()).toEqual(["reconnecting", "connected", "reconnecting"]);
     expect(h.core.getServerStatus("a")).toEqual({ status: "offline" });
   });
 });
@@ -3184,6 +3240,7 @@ describe("BotCore resumeFromSleep", () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(h.core.getServerStatus("a")).toEqual({ status: "offline", lastSeenAt: CLOCK_NOW });
     expect(h.statuses.filter((e) => e.serverId === "a").map((e) => e.status)).toEqual([
+      "reconnecting",
       "connected",
       "reconnecting",
       "offline",
@@ -3389,8 +3446,9 @@ describe("BotCore resumeFromSleep", () => {
       expect(h.logger.warned("push listener reconnect on resume failed")).toBe(true);
       expect(h.clientFor("a").reconnectNow).toHaveBeenCalledWith("resume");
       expect(h.clientFor("b").reconnectNow).toHaveBeenCalledWith("resume");
+      // Server b's grace and the push listener's (still connecting) restart.
       expect(h.timers.armedDelays.filter((ms) => ms === SERVER_OFFLINE_GRACE_MS)).toHaveLength(
-        gracesBefore.length + 1,
+        gracesBefore.length + 2,
       );
       expect(h.resumed).toEqual([{ resumedAt: CLOCK_NOW }]);
     });
@@ -3750,7 +3808,7 @@ describe("BotCore after a silent drop (real client, fake sockets)", () => {
 
   it("goes offline once after the grace period, without flapping", async () => {
     const h = await silentServer();
-    expect(h.statuses()).toEqual(["connected"]);
+    expect(h.statuses()).toEqual(["reconnecting", "connected"]);
 
     // Dropped at 30 s (probe at 20 s, unanswered for 10 s); every redial opens
     // and stays silent.
@@ -3763,7 +3821,7 @@ describe("BotCore after a silent drop (real client, fake sockets)", () => {
 
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(h.sockets.length).toBeGreaterThan(3);
-    expect(h.statuses()).toEqual(["connected", "reconnecting", "offline"]);
+    expect(h.statuses()).toEqual(["reconnecting", "connected", "reconnecting", "offline"]);
     await h.core.stop();
   });
 
@@ -3778,7 +3836,7 @@ describe("BotCore after a silent drop (real client, fake sockets)", () => {
     h.sockets[1]!.answer();
 
     expect(h.core.getServerStatus("a")).toEqual({ status: "connected" });
-    expect(h.statuses()).toEqual(["connected", "reconnecting", "connected"]);
+    expect(h.statuses()).toEqual(["reconnecting", "connected", "reconnecting", "connected"]);
     expect(h.logger.logged("info", "rust+ server answered after a silent drop")).toEqual([
       { serverId: "a" },
     ]);
@@ -3789,7 +3847,7 @@ describe("BotCore after a silent drop (real client, fake sockets)", () => {
       h.sockets[1]!.answer();
     }
     expect(h.sockets).toHaveLength(2);
-    expect(h.statuses()).toEqual(["connected", "reconnecting", "connected"]);
+    expect(h.statuses()).toEqual(["reconnecting", "connected", "reconnecting", "connected"]);
     await h.core.stop();
   });
 
@@ -3805,7 +3863,7 @@ describe("BotCore after a silent drop (real client, fake sockets)", () => {
 
     expect(h.sockets).toHaveLength(2);
     expect(h.sockets[1]!.requests).toBe(1);
-    expect(h.statuses()).toEqual(["connected", "reconnecting", "connected"]);
+    expect(h.statuses()).toEqual(["reconnecting", "connected", "reconnecting", "connected"]);
     await h.core.stop();
   });
 
@@ -3818,7 +3876,7 @@ describe("BotCore after a silent drop (real client, fake sockets)", () => {
     await vi.advanceTimersByTimeAsync(30_000 + 100);
 
     expect(h.sockets[1]!.requests).toBe(1);
-    expect(h.statuses()).toEqual(["connected", "reconnecting", "connected"]);
+    expect(h.statuses()).toEqual(["reconnecting", "connected", "reconnecting", "connected"]);
     await h.core.stop();
   });
 
@@ -3832,7 +3890,7 @@ describe("BotCore after a silent drop (real client, fake sockets)", () => {
 
     expect(h.sockets).toHaveLength(2);
     expect(h.sockets[1]!.requests).toBe(1);
-    expect(h.statuses()).toEqual(["connected", "reconnecting", "connected"]);
+    expect(h.statuses()).toEqual(["reconnecting", "connected", "reconnecting", "connected"]);
     await h.core.stop();
   });
 
@@ -3842,7 +3900,7 @@ describe("BotCore after a silent drop (real client, fake sockets)", () => {
     await vi.advanceTimersByTimeAsync(1_000);
 
     expect(h.sockets).toHaveLength(2);
-    expect(h.statuses()).toEqual(["connected", "reconnecting", "connected"]);
+    expect(h.statuses()).toEqual(["reconnecting", "connected", "reconnecting", "connected"]);
     await h.core.stop();
   });
 });
@@ -3925,9 +3983,9 @@ describe("BotCore and a handshake that never finishes (real client, fake sockets
       message: "WebSocket handshake timed out after 15000 ms (direct route)",
     });
     expect(h.sockets[0]!.terminated).toBe(true);
-    // Never connected, so nothing to report: it is still offline.
-    expect(h.events).toEqual([]);
-    expect(h.core.getServerStatus("a")).toEqual({ status: "offline" });
+    // Never connected: still in the start-up grace, as after a fresh drop.
+    expect(h.events.map((e) => e.status)).toEqual(["reconnecting"]);
+    expect(h.core.getServerStatus("a").status).toBe("reconnecting");
     // Logged with the route that hung.
     expect(h.logger.logged("info", "rust+ disconnected")).toEqual([
       { serverId: "a", route: "direct", code: 1006, reason: "handshake timeout" },
@@ -3942,7 +4000,11 @@ describe("BotCore and a handshake that never finishes (real client, fake sockets
     h.sockets[1]!.emit("open");
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(h.events).toEqual([{ serverId: "a", status: "connected", previous: "offline" }]);
+    expect(h.events.at(-1)).toEqual({
+      serverId: "a",
+      status: "connected",
+      previous: "reconnecting",
+    });
     // The entity the failed connectServer never asked for is requested now.
     expect(h.sockets[1]!.requests).toBe(1);
     await h.core.stop();
@@ -4020,7 +4082,8 @@ describe("BotCore and a handshake that never finishes (real client, fake sockets
     await vi.advanceTimersByTimeAsync(60_000);
 
     expect(h.sockets).toHaveLength(1);
-    expect(h.events).toEqual([]);
+    // Only the start-up's own "reconnecting", from before the stop.
+    expect(h.events.map((e) => e.status)).toEqual(["reconnecting"]);
     expect(vi.getTimerCount()).toBe(0);
   });
 });
@@ -4190,5 +4253,1113 @@ describe("BotCore switch groups", () => {
       { id: "g1", name: "A", entityIds: [1] },
       { id: "g2", name: "B", entityIds: [2] },
     ]);
+  });
+});
+
+// ── push health ──────────────────────────────────────────────────────────────
+
+type PushHealthEvent = BotCoreEventMap["pushHealthChanged"][0];
+
+/** Stored credentials whose Steam token is still good at {@link CLOCK_NOW}. */
+function makeFreshCreds(overrides: Partial<FcmCredentials> = {}): StoredCredentials {
+  const fcm = makeFcmCreds({ steamTokenExpiresAt: "2099-01-01T00:00:00.000Z", ...overrides });
+  return { fcm, discordBotToken: "bot", steamTokenExpiresAt: fcm.steamTokenExpiresAt };
+}
+
+function makePushStatus(overrides: Partial<PushStatus> = {}): PushStatus {
+  return {
+    generation: 1,
+    state: "connecting",
+    consecutiveFailures: 0,
+    consecutiveRejections: 0,
+    ...overrides,
+  };
+}
+
+/** An app config with `overrides` over the defaults a fresh install has. */
+function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
+  return { startOnLogin: false, roleCapabilities: { admin: [], user: [] }, ...overrides };
+}
+
+/** Let every queued promise and store write settle (no fake timers in these suites). */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 3; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+/**
+ * A started core over fakes with a movable clock, recording the push events.
+ * The listener is armed by the runtime unless `arm` is false.
+ */
+async function pushCore(seed: Seed = {}, opts: { arm?: boolean } = {}) {
+  let clock = CLOCK_NOW;
+  const h = setup({ credentials: makeFreshCreds(), ...seed }, { now: () => clock });
+  const health: PushHealthEvent[] = [];
+  const notices: PushNotice[] = [];
+  const recovered: { rejectedSince: number }[] = [];
+  h.core.on("pushHealthChanged", (e) => health.push(e));
+  h.core.on("pushNoticeDue", (n) => notices.push(n));
+  h.core.on("pushRecovered", (r) => recovered.push(r));
+  await h.core.start();
+  if (opts.arm !== false) await h.core.startPushListener();
+  const emit = (overrides: Partial<PushStatus>) =>
+    h.fcm.emit("pushStatusChanged", makePushStatus(overrides));
+  return {
+    ...h,
+    health,
+    notices,
+    recovered,
+    levels: () => health.map((e) => e.level),
+    now: () => clock,
+    advance: (ms: number) => {
+      clock += ms;
+    },
+    emit,
+    /** A login on `generation`, connected now. */
+    login: (generation = 1) => emit({ generation, state: "connected", connectedAt: clock }),
+    /** Let the current login hold for the 10 s that make it `listening`. */
+    hold: () => {
+      clock += PUSH_HELD_MS;
+      h.timers.fire(PUSH_HELD_MS);
+    },
+    /** The 60 s grace runs out. */
+    graceOver: () => {
+      clock += PUSH_OFFLINE_GRACE_MS;
+      h.timers.fire(PUSH_OFFLINE_GRACE_MS);
+    },
+    /** Google rejects the device's credentials three times in a row. */
+    reject: (generation = 1) => {
+      for (let n = 1; n <= PUSH_REJECTIONS_FOR_RECOVERY; n++) {
+        emit({
+          generation,
+          consecutiveFailures: n,
+          consecutiveRejections: n,
+          lastFailure: "credentials",
+        });
+      }
+    },
+    /** The 10-minute dwell runs out, and whatever it starts settles. */
+    dwellOver: async () => {
+      clock += PUSH_RECOVERY_DWELL_MS;
+      h.timers.fire(PUSH_RECOVERY_DWELL_MS);
+      await settle();
+    },
+  };
+}
+
+describe("BotCore push health", () => {
+  it("is stopped until the listener is armed, then connecting since the arm", async () => {
+    const h = await pushCore({}, { arm: false });
+    expect(h.core.getPushHealth()).toEqual({ level: "stopped" });
+
+    await h.core.startPushListener();
+
+    expect(h.core.getPushHealth()).toEqual({ level: "connecting", since: CLOCK_NOW });
+    expect(h.health).toEqual([{ level: "connecting", since: CLOCK_NOW, previous: "stopped" }]);
+  });
+
+  it("a login is listening only once it has held 10 s", async () => {
+    const h = await pushCore();
+    h.login();
+    expect(h.core.getPushHealth().level).toBe("connecting");
+
+    h.advance(PUSH_HELD_MS - 1);
+    expect(h.core.getPushHealth().level).toBe("connecting");
+    h.hold();
+
+    expect(h.core.getPushHealth()).toEqual({ level: "listening" });
+    expect(h.health.at(-1)).toEqual({ level: "listening", previous: "connecting" });
+    // The grace is gone with the drop: it reports nothing later.
+    h.graceOver();
+    expect(h.core.getPushHealth()).toEqual({ level: "listening" });
+  });
+
+  it("logs a health change without a level field, which would overwrite the log line's own level", async () => {
+    const h = await pushCore();
+    h.login();
+    h.advance(PUSH_HELD_MS - 1);
+    h.hold();
+
+    const lines = h.logger.logged("info", "push health changed");
+    expect(lines.at(-1)).toMatchObject({ health: "listening", previous: "connecting" });
+    for (const obj of lines) expect(obj).not.toHaveProperty("level");
+  });
+
+  it("after the 60 s grace, a network failure is unreachable, since the drop", async () => {
+    const h = await pushCore();
+    h.emit({ consecutiveFailures: 1, lastFailure: "network" });
+    h.advance(PUSH_OFFLINE_GRACE_MS - 1);
+    expect(h.core.getPushHealth().level).toBe("connecting");
+
+    h.timers.fire(PUSH_OFFLINE_GRACE_MS);
+
+    expect(h.core.getPushHealth()).toEqual({ level: "unreachable", since: CLOCK_NOW });
+    expect(h.health.at(-1)).toEqual({
+      level: "unreachable",
+      since: CLOCK_NOW,
+      previous: "connecting",
+    });
+  });
+
+  it("after the grace, a refusal is googleErrors", async () => {
+    const h = await pushCore();
+    h.emit({ consecutiveFailures: 2, lastFailure: "refused" });
+    h.graceOver();
+    expect(h.core.getPushHealth()).toEqual({ level: "googleErrors", since: CLOCK_NOW });
+  });
+
+  it("after the grace, fewer than three rejections in a row are googleErrors", async () => {
+    const h = await pushCore();
+    h.emit({ consecutiveFailures: 2, consecutiveRejections: 2, lastFailure: "credentials" });
+    h.graceOver();
+    expect(h.core.getPushHealth()).toEqual({ level: "googleErrors", since: CLOCK_NOW });
+  });
+
+  it("after the grace with no failure recorded yet (the first attempt still running), it is unreachable", async () => {
+    const h = await pushCore();
+    h.graceOver();
+    expect(h.core.getPushHealth()).toEqual({ level: "unreachable", since: CLOCK_NOW });
+  });
+
+  it("a held login that drops is a fresh drop: connecting since it was detected, with a new grace", async () => {
+    const h = await pushCore();
+    h.login();
+    h.hold();
+    h.advance(5 * 60_000);
+    const dropAt = h.now();
+
+    h.emit({ consecutiveFailures: 1, lastFailure: "network" });
+
+    expect(h.core.getPushHealth()).toEqual({ level: "connecting", since: dropAt });
+    h.graceOver();
+    expect(h.core.getPushHealth()).toEqual({ level: "unreachable", since: dropAt });
+  });
+
+  it("a login that drops before it held changes nothing: the level, its since and the grace stand", async () => {
+    const h = await pushCore();
+    h.emit({ consecutiveFailures: 1, lastFailure: "network" });
+    h.graceOver();
+    const before = h.health.length;
+    const gracesBefore = h.timers.armedDelays.filter((ms) => ms === PUSH_OFFLINE_GRACE_MS);
+
+    h.login();
+    h.advance(3_000);
+    h.emit({ consecutiveFailures: 1, lastFailure: "network" });
+    h.timers.fire(PUSH_HELD_MS);
+
+    expect(h.core.getPushHealth()).toEqual({ level: "unreachable", since: CLOCK_NOW });
+    expect(h.health).toHaveLength(before);
+    expect(h.timers.armedDelays.filter((ms) => ms === PUSH_OFFLINE_GRACE_MS)).toEqual(gracesBefore);
+  });
+
+  it("a grace slept through starts again rather than reading red at the wake", async () => {
+    const h = await pushCore();
+    h.advance(8 * 60 * 60_000);
+    h.timers.fire(PUSH_OFFLINE_GRACE_MS);
+
+    expect(h.core.getPushHealth().level).toBe("connecting");
+    h.graceOver();
+    expect(h.core.getPushHealth().level).toBe("unreachable");
+  });
+
+  it("resumeFromSleep restarts a pending push grace from the wake", async () => {
+    const h = await pushCore();
+    const before = h.timers.armedDelays.filter((ms) => ms === PUSH_OFFLINE_GRACE_MS).length;
+
+    h.core.resumeFromSleep({});
+
+    expect(h.timers.armedDelays.filter((ms) => ms === PUSH_OFFLINE_GRACE_MS)).toHaveLength(
+      before + 1,
+    );
+    expect(h.core.getPushHealth().level).toBe("connecting");
+  });
+
+  it("ignores statuses from a connection a new device replaced", async () => {
+    const h = await pushCore();
+    h.login(1);
+    h.hold();
+    expect(h.core.getPushHealth().level).toBe("listening");
+
+    await h.core.registerCredentials({ onSteamLogin: async () => {} });
+    expect(h.core.getPushHealth().level).toBe("connecting");
+    // The old connection's last word: ignored.
+    h.login(1);
+    h.hold();
+    expect(h.core.getPushHealth().level).toBe("connecting");
+    expect(h.logger.logged("debug", "push status from a replaced connection ignored")).toEqual([
+      { generation: 1, state: "connected" },
+    ]);
+
+    h.login(2);
+    h.hold();
+    expect(h.core.getPushHealth().level).toBe("listening");
+  });
+
+  it("a write that keeps the device keeps the connection and its health", async () => {
+    const h = await pushCore();
+    h.login(1);
+    h.hold();
+
+    await h.core.refreshCredentials();
+    h.login(1);
+
+    expect(h.core.getPushHealth().level).toBe("listening");
+  });
+
+  it("is stopped after a failed re-open on a new device, whatever the old connection reports", async () => {
+    const h = await pushCore();
+    h.login(1);
+    h.hold();
+    h.fcm.startListening.mockRejectedValueOnce(new Error("bad device ids"));
+
+    await h.core.registerCredentials({ onSteamLogin: async () => {} });
+
+    expect(h.core.getPushHealth()).toEqual({ level: "stopped" });
+    h.login(1);
+    h.hold();
+    expect(h.core.getPushHealth()).toEqual({ level: "stopped" });
+
+    // The next arm opens it again, and the health starts over.
+    await h.core.startPushListener();
+    expect(h.core.getPushHealth()).toEqual({ level: "connecting", since: h.now() });
+  });
+
+  it("is stopped after stop(), and a status after it is ignored", async () => {
+    const h = await pushCore();
+    h.login(1);
+    h.hold();
+
+    await h.core.stop();
+    h.login(1);
+    h.hold();
+
+    expect(h.core.getPushHealth()).toEqual({ level: "stopped" });
+    expect(h.health.at(-1)).toEqual({ level: "stopped", previous: "listening" });
+  });
+
+  it("a failed first arm leaves it stopped", async () => {
+    const h = await pushCore({}, { arm: false });
+    h.fcm.startListening.mockRejectedValueOnce(new Error("bad device ids"));
+
+    await expect(h.core.startPushListener()).rejects.toThrow("bad device ids");
+
+    expect(h.core.getPushHealth()).toEqual({ level: "stopped" });
+  });
+
+  it("returns a copy: changing it changes nothing in bot-core", async () => {
+    const h = await pushCore();
+    const health = h.core.getPushHealth();
+    health.level = "listening";
+    expect(h.core.getPushHealth().level).toBe("connecting");
+  });
+});
+
+// ── start-up counts as a fresh drop ─────────────────────────────────────────
+
+describe("BotCore start-up server status", () => {
+  type StatusEvent = BotCoreEventMap["serverStatusChanged"][0];
+
+  it("a server that connects within the grace is reconnecting, then connected: never offline", async () => {
+    const h = setup({ servers: [makeServer("a")] });
+    const events: StatusEvent[] = [];
+    h.core.on("serverStatusChanged", (e) => events.push(e));
+    await h.core.start();
+
+    await h.core.connectServer("a");
+    h.timers.fire(SERVER_OFFLINE_GRACE_MS);
+
+    expect(events).toEqual([
+      { serverId: "a", status: "reconnecting", previous: "offline", connectingSince: CLOCK_NOW },
+      // From reconnecting, not offline: no start-up "online" line.
+      { serverId: "a", status: "connected", previous: "reconnecting" },
+    ]);
+    expect(h.core.getServerStatus("a")).toEqual({ status: "connected" });
+  });
+
+  it("a server still down after the grace is offline, carrying when Conduit started connecting", async () => {
+    const h = setup({ servers: [makeServer("a")] });
+    h.clientFactory.mockImplementationOnce((options: ClientOptions) => {
+      const client = new FakeClient(options);
+      client.connect.mockRejectedValue(new ConnectionError("unreachable"));
+      return client as never;
+    });
+    const events: StatusEvent[] = [];
+    h.core.on("serverStatusChanged", (e) => events.push(e));
+    await h.core.start();
+
+    await expect(h.core.connectServer("a")).rejects.toThrow("unreachable");
+    expect(h.core.getServerStatus("a")).toEqual({
+      status: "reconnecting",
+      connectingSince: CLOCK_NOW,
+    });
+    h.timers.fire(SERVER_OFFLINE_GRACE_MS);
+
+    expect(events.at(-1)).toEqual({
+      serverId: "a",
+      status: "offline",
+      previous: "reconnecting",
+      connectingSince: CLOCK_NOW,
+    });
+    expect(h.core.getServerStatus("a")).toEqual({ status: "offline", connectingSince: CLOCK_NOW });
+  });
+
+  it("a server paired during the session says its first connect came from the pairing, not the start-up", async () => {
+    const h = setup({ servers: [makeServer("a")] });
+    h.clientFactory.mockImplementation((options: ClientOptions) => {
+      const client = new FakeClient(options);
+      client.connect.mockRejectedValue(new ConnectionError("unreachable"));
+      return client as never;
+    });
+    const events: StatusEvent[] = [];
+    h.core.on("serverStatusChanged", (e) => events.push(e));
+    await h.core.start();
+    await expect(h.core.connectServer("a")).rejects.toThrow("unreachable");
+
+    h.fcm.emit("serverPairing", makePairing({ id: "b", name: "Server b", playerToken: "tok-b" }));
+    await settle();
+    await expect(h.core.connectServer("b")).rejects.toThrow("unreachable");
+    h.timers.fire(SERVER_OFFLINE_GRACE_MS);
+
+    const offline = events.filter((e) => e.status === "offline");
+    expect(offline).toEqual([
+      { serverId: "a", status: "offline", previous: "reconnecting", connectingSince: CLOCK_NOW },
+      {
+        serverId: "b",
+        status: "offline",
+        previous: "reconnecting",
+        connectingSince: CLOCK_NOW,
+        connectingAfterPairing: true,
+      },
+    ]);
+  });
+});
+
+// ── automatic push recovery ──────────────────────────────────────────────────
+
+describe("BotCore push recovery", () => {
+  const PAIRED_STEAM_ID = "76561198000000000";
+
+  it("three rejections are recovering, since the drop; the dwell then re-registers", async () => {
+    const h = await pushCore({ persistentIds: ["old-1"] });
+    h.reject();
+
+    expect(h.core.getPushHealth()).toEqual({ level: "recovering", since: CLOCK_NOW });
+    expect(h.fcm.prepareDevice).not.toHaveBeenCalled();
+    expect(h.store.getConfig().pushRecovery).toEqual({ rejectedSince: CLOCK_NOW });
+
+    await h.dwellOver();
+
+    const candidate = await h.fcm.prepareDevice.mock.results[0]!.value;
+    expect(h.fcm.testDevice).toHaveBeenCalledWith(candidate);
+    expect(h.fcm.completeRegistration).toHaveBeenCalledWith(candidate, "steam");
+    const saved = await h.store.getCredentials();
+    expect(saved?.fcm.gcm).toEqual(candidate.gcm);
+    expect(saved?.steamTokenExpiresAt).toBe("2099-04-01T00:00:00.000Z");
+    // The new device starts with no handled ids, and the listener moved to it.
+    expect(await h.store.getPersistentIds()).toEqual([]);
+    expect(h.fcm.startListening).toHaveBeenLastCalledWith(saved?.fcm, []);
+    expect(h.recovered).toEqual([{ rejectedSince: CLOCK_NOW }]);
+    // The re-registered line is saved with the recovery, until it is posted.
+    expect(h.store.getConfig().pushRecovery).toEqual({
+      lastAutoAttemptAt: CLOCK_NOW + PUSH_RECOVERY_DWELL_MS,
+      recoveredPending: { rejectedSince: CLOCK_NOW },
+    });
+    expect(h.levels()).toEqual(["connecting", "recovering", "connecting"]);
+
+    // The old device's rejections are over; the new one's login turns it green.
+    h.reject(1);
+    expect(h.core.getPushHealth().level).toBe("connecting");
+    h.login(2);
+    h.hold();
+    expect(h.core.getPushHealth()).toEqual({ level: "listening" });
+  });
+
+  it("persists the attempt time before any network call", async () => {
+    const h = await pushCore();
+    let attemptAtPrepare: number | undefined;
+    h.fcm.prepareDevice.mockImplementationOnce(async () => {
+      attemptAtPrepare = h.store.getConfig().pushRecovery?.lastAutoAttemptAt;
+      return makeCandidate();
+    });
+    h.reject();
+    await h.dwellOver();
+    expect(attemptAtPrepare).toBe(h.now());
+  });
+
+  it("a login during the dwell ends it: nothing is re-registered", async () => {
+    const h = await pushCore();
+    h.reject();
+    h.login();
+
+    await h.dwellOver();
+
+    expect(h.fcm.prepareDevice).not.toHaveBeenCalled();
+    h.hold();
+    expect(h.core.getPushHealth()).toEqual({ level: "listening" });
+    // A login that held clears the persisted rejection.
+    await settle();
+    expect(h.store.getConfig().pushRecovery).toBeUndefined();
+  });
+
+  it("waits while the wizard owns the listener, and runs once the runtime takes it over", async () => {
+    const h = await pushCore({}, { arm: false });
+    const pairing = h.core.beginPairing();
+    await settle();
+    h.reject();
+    await h.dwellOver();
+    expect(h.fcm.prepareDevice).not.toHaveBeenCalled();
+    expect(h.logger.logged("info", "push recovery: waiting")).toEqual([
+      { why: "the setup wizard owns the push listener", trigger: "the dwell ended" },
+    ]);
+
+    await h.core.startPushListener();
+    await settle();
+
+    expect(h.fcm.prepareDevice).toHaveBeenCalledTimes(1);
+    expect(h.recovered).toHaveLength(1);
+    await pairing;
+  });
+
+  it("waits for another credential job to finish, then runs", async () => {
+    const h = await pushCore();
+    const gate = deferred();
+    h.fcm.refresh.mockImplementationOnce(async (c: FcmCredentials) => {
+      await gate.promise;
+      return { ...c };
+    });
+    const refreshing = h.core.refreshCredentials();
+    h.reject();
+    await h.dwellOver();
+    expect(h.fcm.prepareDevice).not.toHaveBeenCalled();
+    expect(h.core.getPushHealth().level).toBe("recovering");
+
+    gate.resolve();
+    await refreshing;
+    await settle();
+
+    expect(h.fcm.prepareDevice).toHaveBeenCalledTimes(1);
+    expect(h.recovered).toHaveLength(1);
+  });
+
+  it("a Steam token known to be bad needs a Steam sign-in, with no device made", async () => {
+    // makeStoredCreds' token expired before CLOCK_NOW.
+    const h = await pushCore({ credentials: makeStoredCreds() });
+    h.reject();
+    await h.dwellOver();
+
+    expect(h.fcm.prepareDevice).not.toHaveBeenCalled();
+    expect(h.core.getPushHealth()).toEqual({
+      level: "rejected",
+      since: CLOCK_NOW,
+      needsAction: { cause: "steam" },
+    });
+    expect(h.store.getConfig().pushRecovery?.lastAutoAttemptAt).toBeUndefined();
+  });
+
+  it("a new Steam token clears the way: the automatic recovery runs once it is saved", async () => {
+    const h = await pushCore({ credentials: makeStoredCreds() });
+    h.reject();
+    await h.dwellOver();
+    expect(h.core.getPushHealth().needsAction).toEqual({ cause: "steam" });
+
+    await h.core.renewCredentials({ onSteamLogin: async () => {} });
+    await settle();
+
+    expect(h.fcm.completeRegistration).toHaveBeenCalledWith(expect.anything(), "renewed");
+    expect(h.recovered).toHaveLength(1);
+  });
+
+  it("the 24 h guard: an attempt in the last day (a crash between steps 4 and 5, say) needs action, and the daily retry runs it", async () => {
+    const h = await pushCore({
+      config: makeConfig({ pushRecovery: { lastAutoAttemptAt: CLOCK_NOW - 60 * 60_000 } }),
+    });
+    h.reject();
+    await h.dwellOver();
+
+    expect(h.fcm.prepareDevice).not.toHaveBeenCalled();
+    expect(h.core.getPushHealth()).toEqual({
+      level: "rejected",
+      since: CLOCK_NOW,
+      needsAction: { cause: "google" },
+    });
+
+    // The guard ends a day after the last attempt.
+    const waitMs = CLOCK_NOW - 60 * 60_000 + PUSH_AUTO_RECOVERY_INTERVAL_MS - h.now();
+    h.advance(waitMs);
+    h.timers.fire(waitMs);
+    await settle();
+
+    expect(h.fcm.prepareDevice).toHaveBeenCalledTimes(1);
+    expect(h.recovered).toHaveLength(1);
+  });
+
+  it("step 2 refused: needs action (google), the stored credentials unchanged", async () => {
+    const h = await pushCore();
+    h.fcm.prepareDevice.mockRejectedValueOnce(new FcmConnectionError("register3 refused"));
+    const before = await h.store.getCredentials();
+    h.reject();
+    await h.dwellOver();
+
+    expect(h.core.getPushHealth().needsAction).toEqual({ cause: "google" });
+    expect(await h.store.getCredentials()).toEqual(before);
+    expect(h.fcm.completeRegistration).not.toHaveBeenCalled();
+    expect(h.timers.armedDelays).toContain(PUSH_AUTO_RECOVERY_INTERVAL_MS);
+  });
+
+  it("step 3, the new device rejected too: needs action (ourBug), nothing sent to Facepunch", async () => {
+    const h = await pushCore();
+    h.fcm.testDevice.mockRejectedValueOnce(
+      new FcmConnectionError("rejected", { failure: "credentials" }),
+    );
+    const before = await h.store.getCredentials();
+    h.reject();
+    await h.dwellOver();
+
+    expect(h.core.getPushHealth().needsAction).toEqual({ cause: "ourBug" });
+    expect(h.fcm.completeRegistration).not.toHaveBeenCalled();
+    expect(await h.store.getCredentials()).toEqual(before);
+
+    // Nothing was kept: a manual run prepares a new device.
+    await h.core.recoverPush();
+    expect(h.fcm.prepareDevice).toHaveBeenCalledTimes(2);
+  });
+
+  it("step 4, Facepunch refuses the Steam token: needs action (steam); the manual run signs in and reuses the device", async () => {
+    const h = await pushCore({ servers: [makeServer("a")] });
+    h.fcm.completeRegistration.mockRejectedValueOnce(new FcmAuthError("401"));
+    h.reject();
+    await h.dwellOver();
+    expect(h.core.getPushHealth().needsAction).toEqual({ cause: "steam" });
+    const before = await h.store.getCredentials();
+    expect(before?.fcm.gcm).toEqual({});
+
+    h.fcm.completeRegistration.mockRejectedValueOnce(new FcmAuthError("401"));
+    const onSteamLogin = vi.fn(async () => ({ token: "fresh", steamId: PAIRED_STEAM_ID }));
+    await h.core.recoverPush({ onSteamLogin });
+
+    // One device, tested once; the stored token first, then the signed-in one.
+    expect(h.fcm.prepareDevice).toHaveBeenCalledTimes(1);
+    expect(h.fcm.testDevice).toHaveBeenCalledTimes(1);
+    expect(onSteamLogin).toHaveBeenCalledTimes(1);
+    expect(h.fcm.completeRegistration.mock.calls.map(([, token]) => token)).toEqual([
+      "steam",
+      "steam",
+      "fresh",
+    ]);
+    expect((await h.store.getCredentials())?.fcm.steamAuthToken).toBe("fresh");
+    expect(h.recovered).toHaveLength(1);
+    expect(h.logger.logged("info", "push recovery: account matches the paired servers")).toEqual([
+      { servers: 1 },
+    ]);
+  });
+
+  it("step 4, no answer from Facepunch: retried on the same device for about 15 minutes, then needs action", async () => {
+    const h = await pushCore();
+    h.fcm.completeRegistration.mockRejectedValue(new FcmConnectionError("timed out"));
+    h.reject();
+    await h.dwellOver();
+
+    for (const delayMs of PUSH_RECOVERY_REGISTER_RETRY_MS) {
+      expect(h.core.getPushHealth().level).toBe("recovering");
+      h.advance(delayMs);
+      h.timers.fire(delayMs);
+      await settle();
+    }
+
+    expect(h.fcm.completeRegistration).toHaveBeenCalledTimes(
+      PUSH_RECOVERY_REGISTER_RETRY_MS.length + 1,
+    );
+    expect(h.fcm.prepareDevice).toHaveBeenCalledTimes(1);
+    expect(h.core.getPushHealth().needsAction).toEqual({ cause: "google" });
+  });
+
+  it("step 5, the write fails: the bundle is kept in memory and the write retried", async () => {
+    const h = await pushCore();
+    const save = vi.spyOn(h.store, "setCredentials");
+    save.mockRejectedValueOnce(new Error("disk full"));
+    h.reject();
+    await h.dwellOver();
+    expect(h.recovered).toEqual([]);
+    expect(h.logger.warned("saving the new device failed")).toBe(true);
+
+    h.advance(PUSH_RECOVERY_WRITE_RETRY_INITIAL_MS);
+    h.timers.fire(PUSH_RECOVERY_WRITE_RETRY_INITIAL_MS);
+    await settle();
+
+    expect(h.fcm.completeRegistration).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(h.recovered).toHaveLength(1);
+  });
+
+  it("the manual path refuses a Steam sign-in with another account, sending nothing to Facepunch", async () => {
+    const h = await pushCore({ credentials: makeStoredCreds(), servers: [makeServer("a")] });
+    h.reject();
+    await h.dwellOver();
+
+    const err = await h.core
+      .recoverPush({ onSteamLogin: async () => ({ token: "other", steamId: "76561198999999999" }) })
+      .catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(PushRecoveryError);
+    expect((err as PushRecoveryError).failure).toBe("wrongAccount");
+    expect(h.fcm.completeRegistration).not.toHaveBeenCalled();
+    expect(h.core.getPushHealth().needsAction).toEqual({ cause: "steam" });
+  });
+
+  it("the manual path passes on whatever the Steam sign-in threw", async () => {
+    const h = await pushCore({ credentials: makeStoredCreds() });
+    h.reject();
+    await h.dwellOver();
+    const cancelled = new Error("cancelled");
+
+    await expect(
+      h.core.recoverPush({
+        onSteamLogin: async () => {
+          throw cancelled;
+        },
+      }),
+    ).rejects.toBe(cancelled);
+    expect(h.core.getPushHealth().needsAction).toEqual({ cause: "steam" });
+  });
+
+  it("the manual path with no Steam sign-in offered reports a bad token as a steam failure", async () => {
+    const h = await pushCore({ credentials: makeStoredCreds() });
+    h.reject();
+    await h.dwellOver();
+
+    const err = await h.core.recoverPush().catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(PushRecoveryError);
+    expect((err as PushRecoveryError).failure).toBe("steam");
+  });
+
+  it("recoverPush refuses while push is not rejected, or not armed", async () => {
+    const idle = await pushCore({}, { arm: false });
+    await expect(idle.core.recoverPush()).rejects.toBeInstanceOf(StateError);
+
+    const h = await pushCore();
+    await expect(h.core.recoverPush()).rejects.toBeInstanceOf(StateError);
+    expect(h.fcm.prepareDevice).not.toHaveBeenCalled();
+  });
+
+  it("a stop during a run abandons it: nothing is saved", async () => {
+    const h = await pushCore();
+    const gate = deferred<DeviceCandidate>();
+    h.fcm.prepareDevice.mockImplementationOnce(() => gate.promise);
+    const before = await h.store.getCredentials();
+    h.reject();
+    await h.dwellOver();
+
+    await h.core.stop();
+    gate.resolve(makeCandidate());
+    await settle();
+
+    expect(h.fcm.testDevice).not.toHaveBeenCalled();
+    expect(await h.store.getCredentials()).toEqual(before);
+    expect(h.core.getPushHealth()).toEqual({ level: "stopped" });
+  });
+
+  it("step 5, a failed write the store kept in memory: the retry still moves the listener to the new device", async () => {
+    const h = await pushCore({ persistentIds: ["old-1"] });
+    const write = h.store.setCredentials.bind(h.store);
+    // As PersistentStateStore does: the bundle lands in memory, then the save fails.
+    vi.spyOn(h.store, "setCredentials").mockImplementationOnce(async (credentials) => {
+      await write(credentials);
+      throw new Error("EPERM: rename");
+    });
+    h.reject();
+    await h.dwellOver();
+    expect(h.recovered).toEqual([]);
+
+    h.advance(PUSH_RECOVERY_WRITE_RETRY_INITIAL_MS);
+    h.timers.fire(PUSH_RECOVERY_WRITE_RETRY_INITIAL_MS);
+    await settle();
+
+    const saved = await h.store.getCredentials();
+    expect(h.fcm.startListening).toHaveBeenLastCalledWith(saved?.fcm, []);
+    expect(await h.store.getPersistentIds()).toEqual([]);
+    expect(h.recovered).toHaveLength(1);
+  });
+
+  it("a dwell slept through starts again at the wake: rejections from before the sleep re-register nothing", async () => {
+    const h = await pushCore();
+    h.reject();
+    h.advance(8 * 60 * 60_000);
+    h.timers.fire(PUSH_RECOVERY_DWELL_MS);
+    await settle();
+
+    expect(h.fcm.prepareDevice).not.toHaveBeenCalled();
+    expect(h.core.getPushHealth().level).toBe("recovering");
+    expect(
+      h.logger.logged("info", "push recovery dwell slept through: restarting it from now"),
+    ).toHaveLength(1);
+
+    // Still rejected a full dwell after the wake: now it re-registers.
+    await h.dwellOver();
+    expect(h.fcm.prepareDevice).toHaveBeenCalledTimes(1);
+  });
+
+  it("resumeFromSleep restarts a pending dwell from the wake", async () => {
+    const h = await pushCore();
+    h.reject();
+    const dwells = () => h.timers.armedDelays.filter((ms) => ms === PUSH_RECOVERY_DWELL_MS).length;
+    const before = dwells();
+
+    h.core.resumeFromSleep({});
+
+    expect(dwells()).toBe(before + 1);
+    expect(
+      [...h.timers.pending.values()].filter((t) => t.ms === PUSH_RECOVERY_DWELL_MS),
+    ).toHaveLength(1);
+  });
+
+  it("a device a failed run left is dropped when the rejection ends: a later rejection prepares and tests a new one", async () => {
+    const h = await pushCore();
+    h.fcm.completeRegistration.mockRejectedValueOnce(new FcmAuthError("401"));
+    h.reject();
+    await h.dwellOver();
+    expect(h.core.getPushHealth().needsAction).toEqual({ cause: "steam" });
+
+    // Google takes the old device back; weeks later it rejects it again.
+    h.login();
+    h.hold();
+    h.advance(14 * PUSH_AUTO_RECOVERY_INTERVAL_MS);
+    h.reject();
+    await h.dwellOver();
+
+    expect(h.fcm.prepareDevice).toHaveBeenCalledTimes(2);
+    expect(h.fcm.testDevice).toHaveBeenCalledTimes(2);
+    expect(h.recovered).toHaveLength(1);
+  });
+
+  it("a stop after the new device is saved rejects the manual run as stopped, not as fixed", async () => {
+    const h = await pushCore({
+      config: makeConfig({ pushRecovery: { lastAutoAttemptAt: CLOCK_NOW - 60_000 } }),
+    });
+    h.reject();
+    await h.dwellOver();
+    expect(h.core.getPushHealth().needsAction).toEqual({ cause: "google" });
+    const gate = deferred();
+    const setConfig = h.store.setConfig.bind(h.store);
+    vi.spyOn(h.store, "setConfig").mockImplementation(async (config) => {
+      if (config.pushRecovery?.recoveredPending) await gate.promise;
+      return setConfig(config);
+    });
+
+    const run = h.core.recoverPush().catch((e: unknown) => e);
+    await settle();
+    await h.core.stop();
+    gate.resolve();
+
+    const err = await run;
+    expect(err).toBeInstanceOf(PushRecoveryStoppedError);
+    expect(err).toBeInstanceOf(StateError);
+    expect((err as Error).name).toBe("PushRecoveryStoppedError");
+    expect(h.recovered).toEqual([]);
+  });
+
+  it("clears the handled push ids only when the device identity changes", async () => {
+    const h = await pushCore({
+      credentials: makeFreshCreds({ gcm: { androidId: "1", securityToken: "2" } }),
+      persistentIds: ["old-1"],
+    });
+    // Same androidId and securityToken, a different fcm blob: the same device.
+    h.fcm.register.mockImplementationOnce(async (opts) => {
+      await opts.onSteamLogin("https://login.example/");
+      return makeFcmCreds({
+        fcm: { token: "other" },
+        gcm: { androidId: "1", securityToken: "2" },
+        steamTokenExpiresAt: "2099-03-01T00:00:00.000Z",
+      });
+    });
+
+    await h.core.registerCredentials({ onSteamLogin: async () => {} });
+
+    expect(await h.store.getPersistentIds()).toEqual(["old-1"]);
+  });
+});
+
+// ── #conduit-log push notices ───────────────────────────────────────────────
+
+describe("BotCore push notices", () => {
+  it("offline after the grace, closed by back once listening, each to be recorded after posting", async () => {
+    const h = await pushCore();
+    h.emit({ consecutiveFailures: 1, lastFailure: "network" });
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+
+    h.graceOver();
+    const offline = { kind: "offline", since: CLOCK_NOW, cause: "unreachable" } as const;
+    expect(h.notices).toEqual([offline]);
+    // Not recorded: still due, for the next ready hook to post.
+    expect(h.core.getDuePushNotice()).toEqual(offline);
+
+    await h.core.recordPushNoticePosted(offline, { channelId: "log" });
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+    expect(h.store.getConfig().pushRecovery?.noticePosted).toEqual({
+      kind: "offline",
+      since: CLOCK_NOW,
+      cause: "unreachable",
+      channelId: "log",
+    });
+
+    h.login();
+    h.hold();
+    const back = { kind: "back", since: CLOCK_NOW, backAt: h.now(), channelId: "log" } as const;
+    expect(h.notices.at(-1)).toEqual(back);
+
+    await h.core.recordPushNoticePosted(back, { channelId: "log" });
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+    expect(h.store.getConfig().pushRecovery).toBeUndefined();
+  });
+
+  it("names Google not responding for a refusal", async () => {
+    const h = await pushCore();
+    h.emit({ consecutiveFailures: 1, lastFailure: "refused" });
+    h.graceOver();
+    expect(h.core.getDuePushNotice()).toEqual({
+      kind: "offline",
+      since: CLOCK_NOW,
+      cause: "googleErrors",
+    });
+  });
+
+  it("at most one offline/back pair per 15 minutes: a new outage sooner waits, then is posted with its own since", async () => {
+    const h = await pushCore();
+    h.graceOver();
+    const first = h.core.getDuePushNotice()!;
+    await h.core.recordPushNoticePosted(first, { channelId: "log" });
+    h.login();
+    h.hold();
+    await h.core.recordPushNoticePosted(h.core.getDuePushNotice()!, { channelId: "log" });
+
+    h.advance(60_000);
+    const dropAt = h.now();
+    h.emit({ consecutiveFailures: 1, lastFailure: "network" });
+    h.graceOver();
+    expect(h.core.getPushHealth().level).toBe("unreachable");
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+
+    const waitMs = CLOCK_NOW + PUSH_OFFLINE_GRACE_MS + PUSH_NOTICE_MIN_INTERVAL_MS - h.now();
+    h.advance(waitMs);
+    h.timers.fire(waitMs);
+
+    expect(h.notices.at(-1)).toEqual({ kind: "offline", since: dropAt, cause: "unreachable" });
+  });
+
+  it("a restart closes an offline left open: back once listening, to the same channel", async () => {
+    const h = await pushCore({
+      config: makeConfig({
+        pushRecovery: {
+          noticePosted: { kind: "offline", since: 1_000, cause: "unreachable", channelId: "ctl" },
+        },
+      }),
+    });
+    h.login();
+    h.hold();
+
+    expect(h.core.getDuePushNotice()).toEqual({
+      kind: "back",
+      since: 1_000,
+      backAt: h.now(),
+      channelId: "ctl",
+    });
+  });
+
+  it("rejected needing action is due at once, once per episode, and supersedes an open offline", async () => {
+    const h = await pushCore({
+      config: makeConfig({ pushRecovery: { lastAutoAttemptAt: CLOCK_NOW - 60_000 } }),
+    });
+    h.graceOver();
+    await h.core.recordPushNoticePosted(h.core.getDuePushNotice()!, { channelId: "log" });
+
+    h.reject();
+    // In its dwell (recovering): nothing yet.
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+    await h.dwellOver();
+
+    const rejected = {
+      kind: "rejected",
+      since: CLOCK_NOW,
+      cause: "google",
+      steamNoticeSent: false,
+    } as const;
+    expect(h.core.getDuePushNotice()).toEqual(rejected);
+    await h.core.recordPushNoticePosted(rejected, { channelId: "log" });
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+    expect(h.store.getConfig().pushRecovery?.noticePosted?.kind).toBe("rejected");
+
+    // Google takes the old device back: recovered, not re-registered.
+    h.login();
+    h.hold();
+    expect(h.core.getDuePushNotice()).toEqual({
+      kind: "recovered",
+      rejectedSince: CLOCK_NOW,
+      reregistered: false,
+      channelId: "log",
+    });
+  });
+
+  it("a rejected notice needing a Steam sign-in folds into the Steam notice already sent", async () => {
+    const stored = makeStoredCreds();
+    const h = await pushCore({
+      credentials: stored,
+      config: makeConfig({
+        steamRenewalReminder: { reason: "expired", expiresAt: stored.steamTokenExpiresAt },
+      }),
+    });
+    h.reject();
+    await h.dwellOver();
+
+    expect(h.core.getDuePushNotice()).toEqual({
+      kind: "rejected",
+      since: CLOCK_NOW,
+      cause: "steam",
+      steamNoticeSent: true,
+    });
+  });
+
+  it("a re-registration makes its recovered line due, to be recorded once posted", async () => {
+    const h = await pushCore();
+    h.reject();
+    await h.dwellOver();
+
+    const recovered = {
+      kind: "recovered",
+      rejectedSince: CLOCK_NOW,
+      reregistered: true,
+    } as const;
+    expect(h.notices.at(-1)).toEqual(recovered);
+    await h.core.recordPushNoticePosted(recovered, { channelId: "log" });
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+  });
+
+  it("a restart before the re-registered line is posted still posts it, saying to pair again", async () => {
+    const h = await pushCore({
+      config: makeConfig({
+        pushRecovery: {
+          noticePosted: { kind: "rejected", since: 1_000, cause: "google", channelId: "log" },
+          recoveredPending: { rejectedSince: 1_000 },
+        },
+      }),
+    });
+    h.login();
+    h.hold();
+
+    const due = h.core.getDuePushNotice();
+    expect(due).toEqual({
+      kind: "recovered",
+      rejectedSince: 1_000,
+      reregistered: true,
+      channelId: "log",
+    });
+    await h.core.recordPushNoticePosted(due!, { channelId: "log" });
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+    expect(h.store.getConfig().pushRecovery).toBeUndefined();
+  });
+
+  it("a rejected notice is posted once per episode: a new cause pings again only when its fix differs", async () => {
+    const h = await pushCore();
+    h.fcm.testDevice.mockRejectedValueOnce(
+      new FcmConnectionError("rejected", { failure: "credentials" }),
+    );
+    h.reject();
+    await h.dwellOver();
+    const ourBug = h.core.getDuePushNotice()!;
+    expect(ourBug).toMatchObject({ kind: "rejected", cause: "ourBug" });
+    await h.core.recordPushNoticePosted(ourBug, { channelId: "log" });
+
+    // The daily retry: Google refuses a new registration. Same remedy, no new notice.
+    h.fcm.prepareDevice.mockRejectedValueOnce(new FcmConnectionError("register3 refused"));
+    h.advance(PUSH_AUTO_RECOVERY_INTERVAL_MS);
+    h.timers.fire(PUSH_AUTO_RECOVERY_INTERVAL_MS);
+    await settle();
+    expect(h.core.getPushHealth().needsAction).toEqual({ cause: "google" });
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+
+    // The next day Facepunch refuses the Steam token: a different fix, a new notice.
+    h.fcm.completeRegistration.mockRejectedValueOnce(new FcmAuthError("401"));
+    h.advance(PUSH_AUTO_RECOVERY_INTERVAL_MS);
+    h.timers.fire(PUSH_AUTO_RECOVERY_INTERVAL_MS);
+    await settle();
+    expect(h.core.getDuePushNotice()).toMatchObject({
+      kind: "rejected",
+      since: CLOCK_NOW,
+      cause: "steam",
+    });
+  });
+
+  it("a failure to save a posted notice is logged, never thrown, and the notice stays due", async () => {
+    const h = await pushCore();
+    h.graceOver();
+    const due = h.core.getDuePushNotice()!;
+    vi.spyOn(h.store, "setConfig").mockRejectedValueOnce(new Error("disk full"));
+
+    await expect(h.core.recordPushNoticePosted(due, { channelId: "log" })).resolves.toBeUndefined();
+
+    expect(h.logger.warned("saving a posted push notice failed")).toBe(true);
+    expect(h.core.getDuePushNotice()).toEqual(due);
+  });
+});
+
+describe("BotCore pairing result", () => {
+  it("the wizard's default pairing wait is five minutes", () => {
+    expect(DEFAULT_PAIRING_TIMEOUT_MS).toBe(5 * 60_000);
+  });
+
+  it("reports whether a pairing arrived", async () => {
+    const h = setup({ credentials: makeStoredCreds() });
+    await h.core.start();
+
+    const timedOut = h.core.beginPairing();
+    await expect(timedOut).resolves.toEqual({ paired: false });
+
+    const paired = h.core.beginPairing();
+    await settle();
+    h.fcm.emit("serverPairing", makePairing());
+    await expect(paired).resolves.toEqual({ paired: true });
+  });
+
+  it("attaches its pairing listeners before it arms the listener", async () => {
+    const h = setup({ credentials: makeStoredCreds() });
+    await h.core.start();
+    const baseline = h.fcm.listenerCount("serverPairing");
+    let atArm: number | undefined;
+    h.fcm.startListening.mockImplementationOnce(async () => {
+      atArm = h.fcm.listenerCount("serverPairing");
+    });
+
+    const wait = h.core.beginPairing();
+    await settle();
+
+    expect(atArm).toBe(baseline + 1);
+    h.fcm.emit("serverPairing", makePairing());
+    await wait;
+  });
+
+  it("a stop ends a pairing wait at once, rather than let it time out later", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const h = setup({ credentials: makeStoredCreds() });
+    await h.core.start();
+    const baseline = h.fcm.listenerCount("serverPairing");
+    let outcome: { paired: boolean } | undefined;
+    void h.core.beginPairing().then((r) => (outcome = r));
+    await settle();
+    expect(outcome).toBeUndefined();
+
+    await h.core.stop();
+    await settle();
+
+    expect(outcome).toEqual({ paired: false });
+    expect(h.fcm.listenerCount("serverPairing")).toBe(baseline);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a failed arm detaches its listeners and rejects", async () => {
+    const h = setup({ credentials: makeStoredCreds() });
+    await h.core.start();
+    const baseline = h.fcm.listenerCount("serverPairing");
+    h.fcm.startListening.mockRejectedValueOnce(new Error("bad device ids"));
+
+    await expect(h.core.beginPairing()).rejects.toThrow("bad device ids");
+    expect(h.fcm.listenerCount("serverPairing")).toBe(baseline);
   });
 });

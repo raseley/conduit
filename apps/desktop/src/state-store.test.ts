@@ -106,6 +106,29 @@ describe("PersistentStateStore", { timeout: REAL_FS_TIMEOUT_MS }, () => {
     expect((await s2.getPersistentIds()).sort()).toEqual(["id1", "id2", "id3"]);
   });
 
+  it("round-trips the push recovery record (bot-core's bookkeeping) across a reload", async () => {
+    const s1 = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+    await s1.load();
+    const config: AppConfig = {
+      ...s1.getConfig(),
+      pushRecovery: {
+        lastAutoAttemptAt: 1_700_000_000_000,
+        rejectedSince: 1_699_999_000_000,
+        noticePosted: {
+          kind: "rejected",
+          since: 1_699_999_000_000,
+          cause: "steam",
+          channelId: "log-1",
+        },
+      },
+    };
+    await s1.setConfig(config);
+
+    const s2 = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+    await s2.load();
+    expect(s2.getConfig().pushRecovery).toEqual(config.pushRecovery);
+  });
+
   it("caps persistentIds at MAX_PERSISTENT_IDS, evicting the oldest, across a reload", async () => {
     const s1 = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
     await s1.load();

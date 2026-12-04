@@ -50,6 +50,7 @@ import type {
   GameTime,
   PairedEntity,
   PairedServer,
+  PushNotice,
   PushoverSeverity,
   ServerConnectionStatus,
   ServerInfo,
@@ -102,6 +103,7 @@ import {
   buildSwitchGroupPickerPanel,
   buildSwitchSettingsPanel,
   layoutServer,
+  pushStatusText,
   toPanelPayload,
   trimText,
   type PanelKind,
@@ -129,12 +131,18 @@ import {
   auditEntityPaired,
   auditInteraction,
   auditModal,
+  auditPushBack,
+  auditPushOffline,
+  auditPushRecovered,
+  auditPushRejected,
+  auditPushRejectedFolded,
   auditServerPaired,
   auditServerStatus,
   auditSlash,
   auditSwitchToggle,
   auditTeamChat,
   roleMentionPrefix,
+  PUSH_REJECTED_FOLD,
   type AuditDelivery,
 } from "./audit-log.js";
 import {
@@ -684,6 +692,22 @@ export class DiscordAdapter {
 
   private client?: Client;
   private started = false;
+  /**
+   * Whether the gateway is connected: set on `ShardReady` and `ShardResume`,
+   * cleared when the shard disconnects or starts reconnecting. A push notice
+   * is posted only while it is; one that falls due meanwhile is posted at the
+   * next ready (it stays due in bot-core until recorded).
+   */
+  private gatewayReady = false;
+  /** Push notice posts run one at a time, in order (an opener before its closer). */
+  private pushNoticeChain: Promise<void> = Promise.resolve();
+  /**
+   * The Steam sign-in notice (rejected or expired) this session posted, so a
+   * rejected push notice that needs the same sign-in folds into it (an edit)
+   * instead of pinging the admins twice. In memory only: after a restart the
+   * fold is a silent line instead.
+   */
+  private steamNotice?: { channelId: string; messageId: string; content: string };
 
   /**
    * One detach function per bot-core listener registered by
@@ -924,6 +948,21 @@ export class DiscordAdapter {
     client.on(Events.InteractionCreate, (interaction: Interaction) => {
       void this.onInteraction(interaction);
     });
+    // "Discord became ready" for the push notices: the first ready and every
+    // reconnect (a resumed session, or a fresh one after it could not resume).
+    // A notice that fell due while the gateway was down is posted then.
+    const onGatewayReady = (event: string) => () => {
+      this.gatewayReady = true;
+      this.log.info({ event }, "discord gateway ready; posting any due push notice");
+      void this.flushPushNotices();
+    };
+    client.on(Events.ShardReady, onGatewayReady("shardReady"));
+    client.on(Events.ShardResume, onGatewayReady("shardResume"));
+    const onGatewayDown = () => {
+      this.gatewayReady = false;
+    };
+    client.on(Events.ShardDisconnect, onGatewayDown);
+    client.on(Events.ShardReconnecting, onGatewayDown);
 
     this.wireDomainEvents();
 
@@ -936,6 +975,7 @@ export class DiscordAdapter {
       this.unwireDomainEvents();
       cancelReadyWait();
       this.client = undefined;
+      this.gatewayReady = false;
       throw err;
     }
     await ready;
@@ -978,6 +1018,8 @@ export class DiscordAdapter {
     this.cameraCooldowns.clear();
     this.edits.clear();
     this.panelIds.clear();
+    this.gatewayReady = false;
+    this.steamNotice = undefined;
     if (this.client) {
       await this.client.destroy();
       this.client = undefined;
@@ -1389,6 +1431,9 @@ export class DiscordAdapter {
       name: server.name,
       status,
       lastSeenAt,
+      // Read now, not from an event payload: every render shows the health
+      // bot-core holds at that moment.
+      push: this.core.getPushHealth(),
       info: this.lastServerInfo.get(serverId),
       team: this.lastTeam.get(serverId),
       connectedSteamId: server.playerId,
@@ -3332,6 +3377,7 @@ export class DiscordAdapter {
         userRoleIds: existing(config.roleCapabilities.user),
         startOnLogin: config.startOnLogin,
         pushoverConfigured: this.core.isPushoverConfigured(),
+        push: this.core.getPushHealth(),
       }),
     );
   }
@@ -4132,7 +4178,14 @@ export class DiscordAdapter {
 
   private quickStatus(): string {
     const servers = this.core.listServers();
-    if (servers.length === 0) return "No servers paired yet — pair one in-game to begin.";
+    if (servers.length === 0) {
+      // Pairing arrives as a push notification: say so when it cannot arrive yet.
+      const push = this.core.getPushHealth();
+      const line = "No servers paired yet — pair one in-game to begin.";
+      return push.level === "listening"
+        ? line
+        : `${line}\nPush notifications: ${pushStatusText(push)}`;
+    }
     return servers.map((s) => `🛰 ${s.name}`).join("\n");
   }
 
@@ -4191,6 +4244,12 @@ export class DiscordAdapter {
     });
     listen("serverPaired", (server) => {
       void this.onServerPaired(server);
+    });
+    listen("pushHealthChanged", () => {
+      void this.onPushHealthChanged();
+    });
+    listen("pushNoticeDue", () => {
+      void this.flushPushNotices();
     });
   }
 
@@ -4351,8 +4410,10 @@ export class DiscordAdapter {
     serverId: string;
     status: ServerConnectionStatus;
     previous: ServerConnectionStatus;
+    connectingSince?: number;
+    connectingAfterPairing?: boolean;
   }): Promise<void> {
-    const { serverId, status, previous } = change;
+    const { serverId, status, previous, connectingSince, connectingAfterPairing } = change;
     const server = this.core.listServers().find((s) => s.id === serverId);
     const line =
       status === "offline"
@@ -4361,8 +4422,22 @@ export class DiscordAdapter {
           ? ("online" as const)
           : undefined;
     if (line) {
+      // A server that has not connected since Conduit began connecting it (its
+      // start-up counts as a fresh drop) says since when; start-up itself
+      // writes no "online" line, as bot-core never reports offline → connected
+      // for it.
       void this.writeAudit(
-        auditServerStatus({ time: this.now(), name: server?.name ?? serverId, status: line }),
+        auditServerStatus({
+          time: this.now(),
+          name: server?.name ?? serverId,
+          status: line,
+          ...(line === "offline" && connectingSince !== undefined
+            ? {
+                connectingSince: new Date(connectingSince),
+                ...(connectingAfterPairing ? { afterPairing: true } : {}),
+              }
+            : {}),
+        }),
       );
     }
     // Every message shows the connection: its accent, the Server message's
@@ -4388,10 +4463,151 @@ export class DiscordAdapter {
     if (!channelId) return;
     const roles = [...new Set(config.roleCapabilities.admin)];
     const line = auditAuthRenewal({ time: this.now(), ...notice });
-    await this.sendText(channelId, `${roleMentionPrefix(roles)}${line}`, {
+    const content = `${roleMentionPrefix(roles)}${line}`;
+    const sent = await this.sendText(channelId, content, {
       notify: true,
       mentions: { roles },
     });
+    // Rejected and expired cut Conduit off until the operator signs in: a push
+    // rejection that needs the same sign-in folds into this message.
+    if (sent && notice.reason !== "expiring") {
+      this.steamNotice = { channelId, messageId: sent.id, content };
+    }
+  }
+
+  // ── push notifications (bot-core's push health and notices) ─────────────────
+
+  /**
+   * The push listener's health changed: repaint every server's Server message,
+   * whose push line reads the health bot-core holds now. The edit pipeline
+   * skips a message whose line did not change (most changes: connecting,
+   * listening and recovering show none).
+   */
+  private async onPushHealthChanged(): Promise<void> {
+    await Promise.all(
+      this.core.listServers().map((server) => this.renderPanels(server.id, ["server"])),
+    );
+  }
+
+  /**
+   * Post the push notices bot-core has due, one at a time and in order, and
+   * record each with bot-core once it is posted (never before, so a failed
+   * post stays due for the next ready hook). Run on `pushNoticeDue` and when
+   * the gateway becomes ready. Does nothing while the gateway is not connected.
+   */
+  private flushPushNotices(): Promise<void> {
+    const run = this.pushNoticeChain.then(() => this.postDuePushNotices());
+    this.pushNoticeChain = run.catch((err) => {
+      this.log.warn({ err }, "posting a push notice failed");
+    });
+    return this.pushNoticeChain;
+  }
+
+  private async postDuePushNotices(): Promise<void> {
+    // Each recorded notice can make the next one due (a "back" after an
+    // "offline" posted late); stop when nothing is due, a post fails, or the
+    // same notice is still due (its record did not save; a later hook retries).
+    let previous: string | undefined;
+    for (let round = 0; round < 4; round += 1) {
+      if (!this.client || !this.gatewayReady) return;
+      const due = this.core.getDuePushNotice();
+      if (!due) return;
+      const key = JSON.stringify(due);
+      if (key === previous) return;
+      previous = key;
+      const channelId = await this.postPushNotice(due);
+      if (channelId === undefined) return;
+      await this.core.recordPushNoticePosted(due, { channelId });
+    }
+  }
+
+  /**
+   * Post one push notice. Returns the channel it went to, or `undefined` when
+   * it was not posted (no channel to post to, or the send failed).
+   *
+   * - `offline` / `back`: silent lines in the logging channel (`back` where its
+   *   `offline` went), in the style of a server's 🔴/🟢 lines.
+   * - `rejected`: notifying, pinging the admin roles, in the logging channel or
+   *   the control channel when there is none, as the Steam sign-in notice is.
+   *   When that notice already asked for the same sign-in and this session
+   *   posted it, the two fold into one: its message gains a sentence (or a
+   *   silent line follows it when the edit fails). bot-core knows only that
+   *   the Steam notice was sent out, not that it reached Discord (the gateway
+   *   may have been down, or the post failed), so one this session did not
+   *   post gets the full, notifying notice.
+   * - `recovered`: a silent line where the `rejected` went.
+   */
+  private async postPushNotice(notice: PushNotice): Promise<string | undefined> {
+    const config = this.core.getConfig();
+    const time = this.now();
+    let channelId: string | undefined;
+    let posted: boolean;
+    switch (notice.kind) {
+      case "offline":
+        channelId = config.loggingChannelId;
+        if (!channelId) break;
+        posted = Boolean(await this.sendText(channelId, auditPushOffline({ time, ...notice })));
+        return posted ? channelId : undefined;
+      case "back":
+        channelId = notice.channelId ?? config.loggingChannelId;
+        if (!channelId) break;
+        posted = Boolean(await this.sendText(channelId, auditPushBack({ time, ...notice })));
+        return posted ? channelId : undefined;
+      case "rejected": {
+        if (notice.steamNoticeSent && this.steamNotice) {
+          return this.foldPushRejected(this.steamNotice, time);
+        }
+        channelId = config.loggingChannelId ?? config.controlChannelId;
+        if (!channelId) break;
+        const roles = [...new Set(config.roleCapabilities.admin)];
+        const line = auditPushRejected({ time, cause: notice.cause });
+        posted = Boolean(
+          await this.sendText(channelId, `${roleMentionPrefix(roles)}${line}`, {
+            notify: true,
+            mentions: { roles },
+          }),
+        );
+        return posted ? channelId : undefined;
+      }
+      case "recovered":
+        channelId = notice.channelId ?? config.loggingChannelId;
+        if (!channelId) break;
+        posted = Boolean(await this.sendText(channelId, auditPushRecovered({ time, ...notice })));
+        return posted ? channelId : undefined;
+    }
+    this.log.info({ kind: notice.kind }, "push notice not posted: no channel to post it to");
+    return undefined;
+  }
+
+  /**
+   * A rejected push notice whose fix is the Steam sign-in this session's
+   * notice (`steam`) already asked for: add a sentence to that notice (an edit
+   * pings nobody again), or, when the edit fails, post a silent line after it.
+   * Returns the channel, or `undefined` when nothing was posted.
+   */
+  private async foldPushRejected(
+    steam: { channelId: string; messageId: string; content: string },
+    time: Date,
+  ): Promise<string | undefined> {
+    const channel = await this.fetchTextChannel(steam.channelId);
+    try {
+      if (channel) {
+        const message = await channel.messages.fetch(steam.messageId);
+        const content = `${steam.content} ${PUSH_REJECTED_FOLD}`;
+        const roles = [...new Set(this.core.getConfig().roleCapabilities.admin)];
+        await message.edit({ content, allowedMentions: { parse: [], roles } });
+        this.steamNotice = { ...steam, content };
+        this.log.info(
+          { channelId: steam.channelId },
+          "push rejected notice folded into the steam notice",
+        );
+        return steam.channelId;
+      }
+    } catch (err) {
+      this.log.warn({ err, channelId: steam.channelId }, "folding into the steam notice failed");
+    }
+    const sent = await this.sendText(steam.channelId, auditPushRejectedFolded({ time }));
+    return sent ? steam.channelId : undefined;
   }
 
   // Alarm + death are audit-log events: they post a plain line to the logging
@@ -4584,22 +4800,26 @@ export class DiscordAdapter {
    * channel unread but pushes nothing) and Discord parses no mentions in it, so
    * a device label or team-chat message containing `@everyone` never pings.
    * `delivery.notify` sends it as an ordinary message; `delivery.mentions`
-   * opts in to exactly the mentions the caller put in the line.
+   * opts in to exactly the mentions the caller put in the line. Resolves with
+   * the sent message (its id), or `undefined` when nothing was posted: the
+   * channel could not be resolved or the send failed (logged and reported to
+   * the host, never thrown), so a caller that must know (a push notice) can
+   * leave the line due.
    */
   private async sendText(
     channelId: string,
     content: string,
     delivery: AuditDelivery = {},
-  ): Promise<void> {
+  ): Promise<{ id: string } | undefined> {
     const channel = await this.fetchTextChannel(channelId);
-    if (!channel) return;
+    if (!channel) return undefined;
     const roles = delivery.mentions?.roles;
     const allowedMentions = {
       parse: delivery.mentions?.everyone ? ["everyone"] : [],
       ...(roles && roles.length > 0 ? { roles: [...roles] } : {}),
     };
     try {
-      await channel.send({
+      return await channel.send({
         content,
         allowedMentions,
         ...(delivery.notify ? {} : { flags: MessageFlags.SuppressNotifications }),
@@ -4607,6 +4827,7 @@ export class DiscordAdapter {
     } catch (err) {
       this.log.error({ err, channelId }, "send audit line failed");
       this.reportPostError(channelId, err);
+      return undefined;
     }
   }
 

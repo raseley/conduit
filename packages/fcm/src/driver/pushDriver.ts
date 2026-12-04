@@ -9,6 +9,8 @@
  *    errors.
  *  - `listen(creds, persistentIds, onPush, onStatus)` → a {@link PushConnection}
  *    handle over fcm's own MCS connection client (`push/mcs-client.ts`).
+ *  - `testLogin(creds)` → one check-in, connect and login with a device, then
+ *    close: whether Google accepts it, before anything depends on it.
  *
  * The real implementation is {@link createMcsDriver}; tests inject a fake.
  *
@@ -34,7 +36,7 @@ import {
 import type { DeviceCredentials } from "../push/messages.js";
 import { registerDevice } from "../push/register.js";
 import type { TimerProvider } from "../push/timers.js";
-import type { PushConnection, PushStatus, RawPush } from "../push/types.js";
+import type { PushConnection, PushFailure, PushStatus, RawPush } from "../push/types.js";
 import { noopLogger, type Logger } from "../redact.js";
 import type { FcmRawCredentials } from "../types.js";
 
@@ -81,6 +83,17 @@ export interface PushDriver {
     onPush: (push: RawPush) => void,
     onStatus: (status: DriverStatus) => void,
   ): Promise<PushConnection>;
+
+  /**
+   * Check in, connect and log in once with `credentials`, then close. Resolves
+   * when Google accepts the login; rejects with a {@link ConnectionError}
+   * carrying the failure kind (`network`, `refused` or `credentials`) when the
+   * attempt fails, and with failure `credentials` at once for ids that fail the
+   * local check. Never delivers a push, never retries, and leaves nothing
+   * running once settled. Separate from `listen()`: a running listener is not
+   * touched.
+   */
+  testLogin(credentials: FcmRawCredentials): Promise<void>;
 }
 
 /** The real driver's seams; each defaults to the production one. */
@@ -129,6 +142,19 @@ export function readDeviceIds(gcm: unknown): { androidId: unknown; securityToken
 export function checkListenCredentials(credentials: FcmRawCredentials): DeviceCredentials {
   const { androidId, securityToken } = readDeviceIds(credentials.gcm);
   return checkDeviceCredentials(androidId, securityToken);
+}
+
+/**
+ * Whether two credential sets name the same push device: the same `androidId`
+ * and `securityToken`, the two ids a login authenticates with. The rest of a
+ * bundle (the FCM token, the keys, the Expo token) can change while the device
+ * Google knows stays the same. Exported so the host (bot-core) judges a device
+ * change by the same rule as the service.
+ */
+export function samePushDevice(a: { gcm: unknown }, b: { gcm: unknown }): boolean {
+  const x = readDeviceIds(a.gcm);
+  const y = readDeviceIds(b.gcm);
+  return x.androidId === y.androidId && x.securityToken === y.securityToken;
 }
 
 /** Build the real driver: registration and listening both on fcm's own code. */
@@ -181,6 +207,59 @@ export function createMcsDriver(options: McsDriverOptions = {}): PushDriver {
       // has settled, so no callback can precede it.
       client.start();
       return client;
+    },
+
+    testLogin(credentials) {
+      // The same local check as listen(): ids that cannot work are refused
+      // before anything is opened.
+      let device: DeviceCredentials;
+      try {
+        device = checkListenCredentials(credentials);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+      log.info({}, "fcm: testing a push login");
+      return new Promise<void>((resolve, reject) => {
+        let settled = false;
+        // One attempt of the ordinary connection client, read through its
+        // status: the first "connected" is a good login, and the first
+        // reported failure ends the test with that failure's kind. Destroying
+        // the client there stops it before its retry, so it never makes a
+        // second attempt.
+        const settle = (failure?: PushFailure): void => {
+          if (settled) return;
+          settled = true;
+          // Set by then: start() only arms a timer, so no status precedes it.
+          client.destroy();
+          if (failure === undefined) {
+            log.info({}, "fcm: push login test passed");
+            resolve();
+            return;
+          }
+          log.info({ failure }, "fcm: push login test failed");
+          reject(new ConnectionError(`The push login test failed (${failure})`, { failure }));
+        };
+        const client = new McsClient({
+          credentials: device,
+          // Nothing to acknowledge: this login only proves the device.
+          persistentIds: [],
+          // Never delivered: the client is destroyed at the login, before it
+          // reads any frame after it.
+          onPush: () => {},
+          onStatus: (status) => {
+            if (status.state === "connected") settle();
+            else if (status.consecutiveFailures > 0) settle(status.lastFailure ?? "refused");
+          },
+          httpsRequest,
+          connect: options.connect ?? tlsConnect,
+          timers: options.timers,
+          now: options.now,
+          random: options.random,
+          log,
+          identity: options.identity,
+        });
+        client.start();
+      });
     },
   };
 }

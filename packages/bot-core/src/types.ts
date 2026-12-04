@@ -260,6 +260,47 @@ export interface AppConfig {
    * {@link StoredCredentials} so writing it never races a credential refresh.
    */
   steamRenewalReminder?: RenewalReminderRecord;
+  /**
+   * The push recovery's bookkeeping, so a restart neither repeats an automatic
+   * re-registration within a day nor loses track of a `#conduit-log` notice it
+   * has to close. Written by bot-core only; absent until first needed.
+   */
+  pushRecovery?: PushRecoveryRecord;
+}
+
+/** Persisted state of push recovery and its notices; see {@link AppConfig.pushRecovery}. */
+export interface PushRecoveryRecord {
+  /**
+   * When the last automatic re-registration started (ms epoch), written before
+   * any network call, so a crash loop cannot create a device per boot.
+   */
+  lastAutoAttemptAt?: number;
+  /** When the current rejection of the push credentials began (ms epoch). */
+  rejectedSince?: number;
+  /**
+   * The push notice posted to Discord and not yet closed. Written only after a
+   * successful post, through `BotCore.recordPushNoticePosted`.
+   */
+  noticePosted?: PushNoticeRecord;
+  /**
+   * A recovery registered a new device and its "re-registered" line is not
+   * posted yet: saved with the recovery, so a restart before the line goes out
+   * still says that pairing requests sent since `rejectedSince` were lost.
+   * Cleared once the line is recorded posted.
+   */
+  recoveredPending?: { rejectedSince: number };
+}
+
+/** A push notice that was posted and is still open; see {@link PushRecoveryRecord.noticePosted}. */
+export interface PushNoticeRecord {
+  /** `offline` is closed by a "back" line, `rejected` by a "recovered" line. */
+  kind: "offline" | "rejected";
+  /** The outage's (or rejection's) since, ms epoch, as the notice showed it. */
+  since: number;
+  /** Why: `unreachable`/`googleErrors` for `offline`; `steam`/`google`/`ourBug` for `rejected`. */
+  cause?: "unreachable" | "googleErrors" | "steam" | "google" | "ourBug";
+  /** The channel it was posted to, so its closing line goes there too. */
+  channelId?: string;
 }
 
 /** Global Pushover credentials. Both fields required for Pushover to be enabled. */

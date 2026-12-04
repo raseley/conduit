@@ -27,6 +27,8 @@ import type {
   AppConfig,
   PairedEntity,
   PairedServer,
+  PushHealth,
+  PushNotice,
   RoleCapabilityMap,
   ServerStatus,
   SwitchGroup,
@@ -277,6 +279,32 @@ class FakeCore extends EventEmitter {
   isPushoverConfigured = (): boolean =>
     Boolean(this.state.config.pushover?.appToken && this.state.config.pushover?.userKey);
 
+  // ── push health and notices, as bot-core holds them ──
+  pushHealth: PushHealth = { level: "listening" };
+  getPushHealth = (): PushHealth => ({ ...this.pushHealth });
+  /** Move push to `next` and emit `pushHealthChanged`, as bot-core does. */
+  setPushHealth(next: PushHealth): void {
+    const previous = this.pushHealth.level;
+    this.pushHealth = next;
+    this.emit("pushHealthChanged", { ...next, previous });
+  }
+  /** The notice `getDuePushNotice` reports; recording it clears it, as bot-core does. */
+  duePushNotice?: PushNotice;
+  getDuePushNotice = (): PushNotice | undefined => this.duePushNotice;
+  /** Make `notice` due and emit `pushNoticeDue`. */
+  setDuePushNotice(notice: PushNotice | undefined): void {
+    this.duePushNotice = notice;
+    if (notice) this.emit("pushNoticeDue", notice);
+  }
+  /** Notices recorded as posted, and where. */
+  readonly pushNoticesRecorded: { notice: PushNotice; channelId: string }[] = [];
+  /** While set, recording a notice keeps it due (bot-core's save failed). */
+  pushRecordFails = false;
+  recordPushNoticePosted = async (notice: PushNotice, posted: { channelId: string }) => {
+    this.pushNoticesRecorded.push({ notice, channelId: posted.channelId });
+    if (!this.pushRecordFails) this.duePushNotice = undefined;
+  };
+
   /** Per-entity `toggleEntity` failures (one member of a group failing). */
   readonly toggleFailures = new Map<number, unknown>();
   toggleEntity = (serverId: string, entityId: number, value: boolean) => {
@@ -408,6 +436,8 @@ function makeChannel(existing: string[] = []) {
   const historyFetches: unknown[] = [];
   /** While set, every send waits for it (see holdSends). */
   let sendGate: Promise<void> | undefined;
+  /** While set, every send throws it (see failSends). */
+  let sendFailure: unknown;
   let next = 0;
   const handle = (id: string) => ({
     id,
@@ -425,6 +455,7 @@ function makeChannel(existing: string[] = []) {
   const channel = {
     send: async (payload: unknown) => {
       if (sendGate) await sendGate;
+      if (sendFailure !== undefined) throw sendFailure;
       const id = `posted-${next++}`;
       const components = (payload as { components?: unknown[] }).components ?? [];
       messages.set(id, { authorId: BOT_USER_ID, components });
@@ -461,6 +492,10 @@ function makeChannel(existing: string[] = []) {
     clearFailures: (): void => {
       failures.clear();
       editFailures.clear();
+    },
+    /** Make every later send throw `err`; `undefined` lets sends through again. */
+    failSends: (err: unknown): void => {
+      sendFailure = err;
     },
     /** Hold every send until the returned function is called. */
     holdSends: (): (() => void) => {
@@ -4422,6 +4457,70 @@ describe("adapter: reconnecting before offline", () => {
       return { timers, rust, core, chan, settle };
     }
 
+    /** A started adapter over a real bot-core whose server has not connected yet. */
+    async function startingUp(startedAt: number) {
+      const timers = makeTimers();
+      const rust = new FakeRustClient();
+      // The game server is not up yet: the first connect fails (the client
+      // keeps trying by itself).
+      rust.connect = async () => {
+        throw namedError("ConnectionError", "connect ECONNREFUSED");
+      };
+      const core = new BotCore(
+        new InMemoryStateStore({
+          config: makeConfig({ loggingChannelId: "log-chan" }),
+          servers: [makeServer(SERVER_ID, { panelMessageIds: { server: "server-1" } })],
+        }),
+        new EventEmitter() as never,
+        { clientFactory: () => rust as never, timers: timers.provider, now: () => startedAt },
+      );
+      await core.start();
+      const chan = makeChannel(["server-1"]);
+      const client = new FakeClient(chan.channel);
+      const adapter = new DiscordAdapter({
+        core,
+        token: "bot-token",
+        timers: timers.provider,
+        clientFactory: () => client as never,
+        statusRefreshIntervalMs: 0,
+        now: () => FIXED_NOW,
+      });
+      const started = adapter.start();
+      client.emit(Events.ClientReady);
+      await started;
+      chan.reset();
+      await core.connectServer(SERVER_ID).catch(() => undefined);
+      const settle = async (): Promise<void> => {
+        await flush();
+        timers.fire(EDIT_DEBOUNCE_MS);
+        await flush();
+      };
+      await settle();
+      return { timers, rust, core, chan, settle };
+    }
+
+    it("start-up: a server that connects within the grace period posts nothing", async () => {
+      const h = await startingUp(0);
+      expect(h.chan.editsTo("server-1").at(-1)).toContain("🟡 Reconnecting");
+
+      h.rust.back();
+      await h.settle();
+      expect(h.chan.editsTo("server-1").at(-1)).toContain("🟢 Online");
+      // No "online" line for a start-up: only a server back from offline writes one.
+      expect(h.chan.lines()).toEqual([]);
+    });
+
+    it("start-up: a server not connected after the grace period is offline since Conduit started", async () => {
+      const startedAt = new Date(2026, 5, 16, 9, 14, 30).getTime();
+      const h = await startingUp(startedAt);
+
+      h.timers.fire(SERVER_OFFLINE_GRACE_MS);
+      await h.settle();
+      expect(h.chan.lines()).toEqual([
+        "[14:03:05] 🔴 Server srv-1 offline since Conduit started at 09:14",
+      ]);
+    });
+
     it("a 2 s blip makes no offline edit and writes no line", async () => {
       const h = await live();
 
@@ -4461,6 +4560,360 @@ describe("adapter: reconnecting before offline", () => {
         "[14:03:05] 🔴 Server srv-1 offline",
         "[14:03:05] 🟢 Server srv-1 online",
       ]);
+    });
+  });
+});
+
+describe("adapter: push notifications", () => {
+  const SINCE = Date.UTC(2026, 5, 16, 12, 0, 0);
+  const at = (ms: number): string => `<t:${Math.floor(ms / 1000)}:`;
+
+  /** Started, with the gateway ready (ShardReady), unless `ready: false`. */
+  async function pushHarness(
+    opts: { config?: Partial<AppConfig>; ready?: boolean; posted?: boolean } = {},
+  ) {
+    const state =
+      opts.posted === false
+        ? makeState({ config: makeConfig(opts.config) })
+        : postedState({ config: makeConfig({ loggingChannelId: "log-chan", ...opts.config }) });
+    const h = makeHarness(state, { existingMessages: POSTED_MESSAGES });
+    await h.start();
+    if (opts.ready !== false) {
+      h.client.emit(Events.ShardReady, 0);
+      await h.settle();
+    }
+    h.chan.reset();
+    return h;
+  }
+
+  /** The payload of every plain-text line sent, in order. */
+  const linePayloads = (h: ReturnType<typeof makeHarness>) =>
+    h.chan.sent
+      .map(
+        (s) =>
+          s.payload as {
+            content?: string;
+            flags?: number;
+            allowedMentions?: { parse?: string[]; roles?: string[] };
+          },
+      )
+      .filter((p) => typeof p.content === "string");
+
+  describe("the Server message", () => {
+    it("shows the push line read from bot-core when push health changes, and drops it when back", async () => {
+      const h = await pushHarness();
+
+      h.core.setPushHealth({ level: "unreachable", since: SINCE });
+      await h.settle();
+      const lost = h.chan.editsTo("server-1").at(-1);
+      expect(lost).toContain(
+        `-# ⚠️ Push notifications lost ${at(SINCE)}R> · new pairings and death notices won't arrive · switches and alarms are unaffected`,
+      );
+      // Only the Server message carries it.
+      expect(h.chan.editsTo("sw-1")).toEqual([]);
+
+      h.core.setPushHealth({ level: "listening" });
+      await h.settle();
+      expect(h.chan.editsTo("server-1").at(-1)).not.toContain("Push notifications");
+    });
+
+    it("reads the health at render time, not from the event payload", async () => {
+      const h = await pushHarness();
+      // The event says listening, but bot-core holds rejected by the time the
+      // panel is laid out.
+      h.core.pushHealth = { level: "rejected", since: SINCE, needsAction: { cause: "steam" } };
+      h.core.emit("pushHealthChanged", { level: "listening", previous: "connecting" });
+      await h.settle();
+      expect(h.chan.editsTo("server-1").at(-1)).toContain(
+        "Push notifications stopped: rejected by Google",
+      );
+    });
+
+    it("makes no edit for a change the line does not show", async () => {
+      const h = await pushHarness();
+      h.core.setPushHealth({ level: "connecting", since: SINCE });
+      await h.settle();
+      expect(h.chan.editsTo("server-1")).toEqual([]);
+    });
+  });
+
+  describe("status and Setup hub", () => {
+    it("/conduit status with nothing paired adds the push status when it is not listening", async () => {
+      const h = makeHarness(makeState());
+      h.core.pushHealth = { level: "unreachable", since: SINCE };
+      const slash = makeGatewayInteraction({
+        kind: "chatInput",
+        subcommand: "status",
+        roles: ["USER"],
+      });
+      await h.adapter.onInteraction(slash.interaction);
+      expect(slash.payloads("reply")[0]?.content).toBe(
+        "No servers paired yet — pair one in-game to begin.\nPush notifications: can't reach Google · retrying",
+      );
+
+      h.core.pushHealth = { level: "listening" };
+      const again = makeGatewayInteraction({
+        kind: "chatInput",
+        subcommand: "status",
+        roles: ["USER"],
+      });
+      await h.adapter.onInteraction(again.interaction);
+      expect(again.payloads("reply")[0]?.content).toBe(
+        "No servers paired yet — pair one in-game to begin.",
+      );
+    });
+
+    it("the Setup hub shows the push status beside Pushover", async () => {
+      const h = makeHarness(makeState());
+      h.core.pushHealth = { level: "googleErrors", since: SINCE };
+      const slash = makeGatewayInteraction({
+        kind: "chatInput",
+        subcommand: "setup",
+        roles: ["ADMIN"],
+      });
+      await h.adapter.onInteraction(slash.interaction);
+      const json = JSON.stringify(slash.payloads("reply")[0]?.components);
+      expect(json).toContain("Pushover: _not set_");
+      expect(json).toContain("Push notifications: Google not responding · retrying");
+    });
+  });
+
+  describe("#conduit-log notices", () => {
+    it("posts the silent offline line when one falls due, and records it with its channel", async () => {
+      const h = await pushHarness();
+
+      h.core.setDuePushNotice({ kind: "offline", since: SINCE, cause: "unreachable" });
+      await h.settle();
+
+      expect(h.chan.lines()).toEqual([
+        `[14:03:05] 🔴 Push notifications offline since ${at(SINCE)}t>: can't reach Google. New pairings and death notices won't arrive until it reconnects; Conduit keeps retrying.`,
+      ]);
+      const [payload] = linePayloads(h);
+      expect(payload?.flags).toBe(MessageFlags.SuppressNotifications);
+      expect(payload?.allowedMentions).toEqual({ parse: [] });
+      expect(h.core.pushNoticesRecorded).toEqual([
+        {
+          notice: { kind: "offline", since: SINCE, cause: "unreachable" },
+          channelId: "log-chan",
+        },
+      ]);
+    });
+
+    it("says Google not responding for that cause", async () => {
+      const h = await pushHarness();
+      h.core.setDuePushNotice({ kind: "offline", since: SINCE, cause: "googleErrors" });
+      await h.settle();
+      expect(h.chan.lines()[0]).toContain(": Google not responding. New pairings");
+    });
+
+    it("posts the back line where the offline line went, with how long it was down", async () => {
+      const h = await pushHarness();
+      h.core.setDuePushNotice({
+        kind: "back",
+        since: SINCE,
+        backAt: SINCE + 29 * 60_000 + 33_000,
+        channelId: "where-it-went",
+      });
+      await h.settle();
+      expect(h.chan.lines()).toEqual([
+        "[14:03:05] 🟢 Push notifications back after 29 min. Pairings and death notices sent meanwhile may arrive late.",
+      ]);
+      expect(h.core.pushNoticesRecorded.map((r) => r.channelId)).toEqual(["where-it-went"]);
+    });
+
+    it("holds a notice while the gateway is not connected, and posts it on ShardReady", async () => {
+      const h = await pushHarness({ ready: false });
+
+      h.core.setDuePushNotice({ kind: "offline", since: SINCE, cause: "unreachable" });
+      await h.settle();
+      expect(h.chan.lines()).toEqual([]);
+      expect(h.core.pushNoticesRecorded).toEqual([]);
+
+      h.client.emit(Events.ShardReady, 0);
+      await h.settle();
+      expect(h.chan.lines()).toEqual([expect.stringContaining(`offline since ${at(SINCE)}t>`)]);
+      expect(h.core.pushNoticesRecorded).toHaveLength(1);
+    });
+
+    it("posts a notice that fell due while the gateway was down on ShardResume", async () => {
+      const h = await pushHarness();
+      h.client.emit(Events.ShardDisconnect, {}, 0);
+      h.core.setDuePushNotice({ kind: "offline", since: SINCE, cause: "unreachable" });
+      await h.settle();
+      expect(h.chan.lines()).toEqual([]);
+
+      h.client.emit(Events.ShardResume, 0, 1);
+      await h.settle();
+      expect(h.chan.lines()).toHaveLength(1);
+    });
+
+    it("leaves a notice whose post failed unrecorded, for the next ready hook", async () => {
+      const h = await pushHarness();
+      h.chan.failSends(discordError(50013, "Missing Permissions"));
+
+      h.core.setDuePushNotice({ kind: "offline", since: SINCE, cause: "unreachable" });
+      await h.settle();
+      expect(h.core.pushNoticesRecorded).toEqual([]);
+
+      h.chan.failSends(undefined);
+      h.client.emit(Events.ShardResume, 0, 1);
+      await h.settle();
+      expect(h.chan.lines()).toHaveLength(1);
+      expect(h.core.pushNoticesRecorded).toHaveLength(1);
+    });
+
+    it("does not post the same notice twice when its record did not save", async () => {
+      const h = await pushHarness();
+      h.core.pushRecordFails = true;
+      h.core.setDuePushNotice({ kind: "offline", since: SINCE, cause: "unreachable" });
+      await h.settle();
+      expect(h.chan.lines()).toHaveLength(1);
+    });
+
+    it("posts nothing for an offline notice without a logging channel", async () => {
+      const h = await pushHarness({ config: { loggingChannelId: undefined } });
+      h.core.setDuePushNotice({ kind: "offline", since: SINCE, cause: "unreachable" });
+      await h.settle();
+      expect(h.chan.lines()).toEqual([]);
+      expect(h.core.pushNoticesRecorded).toEqual([]);
+    });
+
+    it.each([
+      ["steam", "right-click its tray icon and choose **Sign in with Steam again…**"],
+      [
+        "google",
+        "Conduit tries again daily; right-click its tray icon and choose **Retry push notifications now**, and check for a Conduit update",
+      ],
+      [
+        "ourBug",
+        "Conduit tries again daily; right-click its tray icon and choose **Retry push notifications now**, and check for a Conduit update",
+      ],
+    ] as const)(
+      "a rejected notice (%s) notifies, pinging the admin roles, with its fix",
+      async (cause, fix) => {
+        const h = await pushHarness();
+        h.core.setDuePushNotice({ kind: "rejected", since: SINCE, cause, steamNoticeSent: false });
+        await h.settle();
+
+        expect(h.chan.lines()).toEqual([
+          `<@&ADMIN> [14:03:05] 🔑 Push notifications stopped: Google no longer accepts Conduit, so new pairings and death notices can't arrive. Switches and alarms still work. On the PC running Conduit, ${fix}.`,
+        ]);
+        const [payload] = linePayloads(h);
+        expect(payload?.flags).toBeUndefined();
+        expect(payload?.allowedMentions).toEqual({ parse: [], roles: ["ADMIN"] });
+        expect(h.core.pushNoticesRecorded.map((r) => r.channelId)).toEqual(["log-chan"]);
+      },
+    );
+
+    it("a rejected notice falls back to the control channel without a logging channel", async () => {
+      const h = await pushHarness({ config: { loggingChannelId: undefined } });
+      h.core.setDuePushNotice({
+        kind: "rejected",
+        since: SINCE,
+        cause: "google",
+        steamNoticeSent: false,
+      });
+      await h.settle();
+      expect(h.chan.lines()).toHaveLength(1);
+      expect(h.core.pushNoticesRecorded.map((r) => r.channelId)).toEqual(["control-chan"]);
+    });
+
+    it("folds a rejected notice into the Steam notice this session posted: one message, one ping", async () => {
+      const h = await pushHarness();
+      h.core.emit("authRenewalNeeded", { reason: "rejected" });
+      await h.settle();
+      const [steam] = h.chan.sent;
+      expect(h.chan.lines()).toHaveLength(1);
+
+      h.core.setDuePushNotice({
+        kind: "rejected",
+        since: SINCE,
+        cause: "steam",
+        steamNoticeSent: true,
+      });
+      await h.settle();
+
+      expect(h.chan.lines()).toHaveLength(1);
+      const edit = h.chan.editsTo(steam!.id).at(-1) ?? "";
+      expect(edit).toContain("Facepunch no longer accepts Conduit's Steam sign-in");
+      expect(edit).toContain(
+        "Push notifications stopped too: Google no longer accepts Conduit, so new pairings and death notices can't arrive until then; switches and alarms still work, and the same sign-in fixes it.",
+      );
+      expect(h.core.pushNoticesRecorded.map((r) => r.channelId)).toEqual(["log-chan"]);
+    });
+
+    it("a Steam notice this session did not post (sent while the gateway was down, or before a restart) gets the full, notifying notice", async () => {
+      const h = await pushHarness();
+      h.core.setDuePushNotice({
+        kind: "rejected",
+        since: SINCE,
+        cause: "steam",
+        steamNoticeSent: true,
+      });
+      await h.settle();
+
+      expect(h.chan.lines()).toEqual([
+        "<@&ADMIN> [14:03:05] 🔑 Push notifications stopped: Google no longer accepts Conduit, so new pairings and death notices can't arrive. Switches and alarms still work. On the PC running Conduit, right-click its tray icon and choose **Sign in with Steam again…**.",
+      ]);
+      const [payload] = linePayloads(h);
+      expect(payload?.flags).toBeUndefined();
+      expect(payload?.allowedMentions).toEqual({ parse: [], roles: ["ADMIN"] });
+      expect(h.core.pushNoticesRecorded).toHaveLength(1);
+    });
+
+    it("folds into a silent line that pings nobody when the Steam notice cannot be edited", async () => {
+      const h = await pushHarness();
+      h.core.emit("authRenewalNeeded", { reason: "rejected" });
+      await h.settle();
+      const [steam] = h.chan.sent;
+      h.chan.failFetch(steam!.id, discordError(10008, "Unknown Message"));
+
+      h.core.setDuePushNotice({
+        kind: "rejected",
+        since: SINCE,
+        cause: "steam",
+        steamNoticeSent: true,
+      });
+      await h.settle();
+
+      expect(h.chan.lines().at(-1)).toBe(
+        "[14:03:05] 🔑 Push notifications stopped too: Google no longer accepts Conduit, so new pairings and death notices can't arrive. Switches and alarms still work. The Steam sign-in asked for above fixes both.",
+      );
+      expect(linePayloads(h).at(-1)?.flags).toBe(MessageFlags.SuppressNotifications);
+      expect(h.core.pushNoticesRecorded).toHaveLength(1);
+    });
+
+    it("posts the silent recovered line where the rejected notice went", async () => {
+      const h = await pushHarness();
+      h.core.setDuePushNotice({
+        kind: "recovered",
+        rejectedSince: SINCE,
+        reregistered: true,
+        channelId: "control-chan",
+      });
+      await h.settle();
+      expect(h.chan.lines()).toEqual([
+        `[14:03:05] 🟢 Push notifications back: Conduit re-registered with Google. Pairing requests sent since it was rejected (${at(SINCE)}f>) were lost, so pair again if you tried.`,
+      ]);
+      expect(linePayloads(h)[0]?.flags).toBe(MessageFlags.SuppressNotifications);
+      expect(h.core.pushNoticesRecorded.map((r) => r.channelId)).toEqual(["control-chan"]);
+    });
+
+    it("says Google accepts the old registration again when nothing was re-registered", async () => {
+      const h = await pushHarness();
+      h.core.setDuePushNotice({ kind: "recovered", rejectedSince: SINCE, reregistered: false });
+      await h.settle();
+      expect(h.chan.lines()).toEqual([
+        "[14:03:05] 🟢 Push notifications back: Google accepts Conduit again.",
+      ]);
+    });
+
+    it("posts nothing once stopped", async () => {
+      const h = await pushHarness();
+      await h.adapter.stop();
+      h.core.setDuePushNotice({ kind: "offline", since: SINCE, cause: "unreachable" });
+      await h.settle();
+      expect(h.chan.lines()).toEqual([]);
     });
   });
 });
