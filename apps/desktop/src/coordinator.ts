@@ -56,9 +56,9 @@ type Level = "online" | "idle" | "down";
  * How long a quit waits for the graceful stop ({@link Coordinator.stopForQuit}).
  * A stop with nothing ahead of it is local work (destroy the Discord client,
  * close the sockets). One queued behind a `bringOnline` run waits for the step
- * that run is on: Discord's ready can take 30 s, and a game server that never
- * answers its handshake has no limit at all. The process is exiting, which
- * ends whatever that run made, so Quit does not sit out that wait.
+ * that run is on: Discord's ready can take 30 s, and each game server that
+ * never answers its handshake takes the client's 15 s. The process is exiting,
+ * which ends whatever that run made, so Quit does not sit out that wait.
  */
 export const QUIT_GRACE_MS = 3_000;
 

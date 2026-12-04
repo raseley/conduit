@@ -4,10 +4,11 @@
  *
  * Responsibilities: request/response correlation, server-pushed broadcasts as
  * typed events, token-bucket rate limiting, automatic reconnection with
- * exponential backoff + jitter, a connection check that drops and redials a
- * line that has gone silent ({@link DEFAULT_HEARTBEAT}), and re-subscription
- * of tracked entities on reconnect (the server only broadcasts entity changes
- * after a prior `getEntityInfo`). Depends only on `ws` and
+ * exponential backoff + jitter, a limit on how long a handshake may take
+ * ({@link DEFAULT_HANDSHAKE_TIMEOUT_MS}), a connection check that drops and
+ * redials a line that has gone silent ({@link DEFAULT_HEARTBEAT}), and
+ * re-subscription of tracked entities on reconnect (the server only broadcasts
+ * entity changes after a prior `getEntityInfo`). Depends only on `ws` and
  * `@conduit/rustplus-proto`.
  */
 
@@ -97,6 +98,38 @@ export interface HeartbeatConfig {
 export const DEFAULT_HEARTBEAT: Readonly<HeartbeatConfig> = { idleMs: 20_000, timeoutMs: 10_000 };
 
 /**
+ * How long a WebSocket handshake may take before the client gives it up, in
+ * ms. `ws` puts no limit on the upgrade by itself, so a server (or a relay or
+ * proxy in front of it) that accepts the connection and then never answers
+ * would leave `connect()` pending for good, and with it whatever the host
+ * queued behind that connect. 15 s is the limit the push client gives its own
+ * connection attempts: far longer than a handshake that is going to succeed
+ * takes, even to a distant server on a poor link, and short enough that a
+ * hung one is given up and tried again within the minute a host typically
+ * allows a dropped server before calling it offline.
+ */
+export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
+
+/**
+ * The `reason` of the `disconnected` event for a handshake given up after
+ * {@link RustPlusClientOptions.handshakeTimeoutMs}.
+ */
+export const HANDSHAKE_TIMEOUT_REASON = "handshake timeout";
+
+/**
+ * The longest delay a Node timer holds (2^31 - 1 ms, about 24.8 days). A longer
+ * one fires after 1 ms instead, which would turn a long timeout into none.
+ */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/** Refuse a timing option that is not a positive number of ms a timer can hold. */
+function requireTimerMs(name: string, value: unknown): void {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > MAX_TIMER_MS) {
+    throw new ConfigError(`${name} must be a positive number of ms, at most ${MAX_TIMER_MS}`);
+  }
+}
+
+/**
  * Waits before retrying a handshake the companion socket refused with 401/403,
  * in ms. A refusal can be a passing fault on Facepunch's side, so the token is
  * only reported as refused (`authRejected`) once the retry after the last wait
@@ -169,6 +202,15 @@ export interface RustPlusClientOptions {
    * `false` turns it off.
    */
   heartbeat?: HeartbeatConfig | false;
+  /**
+   * How long a WebSocket handshake may take, in ms, on both routes and for
+   * every socket the client opens (the first connect, a backoff retry, a
+   * {@link RustPlusClient.reconnectNow}). A socket that has not opened by then
+   * is terminated and handled as any failed connect: a pending `connect()`
+   * rejects with a {@link ConnectionError}, and the client retries with its
+   * usual backoff. Default {@link DEFAULT_HANDSHAKE_TIMEOUT_MS} (15 s).
+   */
+  handshakeTimeoutMs?: number;
   /** Clock (ms epoch) for `frameReceived`'s `at`. Defaults to `Date.now`. */
   now?: () => number;
   /**
@@ -258,6 +300,13 @@ function requestName(partial: Partial<rustplus.IAppRequest>): string {
  */
 export interface RustPlusClientEvents {
   connected: [];
+  /**
+   * The current socket is gone: it closed (the close code and the peer's
+   * reason), it was dropped by {@link RustPlusClient.reconnectNow} or the
+   * connection check (their reason), or its handshake was given up
+   * ({@link HANDSHAKE_TIMEOUT_REASON}). Also emitted for an attempt that never
+   * opened.
+   */
   disconnected: [{ code: number; reason: string }];
   /** An automatic reconnect is scheduled: its 1-based attempt number and backoff delay. */
   reconnecting: [{ attempt: number; delayMs: number }];
@@ -325,6 +374,15 @@ export class RustPlusClient extends EventEmitter {
   /** The route the latest socket dialled. */
   private lastRoute: "companion" | "direct" | undefined;
 
+  private readonly handshakeTimeoutMs: number;
+  /**
+   * Runs while the current socket is handshaking: gives that socket up if it
+   * has not opened in {@link handshakeTimeoutMs}. Cleared when the socket
+   * opens, errors (a refused handshake included), closes or is replaced, and
+   * by `disconnect()`.
+   */
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+
   private readonly heartbeat: HeartbeatConfig | false;
   private readonly now: () => number;
   /** Fires after {@link HeartbeatConfig.idleMs} with no frame: the probe's turn. */
@@ -380,12 +438,11 @@ export class RustPlusClient extends EventEmitter {
       options.heartbeat === false ? false : (options.heartbeat ?? { ...DEFAULT_HEARTBEAT });
     if (this.heartbeat) {
       for (const key of ["idleMs", "timeoutMs"] as const) {
-        const value = this.heartbeat[key];
-        if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
-          throw new ConfigError(`heartbeat.${key} must be a positive number of ms`);
-        }
+        requireTimerMs(`heartbeat.${key}`, this.heartbeat[key]);
       }
     }
+    this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    requireTimerMs("handshakeTimeoutMs", this.handshakeTimeoutMs);
     this.now = options.now ?? (() => Date.now());
     this.wsFactory =
       options.webSocketFactory ??
@@ -474,8 +531,9 @@ export class RustPlusClient extends EventEmitter {
 
   /**
    * Open the WebSocket and resolve once it is connected. Rejects with a
-   * {@link ConnectionError} if the initial connection fails, or if
-   * {@link disconnect} is called before the socket opens.
+   * {@link ConnectionError} if the initial connection fails (a handshake that
+   * has not finished within {@link RustPlusClientOptions.handshakeTimeoutMs}
+   * included), or if {@link disconnect} is called before the socket opens.
    *
    * A failed attempt rejects at once, so the caller learns why, and the client
    * then keeps trying exactly as it does after a dropped connection (backoff
@@ -521,6 +579,7 @@ export class RustPlusClient extends EventEmitter {
     this.manualClose = true;
     this.state = "closed";
     this.stopHeartbeat();
+    this.clearHandshakeTimer();
     this.forcedClose = null;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -569,7 +628,8 @@ export class RustPlusClient extends EventEmitter {
    *   {@link ConnectionError}, `disconnected` reports `reason`, and a new
    *   socket opens at once.
    * - Waiting out a backoff: the wait is cancelled and a socket opened now.
-   * - Mid-handshake: that socket is terminated and a fresh one opened.
+   * - Mid-handshake: that socket is terminated and a fresh one opened, with a
+   *   full handshake timeout of its own.
    * - Disconnected on purpose ({@link disconnect}), given up (`authRejected`,
    *   retries exhausted, reconnection disabled) or never connected: nothing.
    *
@@ -613,6 +673,9 @@ export class RustPlusClient extends EventEmitter {
   }
 
   private openSocket(): void {
+    // Whatever socket came before is being replaced; its handshake timer goes
+    // with it (were it to fire anyway, it would find it is stale).
+    this.clearHandshakeTimer();
     this.state = this.reconnectAttempts > 0 ? "reconnecting" : "connecting";
     let route: { url: string; protocols: string[] };
     try {
@@ -658,14 +721,78 @@ export class RustPlusClient extends EventEmitter {
       if (current()) this.handleMessage(data);
     });
     ws.on("error", (err: Error) => {
-      if (current() && !handshakeFailure) this.handleSocketError(err);
+      if (!current()) return;
+      // `ws` follows an 'error' with the 'close' that drives the retry, so a
+      // handshake that failed by itself needs no timeout.
+      this.clearHandshakeTimer();
+      if (!handshakeFailure) this.handleSocketError(err);
     });
     ws.on("close", (code: number, reason: Buffer) =>
       this.handleClose(ws, code, reason?.toString() ?? "", handshakeFailure),
     );
+    this.armHandshakeTimer(ws);
+  }
+
+  // ── Handshake timeout ────────────────────────────────────────────────────
+  //
+  // The client's own timer, not `ws`'s `handshakeTimeout` option: the socket
+  // comes from an injected factory, which need not pass options on, and the
+  // timeout has to end in this client's failed-connect handling either way.
+
+  /** Give `ws`, just created, {@link handshakeTimeoutMs} to open. */
+  private armHandshakeTimer(ws: WebSocket): void {
+    const timer: ReturnType<typeof setTimeout> = setTimeout(
+      () => this.onHandshakeTimeout(ws, timer),
+      this.handshakeTimeoutMs,
+    );
+    if (typeof timer === "object" && timer.unref) timer.unref();
+    this.handshakeTimer = timer;
+  }
+
+  private clearHandshakeTimer(): void {
+    if (this.handshakeTimer) clearTimeout(this.handshakeTimer);
+    this.handshakeTimer = null;
+  }
+
+  /**
+   * `ws` has not opened in time: give it up, and handle that as any failed
+   * connect. In order, as a refused or unreachable server is reported: an
+   * `error` (a {@link ConnectionError}), `disconnected` with
+   * {@link HANDSHAKE_TIMEOUT_REASON}, a pending `connect()` rejected with that
+   * error, then the next attempt after the usual backoff.
+   *
+   * A slow answer says nothing about the auth token and is not a silent line,
+   * so neither the auth-refusal count nor the heartbeat's kill count moves: a
+   * refusal sequence carries on where it was, and a host waiting for proof of
+   * life after a heartbeat kill still waits.
+   */
+  private onHandshakeTimeout(ws: WebSocket, timer: ReturnType<typeof setTimeout>): void {
+    // A timer for a socket that opened, closed or was replaced was cleared; one
+    // whose callback was already due does nothing.
+    if (this.handshakeTimer !== timer || this.ws !== ws) return;
+    this.handshakeTimer = null;
+    const err = new ConnectionError(
+      `WebSocket handshake timed out after ${this.handshakeTimeoutMs} ms (${this.lastRoute} route)`,
+    );
+    // Detached before it is aborted: the 'error' and 'close' its abort raises
+    // belong to a socket this client has already given up, and its handlers
+    // ignore them. Nothing here waits for that close, since a socket that
+    // never answered is not trusted to report its own end.
+    this.ws = null;
+    try {
+      ws.terminate();
+    } catch {
+      /* it is abandoned whether or not it could be aborted */
+    }
+    this.emitError(err);
+    this.state = "idle";
+    this.emit("disconnected", { code: 1006, reason: HANDSHAKE_TIMEOUT_REASON });
+    this.rejectPendingConnect(err);
+    this.scheduleReconnect();
   }
 
   private handleOpen(): void {
+    this.clearHandshakeTimer();
     this.state = "connected";
     const wasReconnect = this.reconnectAttempts > 0;
     this.reconnectAttempts = 0;
@@ -764,6 +891,7 @@ export class RustPlusClient extends EventEmitter {
     const forced = this.forcedClose?.ws === ws ? this.forcedClose : null;
     this.forcedClose = null;
     this.stopHeartbeat();
+    this.clearHandshakeTimer();
     this.ws = null;
     this.failAllPending(
       new ConnectionError(

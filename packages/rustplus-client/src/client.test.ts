@@ -26,7 +26,14 @@ import {
   RustPlusClient,
   RustPlusError,
 } from "./index.js";
-import { AUTH_RETRY_DELAYS_MS, DEFAULT_HEARTBEAT, handshakeError, toBase64Url } from "./client.js";
+import {
+  AUTH_RETRY_DELAYS_MS,
+  DEFAULT_HANDSHAKE_TIMEOUT_MS,
+  DEFAULT_HEARTBEAT,
+  HANDSHAKE_TIMEOUT_REASON,
+  handshakeError,
+  toBase64Url,
+} from "./client.js";
 import type { EntityChange, RustPlusClientOptions, TeamChatMessage } from "./index.js";
 
 /** A Steam64 id beyond `Number.MAX_SAFE_INTEGER`, to prove 64-bit precision. */
@@ -62,6 +69,8 @@ class FakeSocket extends EventEmitter {
   closeThrows: Error | null = null;
   /** When false, `close()` never emits `close` (a hung socket). */
   emitCloseOnClose = true;
+  /** When set, `terminate` throws synchronously and emits nothing. */
+  terminateThrows: Error | null = null;
   closeCalls = 0;
   terminateCalls = 0;
   /** Set once {@link open} has run: `terminate()` then behaves as on an open `ws`. */
@@ -87,6 +96,7 @@ class FakeSocket extends EventEmitter {
    */
   terminate(): void {
     this.terminateCalls += 1;
+    if (this.terminateThrows) throw this.terminateThrows;
     if (!this.isOpen) {
       this.emit("error", new Error("WebSocket was closed before the connection was established"));
     } else if (this.deferTerminateClose) {
@@ -2552,6 +2562,8 @@ describe("RustPlusClient — connection check", () => {
       { idleMs: 20_000, timeoutMs: -1 },
       { idleMs: Number.NaN, timeoutMs: 10_000 },
       { idleMs: 20_000, timeoutMs: Number.POSITIVE_INFINITY },
+      // Past what a timer can hold, Node fires it after 1 ms instead.
+      { idleMs: 2 ** 31, timeoutMs: 10_000 },
     ]) {
       expect(() => makeHarness({ heartbeat })).toThrow(ConfigError);
     }
@@ -2964,6 +2976,445 @@ describe("RustPlusClient — reconnectNow", () => {
     h.client.reconnectNow("resume");
     await vi.advanceTimersByTimeAsync(10_000);
     expect(h.sockets).toHaveLength(2);
+  });
+});
+
+// ── handshake timeout ────────────────────────────────────────────────────────
+
+// `ws` puts no limit on the WebSocket upgrade: a server that accepts the
+// connection and never answers left connect() pending for good, and with it
+// whatever the host had queued behind that connect.
+describe("RustPlusClient — handshake timeout", () => {
+  const TIMEOUT = 15_000;
+
+  /** Every event the client reports, in order, as short strings. */
+  function record(client: RustPlusClient): string[] {
+    const events: string[] = [];
+    client.on("error", (err: Error) => events.push(`error: ${err.message}`));
+    client.on("disconnected", (d) => events.push(`disconnected: ${d.code} ${d.reason}`));
+    client.on("reconnecting", (r) => events.push(`reconnecting: ${r.attempt} in ${r.delayMs}`));
+    client.on("connected", () => events.push("connected"));
+    client.on("authRejected", () => events.push("authRejected"));
+    return events;
+  }
+
+  /** A companion-route harness (no direct address). */
+  function companionHarness(overrides: Partial<RustPlusClientOptions> = {}): Harness {
+    return makeHarness({
+      ip: undefined,
+      port: undefined,
+      companion: { serverId: "srv", getAuthToken: () => "TOKEN" },
+      ...overrides,
+    });
+  }
+
+  it("defaults to 15 s", async () => {
+    expect(DEFAULT_HANDSHAKE_TIMEOUT_MS).toBe(15_000);
+    const h = makeHarness();
+    let failure: unknown;
+    void h.client.connect().catch((err: unknown) => (failure = err));
+
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(h.socket().terminateCalls).toBe(0);
+    expect(failure).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(h.sockets[0]!.terminateCalls).toBe(1);
+    expect(failure).toBeInstanceOf(ConnectionError);
+  });
+
+  it("a first connect that never opens rejects with a ConnectionError and is reported as a failed connect", async () => {
+    const h = makeHarness();
+    const events = record(h.client);
+    const connecting = rejection(h.client.connect());
+
+    await vi.advanceTimersByTimeAsync(TIMEOUT);
+
+    const err = await connecting;
+    expect(err).toBeInstanceOf(ConnectionError);
+    expect(err).toBeInstanceOf(RustPlusError);
+    expect((err as Error).message).toBe(
+      "WebSocket handshake timed out after 15000 ms (direct route)",
+    );
+    expect(h.sockets[0]!.terminateCalls).toBe(1);
+    expect(h.sockets[0]!.closeCalls).toBe(0);
+    expect(h.client.connected).toBe(false);
+    expect(HANDSHAKE_TIMEOUT_REASON).toBe("handshake timeout");
+    // One error (the abandoned socket's own abort is not reported), the drop
+    // with its reason, then the retry.
+    expect(events).toEqual([
+      "error: WebSocket handshake timed out after 15000 ms (direct route)",
+      "disconnected: 1006 handshake timeout",
+      "reconnecting: 1 in 100",
+    ]);
+  });
+
+  it("keeps retrying with the normal backoff, and connects when a handshake finishes", async () => {
+    const h = makeHarness();
+    const events = record(h.client);
+    void rejection(h.client.connect());
+
+    await vi.advanceTimersByTimeAsync(TIMEOUT); // the first socket is given up
+    await vi.advanceTimersByTimeAsync(99);
+    expect(h.sockets).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.sockets).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(TIMEOUT); // and the second
+    await vi.advanceTimersByTimeAsync(200);
+    expect(h.sockets).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(TIMEOUT); // and the third
+    await vi.advanceTimersByTimeAsync(400);
+    expect(h.sockets).toHaveLength(4);
+    expect(h.sockets.map((s) => s.terminateCalls)).toEqual([1, 1, 1, 0]);
+
+    // Nobody calls connect() again: the client gets through by itself.
+    h.socket().open();
+
+    expect(h.client.connected).toBe(true);
+    expect(events.filter((e) => e.startsWith("reconnecting"))).toEqual([
+      "reconnecting: 1 in 100",
+      "reconnecting: 2 in 200",
+      "reconnecting: 3 in 400",
+    ]);
+    expect(events.at(-1)).toBe("connected");
+  });
+
+  it("gives up a reconnect that never opens, and re-subscribes once one does", async () => {
+    const h = await makeConnected();
+    const info = h.client.getEntityInfo(7);
+    await flush();
+    h.socket().deliver(entityInfoResponse(h.socket().lastRequest.seq));
+    await info;
+    const events = record(h.client);
+
+    h.socket().drop();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(h.sockets).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(TIMEOUT - 1);
+    expect(h.sockets[1]!.terminateCalls).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(h.sockets[1]!.terminateCalls).toBe(1);
+    expect(events).toEqual([
+      "disconnected: 1006 ",
+      "reconnecting: 1 in 100",
+      "error: WebSocket handshake timed out after 15000 ms (direct route)",
+      "disconnected: 1006 handshake timeout",
+      "reconnecting: 2 in 200",
+    ]);
+
+    await vi.advanceTimersByTimeAsync(200);
+    expect(h.sockets).toHaveLength(3);
+    h.socket().open();
+    await flush();
+    expect(h.client.connected).toBe(true);
+    expect(h.socket().lastRequest.entityId).toBe(7);
+  });
+
+  it("covers the companion route too, and honours a configured limit", async () => {
+    const h = companionHarness({ handshakeTimeoutMs: 2_000 });
+    collectErrors(h.client);
+    const connecting = rejection(h.client.connect());
+
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(h.socket().terminateCalls).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(h.sockets[0]!.terminateCalls).toBe(1);
+    expect(h.client.route).toBe("companion");
+    const err = await connecting;
+    expect(err).toBeInstanceOf(ConnectionError);
+    // The route is named; the URL, the server id and the token are not.
+    expect((err as Error).message).toBe(
+      "WebSocket handshake timed out after 2000 ms (companion route)",
+    );
+  });
+
+  it("a connect() that adopted a reconnect in flight rejects when that handshake times out", async () => {
+    const h = await makeConnected();
+    collectErrors(h.client);
+    h.socket().drop();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(h.sockets).toHaveLength(2);
+
+    const connecting = rejection(h.client.connect());
+    await vi.advanceTimersByTimeAsync(TIMEOUT);
+
+    expect((await connecting) as Error).toBeInstanceOf(ConnectionError);
+    expect(h.sockets).toHaveLength(2);
+    // The retries carry on without it.
+    await vi.advanceTimersByTimeAsync(200);
+    expect(h.sockets).toHaveLength(3);
+  });
+
+  it("is cleared when the socket opens", async () => {
+    const h = makeHarness();
+    const events = record(h.client);
+    const connecting = h.client.connect();
+    await vi.advanceTimersByTimeAsync(TIMEOUT - 1);
+    h.socket().open();
+    await connecting;
+
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(10 * TIMEOUT);
+
+    expect(h.socket().terminateCalls).toBe(0);
+    expect(h.sockets).toHaveLength(1);
+    expect(h.client.connected).toBe(true);
+    expect(events).toEqual(["connected"]);
+  });
+
+  it("disconnect() during the handshake leaves no timer behind", async () => {
+    const h = makeHarness();
+    const events = record(h.client);
+    const connecting = rejection(h.client.connect());
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    await h.client.disconnect();
+    // Only disconnect()'s own 1 s safety net is left, and then nothing.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(10 * TIMEOUT);
+
+    expect(((await connecting) as Error).message).toMatch(/disconnected before the connection/);
+    expect(h.socket().terminateCalls).toBe(0);
+    expect(h.sockets).toHaveLength(1);
+    expect(events).toEqual([]);
+  });
+
+  it("a handshake that fails by itself leaves no timer behind", async () => {
+    const h = makeHarness({ reconnect: { enabled: false } });
+    const events = record(h.client);
+    const connecting = rejection(h.client.connect());
+
+    // As `ws` reports an unreachable server: 'error', then 'close'.
+    h.socket().fail(new Error("connect ECONNREFUSED"));
+    h.socket().drop();
+
+    expect(vi.getTimerCount()).toBe(0);
+    expect(((await connecting) as Error).message).toMatch(/closed before open/);
+    await vi.advanceTimersByTimeAsync(10 * TIMEOUT);
+    expect(h.socket().terminateCalls).toBe(0);
+    expect(events).toEqual(["error: connect ECONNREFUSED", "disconnected: 1006 "]);
+  });
+
+  it.each([
+    ["an error", (s: FakeSocket) => s.fail(new Error("socket hang up"))],
+    ["a close", (s: FakeSocket) => s.drop()],
+    ["a refusal", (s: FakeSocket) => s.emit("unexpected-response", {}, { statusCode: 404 })],
+  ] as const)("is cleared by %s on the handshaking socket", (_what, end) => {
+    const h = makeHarness({ reconnect: { enabled: false } });
+    collectErrors(h.client);
+    void rejection(h.client.connect());
+    expect(vi.getTimerCount()).toBe(1);
+
+    end(h.socket());
+
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a refused handshake keeps its own typed failure", async () => {
+    const h = companionHarness();
+    const events = record(h.client);
+    const connecting = rejection(h.client.connect());
+    await vi.advanceTimersByTimeAsync(TIMEOUT - 1);
+
+    h.socket().refuseHandshake(404);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(((await connecting) as Error).message).toMatch(/HTTP 404/);
+    expect(events.filter((e) => e.includes("timed out"))).toEqual([]);
+  });
+
+  it("reconnectNow during the handshake gives the new socket a full limit of its own", async () => {
+    const h = makeHarness();
+    const events = record(h.client);
+    let settled: "resolved" | "rejected" | undefined;
+    void h.client.connect().then(
+      () => (settled = "resolved"),
+      () => (settled = "rejected"),
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    h.client.reconnectNow("resume");
+    expect(h.sockets).toHaveLength(2);
+    // One timer: the new socket's. The replaced socket's went with it.
+    expect(vi.getTimerCount()).toBe(1);
+
+    // The first socket's limit would have run out here.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.sockets[1]!.terminateCalls).toBe(0);
+    expect(settled).toBeUndefined();
+    expect(events).toEqual([]);
+
+    // The new socket's runs from the reconnect: 15 s after it.
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(h.sockets[1]!.terminateCalls).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.sockets[1]!.terminateCalls).toBe(1);
+    await flush();
+    expect(settled).toBe("rejected");
+  });
+
+  it("a timer that fires for a replaced socket anyway does nothing", async () => {
+    const h = makeHarness();
+    const events = record(h.client);
+    void rejection(h.client.connect());
+    await vi.advanceTimersByTimeAsync(10_000);
+    // Stand in for a callback that was already due when its timer was cleared.
+    const clear = vi.spyOn(globalThis, "clearTimeout").mockImplementation(() => {});
+    h.client.reconnectNow("resume");
+    clear.mockRestore();
+    expect(h.sockets).toHaveLength(2);
+
+    // The replaced socket's timer fires at its 15 s.
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(h.sockets).toHaveLength(2);
+    expect(h.sockets[1]!.terminateCalls).toBe(0);
+    expect(events).toEqual([]);
+    h.socket().open();
+    expect(h.client.connected).toBe(true);
+  });
+
+  it("ignores whatever the socket it gave up does afterwards", async () => {
+    const h = makeHarness();
+    void rejection(h.client.connect());
+    await vi.advanceTimersByTimeAsync(TIMEOUT);
+    const events = record(h.client);
+    const abandoned = h.sockets[0]!;
+
+    // A server that answers after all, too late.
+    abandoned.open();
+    abandoned.deliver({ broadcast: {} });
+    abandoned.drop();
+
+    expect(h.client.connected).toBe(false);
+    expect(events).toEqual([]);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(h.sockets).toHaveLength(2);
+  });
+
+  it("gives up a socket that cannot even be aborted, without waiting for its close", async () => {
+    const h = makeHarness();
+    collectErrors(h.client);
+    const connecting = rejection(h.client.connect());
+    h.socket().terminateThrows = new Error("already destroyed");
+
+    await vi.advanceTimersByTimeAsync(TIMEOUT);
+
+    expect(await connecting).toBeInstanceOf(ConnectionError);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(h.sockets).toHaveLength(2);
+    h.socket().open();
+    expect(h.client.connected).toBe(true);
+  });
+
+  it("with reconnection disabled: rejects and stays closed", async () => {
+    const h = makeHarness({ reconnect: { enabled: false } });
+    const events = record(h.client);
+    const connecting = rejection(h.client.connect());
+
+    await vi.advanceTimersByTimeAsync(TIMEOUT);
+
+    expect(await connecting).toBeInstanceOf(ConnectionError);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(10 * TIMEOUT);
+    expect(h.sockets).toHaveLength(1);
+    expect(events.filter((e) => e.startsWith("reconnecting"))).toEqual([]);
+    // Given up: a wake from sleep does not revive it.
+    h.client.reconnectNow("resume");
+    expect(h.sockets).toHaveLength(1);
+  });
+
+  it("counts against the retry budget like any failed attempt", async () => {
+    const h = makeHarness({
+      reconnect: { initialDelayMs: 100, maxDelayMs: 100, factor: 2, jitter: 0, maxRetries: 1 },
+    });
+    const errors = collectErrors(h.client);
+    void rejection(h.client.connect());
+
+    await vi.advanceTimersByTimeAsync(TIMEOUT); // the first attempt
+    await vi.advanceTimersByTimeAsync(100);
+    expect(h.sockets).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(TIMEOUT); // the one retry
+
+    expect(errors.at(-1)?.message).toMatch(/giving up after 1 reconnect attempts/);
+    await vi.advanceTimersByTimeAsync(10 * TIMEOUT);
+    expect(h.sockets).toHaveLength(2);
+  });
+
+  it("is not an auth refusal: the refusal count carries on where it was", async () => {
+    const h = companionHarness();
+    const events = record(h.client);
+    void rejection(h.client.connect());
+    h.socket().refuseHandshake(403); // the first refusal: the next try waits 5 s
+    await vi.advanceTimersByTimeAsync(AUTH_RETRY_DELAYS_MS[0]!);
+    expect(h.sockets).toHaveLength(2);
+
+    // That retry is never answered.
+    await vi.advanceTimersByTimeAsync(TIMEOUT);
+    expect(h.sockets[1]!.terminateCalls).toBe(1);
+    // An ordinary backoff follows, not an auth wait, and nothing is reported refused.
+    expect(events.at(-1)).toBe("reconnecting: 2 in 200");
+    expect(events).not.toContain("authRejected");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(h.sockets).toHaveLength(3);
+
+    // The next refusal is the second, not the first again (10 s, not 5 s)…
+    h.socket().refuseHandshake(403);
+    expect(events.at(-1)).toBe(`reconnecting: 3 in ${AUTH_RETRY_DELAYS_MS[1]}`);
+    // …and the timeout did not count as one: two more refusals are still
+    // needed before the token is reported refused.
+    await vi.advanceTimersByTimeAsync(AUTH_RETRY_DELAYS_MS[1]!);
+    h.socket().refuseHandshake(403);
+    expect(events).not.toContain("authRejected");
+    await vi.advanceTimersByTimeAsync(AUTH_RETRY_DELAYS_MS[2]!);
+    h.socket().refuseHandshake(403);
+    expect(events.at(-1)).toBe("authRejected");
+  });
+
+  it("is not a heartbeat kill: the kill count does not move", async () => {
+    const h = await makeConnected({
+      heartbeat: { idleMs: 20_000, timeoutMs: 10_000 },
+      requestTimeoutMs: 30_000,
+    });
+    const events = record(h.client);
+    // Silent until the check drops it (probe at 20 s, kill at 30 s), redialled at once.
+    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(2);
+    expect(h.client.killsSinceLastFrame).toBe(1);
+    expect(h.sockets).toHaveLength(2);
+
+    // The redial's handshake never finishes.
+    await vi.advanceTimersByTimeAsync(TIMEOUT);
+
+    expect(h.sockets[1]!.terminateCalls).toBe(1);
+    expect(h.client.killsSinceLastFrame).toBe(1);
+    // Retried on the ordinary backoff, not on the kill count's.
+    expect(events.at(-1)).toBe("reconnecting: 2 in 200");
+    await vi.advanceTimersByTimeAsync(200);
+    h.socket().open();
+    // Still unproven until a frame arrives.
+    expect(h.client.killsSinceLastFrame).toBe(1);
+    h.socket().deliver({ broadcast: {} });
+    expect(h.client.killsSinceLastFrame).toBe(0);
+  });
+
+  it("rejects a limit that is not a positive number of ms a timer can hold", () => {
+    for (const handshakeTimeoutMs of [
+      0,
+      -1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      2 ** 31,
+      "15000" as never,
+    ]) {
+      expect(() => makeHarness({ handshakeTimeoutMs })).toThrow(ConfigError);
+    }
+    expect(() => makeHarness({ handshakeTimeoutMs: 1 })).not.toThrow();
+    expect(() => makeHarness({ handshakeTimeoutMs: 2 ** 31 - 1 })).not.toThrow();
+    expect(() => makeHarness({ handshakeTimeoutMs: undefined })).not.toThrow();
   });
 });
 

@@ -86,7 +86,14 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   `AUTH_RETRY_DELAYS_MS`, 5/10/15 s, then reported as `authRejected` and the client stops), and
   re-subscription of tracked entities on reconnect (the server only broadcasts entity
   changes after a prior `getEntityInfo`; `resubscribeOnReconnect: false` hands that to the
-  host). A connection check (`heartbeat: { idleMs, timeoutMs } | false`, default 20 s / 10 s,
+  host). Every socket it opens (first connect, backoff retry, `reconnectNow`; both routes)
+  gets `handshakeTimeoutMs` (default 15 s, the push client's connect limit) to finish its
+  WebSocket handshake, on the client's own timer since `ws` sets no limit: a socket that
+  has not opened by then is terminated and handled as any failed connect (a
+  `ConnectionError`, `disconnected` with reason `handshake timeout`, a pending `connect()`
+  rejected, the usual backoff), without counting as an auth refusal or a heartbeat kill.
+  So a server that accepts the connection and never answers cannot hang `connect()`.
+  A connection check (`heartbeat: { idleMs, timeoutMs } | false`, default 20 s / 10 s,
   both routes) catches a line that dies without a close: the line is dead when a request
   was written and no data frame of any kind came back within `timeoutMs`. After `idleMs`
   of silence something must be awaiting an answer: a request still awaiting its reply is

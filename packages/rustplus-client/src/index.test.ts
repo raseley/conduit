@@ -1,11 +1,17 @@
-import { AddressInfo } from "node:net";
+import { AddressInfo, createServer, type Server, type Socket } from "node:net";
 
 import { AppMessage, AppRequest, Long } from "@conduit/rustplus-proto";
 import type { rustplus } from "@conduit/rustplus-proto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
 
-import { AuthError, EntityNotFoundError, RustPlusClient, TokenBucket } from "./index.js";
+import {
+  AuthError,
+  ConnectionError,
+  EntityNotFoundError,
+  RustPlusClient,
+  TokenBucket,
+} from "./index.js";
 
 /** Encode an AppMessage (response or broadcast) to the wire format. */
 function encodeMessage(msg: rustplus.IAppMessage): Uint8Array {
@@ -440,6 +446,59 @@ describe("RustPlusClient — reconnect & re-subscribe", () => {
 
     // Initial connect rejects.
     await expect(client.connect()).rejects.toBeTruthy();
+    await client.disconnect();
+  });
+});
+
+// A real `ws` socket against a server that accepts the TCP connection and never
+// answers the upgrade request: what the client's handshake timeout is for.
+describe("RustPlusClient — handshake timeout against a silent server", () => {
+  let silent: Server;
+  /** Every TCP connection the server accepted, in order. */
+  let accepted: Socket[];
+  beforeEach(async () => {
+    accepted = [];
+    silent = createServer((socket) => {
+      accepted.push(socket);
+      // Read and discard the upgrade request; never answer it.
+      socket.on("data", () => {});
+      socket.on("error", () => {});
+    });
+    await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+  });
+  afterEach(async () => {
+    for (const socket of accepted) socket.destroy();
+    await new Promise<void>((resolve) => silent.close(() => resolve()));
+  });
+
+  it("gives the socket up, rejects connect() and dials again", async () => {
+    const client = makeClient((silent.address() as AddressInfo).port, {
+      handshakeTimeoutMs: 50,
+      reconnect: { initialDelayMs: 20, maxDelayMs: 50, jitter: 0 },
+    });
+    const errors: Error[] = [];
+    client.on("error", (err: Error) => errors.push(err));
+    const drops: { code: number; reason: string }[] = [];
+    client.on("disconnected", (d) => drops.push(d));
+
+    const err = await client.connect().catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(ConnectionError);
+    expect((err as Error).message).toBe("WebSocket handshake timed out after 50 ms (direct route)");
+    // The abandoned socket's own abort ("closed before the connection was
+    // established") is not reported: one error, the timeout.
+    expect(errors).toEqual([err]);
+    expect(drops).toEqual([{ code: 1006, reason: "handshake timeout" }]);
+    expect(client.connected).toBe(false);
+
+    // The client let go of the first connection and tries again by itself.
+    await vi.waitFor(
+      () => {
+        expect(accepted.length).toBeGreaterThanOrEqual(2);
+        expect(accepted[0]!.destroyed).toBe(true);
+      },
+      { timeout: 3000 },
+    );
     await client.disconnect();
   });
 });
