@@ -23,7 +23,12 @@
  *                            falls back: retry after re-inviting, or continue
  *                            and make the channels by hand.
  *   4. Connect with Steam  → Rust+ registration
- *   5. Pair your server    → catch the in-game pairing
+ *   5. Pair your server    → catch the in-game pairing. The caption follows
+ *                            push health: "Connecting to Google's push
+ *                            service…" until Conduit is listening, then
+ *                            "Listening — pair in-game now…". No pairing in
+ *                            5 minutes offers Try again; push credentials
+ *                            that cannot be used send the user back to Steam.
  *   6. Finish in Discord   → (instructional) /conduit setup next steps. Done
  *                            brings the runtime online, then closes the window;
  *                            the step is busy meanwhile, so Done runs once.
@@ -145,6 +150,14 @@ export interface WizardSnapshot {
   offerDiagnostics?: boolean;
   /** Set on the pair step when a server has been received (its display name). */
   pairedServerName?: string;
+  /**
+   * While pairing: Conduit is connected to Google's push service and a
+   * pairing can arrive (bot-core's push health is `listening`). Until then the
+   * pair step says it is still connecting.
+   */
+  pushListening?: boolean;
+  /** The pair step's caption, derived from the fields above ({@link pairCaption}). */
+  pairCaption: string;
   /** True once pairing has landed and only the final "finish" step remains. */
   complete: boolean;
 }
@@ -170,9 +183,11 @@ export type WizardEvent =
   | { type: "steam.done" } // credentials obtained
   | { type: "steam.cancelled"; message: string } // user closed the window: not an error
   | { type: "steam.error"; message: string; offerDiagnostics?: boolean }
-  | { type: "pair.start" } // beginPairing armed
+  | { type: "pair.start"; listening: boolean } // beginPairing armed; push listening yet?
+  | { type: "pair.push"; listening: boolean } // push health changed while pairing
   | { type: "pair.received"; serverName: string }
-  | { type: "pair.error"; message: string }
+  | { type: "pair.timeout" } // no pairing arrived in time: Try again
+  | { type: "pair.rejected" } // no usable push credentials: back to the Steam step
   | { type: "finish.start" } // Done clicked: the runtime is coming online
   | { type: "finish.end" }; // that ended, however it went
 
@@ -198,6 +213,8 @@ export function initialWizardSnapshot(): WizardSnapshot {
     finish: undefined,
     offerDiagnostics: undefined,
     pairedServerName: undefined,
+    pushListening: undefined,
+    pairCaption: "Waiting for a pairing…",
     complete: false,
   };
 }
@@ -227,6 +244,13 @@ export function buildInviteUrl(appId: string): string {
  * input. Unknown transitions return the input unchanged (defensive).
  */
 export function wizardReduce(state: WizardSnapshot, event: WizardEvent): WizardSnapshot {
+  const next = reduce(state, event);
+  if (next === state) return state;
+  const caption = pairCaption(next);
+  return caption === next.pairCaption ? next : { ...next, pairCaption: caption };
+}
+
+function reduce(state: WizardSnapshot, event: WizardEvent): WizardSnapshot {
   const steps = { ...state.steps };
 
   switch (event.type) {
@@ -394,7 +418,18 @@ export function wizardReduce(state: WizardSnapshot, event: WizardEvent): WizardS
 
     case "pair.start":
       steps.pair = "busy";
-      return { ...state, current: "pair", steps, message: undefined };
+      return {
+        ...state,
+        current: "pair",
+        steps,
+        message: undefined,
+        pushListening: event.listening,
+      };
+
+    case "pair.push":
+      // Only the caption of a pairing wait in progress follows it.
+      if (state.current !== "pair" || steps.pair !== "busy") return state;
+      return { ...state, pushListening: event.listening };
 
     case "pair.received":
       // Pairing landed — advance to the final, instructional "finish" step.
@@ -410,9 +445,31 @@ export function wizardReduce(state: WizardSnapshot, event: WizardEvent): WizardS
         complete: true,
       };
 
-    case "pair.error":
+    case "pair.timeout":
+      if (state.current !== "pair") return state;
       steps.pair = "error";
-      return { ...state, current: "pair", steps, message: event.message };
+      return {
+        ...state,
+        current: "pair",
+        steps,
+        message: PAIRING_TIMEOUT_MESSAGE,
+        pushListening: undefined,
+      };
+
+    case "pair.rejected":
+      // The stored push credentials cannot be used: connecting Steam again
+      // registers new ones.
+      if (state.current !== "pair") return state;
+      steps.pair = "pending";
+      steps.steam = "error";
+      return {
+        ...state,
+        current: "steam",
+        steps,
+        message: PAIRING_REJECTED_MESSAGE,
+        offerDiagnostics: undefined,
+        pushListening: undefined,
+      };
 
     case "finish.start":
       // Bringing the runtime online can take half a minute. Busy disables Done
@@ -436,6 +493,27 @@ export function wizardReduce(state: WizardSnapshot, event: WizardEvent): WizardS
 }
 
 // ── Side-effect results → events + copy (pure) ──────────────────────────────
+
+/** Copy when no pairing request arrived within the wait (5 minutes). */
+export const PAIRING_TIMEOUT_MESSAGE =
+  "No pairing request arrived. In Rust, open the Rust+ menu and click Pair Server, then try again.";
+
+/** Copy when the push credentials from the Steam step cannot be used to listen. */
+export const PAIRING_REJECTED_MESSAGE =
+  "Conduit couldn't listen for pairing requests with the registration from this step. Click Connect Steam to register again.";
+
+/**
+ * The pair step's caption: what arrived, or whether a pairing can arrive yet
+ * (Conduit is listening to Google's push service), which bot-core's push
+ * health decides; the snapshot carries it for the renderer.
+ */
+export function pairCaption(state: Omit<WizardSnapshot, "pairCaption">): string {
+  if (state.pairedServerName) return `Paired: ${state.pairedServerName}`;
+  if (state.steps.pair !== "busy") return "Waiting for a pairing…";
+  return state.pushListening
+    ? "Listening — pair in-game now…"
+    : "Connecting to Google's push service…";
+}
 
 /** Copy for the zero-servers case after the invite. */
 export const NO_SERVER_MESSAGE =

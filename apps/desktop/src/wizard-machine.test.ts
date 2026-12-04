@@ -8,6 +8,8 @@ import {
 import {
   INTENT_OFF_MESSAGE,
   NO_SERVER_MESSAGE,
+  PAIRING_REJECTED_MESSAGE,
+  PAIRING_TIMEOUT_MESSAGE,
   buildInviteUrl,
   channelFallbackMessage,
   discordProbeMessage,
@@ -95,7 +97,7 @@ describe("wizard state machine", () => {
     expect(s.current).toBe("pair");
     expect(s.steps.pair).toBe("active");
 
-    s = wizardReduce(s, { type: "pair.start" });
+    s = wizardReduce(s, { type: "pair.start", listening: true });
     expect(s.steps.pair).toBe("busy");
     s = wizardReduce(s, { type: "pair.received", serverName: "My Server" });
     expect(s.steps.pair).toBe("done");
@@ -205,6 +207,81 @@ describe("wizard state machine", () => {
 
 // Done brings the runtime online, which can take half a minute. Clicked again
 // meanwhile, it used to run that again: a second adapter, every panel twice.
+describe("the pair step follows push health and says why it stopped", () => {
+  it("says it is connecting until push is listening, then to pair in-game", () => {
+    let s = reduceAll(TO_PAIR);
+    expect(s.pairCaption).toBe("Waiting for a pairing…");
+
+    s = wizardReduce(s, { type: "pair.start", listening: false });
+    expect(s.pairCaption).toBe("Connecting to Google's push service…");
+    s = wizardReduce(s, { type: "pair.push", listening: true });
+    expect(s.pairCaption).toBe("Listening — pair in-game now…");
+    // A drop goes back to connecting; the wait goes on.
+    s = wizardReduce(s, { type: "pair.push", listening: false });
+    expect(s.pairCaption).toBe("Connecting to Google's push service…");
+    expect(s.steps.pair).toBe("busy");
+
+    s = wizardReduce(s, { type: "pair.received", serverName: "My Server" });
+    expect(s.pairCaption).toBe("Paired: My Server");
+  });
+
+  it("starts listening at once when push is already up", () => {
+    const s = reduceAll([...TO_PAIR, { type: "pair.start", listening: true }]);
+    expect(s.pairCaption).toBe("Listening — pair in-game now…");
+  });
+
+  it("ignores push health outside a pairing wait", () => {
+    const steam = reduceAll(TO_STEAM);
+    expect(wizardReduce(steam, { type: "pair.push", listening: true })).toBe(steam);
+    const pair = reduceAll(TO_PAIR);
+    expect(wizardReduce(pair, { type: "pair.push", listening: true })).toBe(pair);
+  });
+
+  it("a timeout says to click Pair Server in Rust, and offers Try again", () => {
+    const s = reduceAll([
+      ...TO_PAIR,
+      { type: "pair.start", listening: true },
+      { type: "pair.timeout" },
+    ]);
+    expect(s.current).toBe("pair");
+    expect(s.steps.pair).toBe("error");
+    expect(s.message).toBe(
+      "No pairing request arrived. In Rust, open the Rust+ menu and click Pair Server, then try again.",
+    );
+    expect(PAIRING_TIMEOUT_MESSAGE).toBe(s.message);
+    expect(s.pairCaption).toBe("Waiting for a pairing…");
+
+    // Try again arms the wait once more.
+    const again = wizardReduce(s, { type: "pair.start", listening: true });
+    expect(again.steps.pair).toBe("busy");
+    expect(again.message).toBeUndefined();
+  });
+
+  it("unusable push credentials send the user back to the Steam step, saying why", () => {
+    const s = reduceAll([
+      ...TO_PAIR,
+      { type: "pair.start", listening: false },
+      { type: "pair.rejected" },
+    ]);
+    expect(s.current).toBe("steam");
+    expect(s.steps.steam).toBe("error");
+    expect(s.steps.pair).toBe("pending");
+    expect(s.message).toBe(PAIRING_REJECTED_MESSAGE);
+    expect(s.pushListening).toBeUndefined();
+
+    // Connecting Steam again goes on to the pair step as before.
+    const connected = reduceAll([{ type: "steam.start" }, { type: "steam.done" }], s);
+    expect(connected.current).toBe("pair");
+    expect(connected.message).toBeUndefined();
+  });
+
+  it("a late timeout or rejection after the step moved on changes nothing", () => {
+    const finish = reduceAll([...TO_PAIR, { type: "pair.received", serverName: "My Server" }]);
+    expect(wizardReduce(finish, { type: "pair.timeout" })).toBe(finish);
+    expect(wizardReduce(finish, { type: "pair.rejected" })).toBe(finish);
+  });
+});
+
 describe("the finish step while Done runs", () => {
   const TO_FINISH: WizardEvent[] = [...TO_PAIR, { type: "pair.received", serverName: "My Server" }];
 
@@ -250,8 +327,8 @@ describe("the finish step while Done runs", () => {
     const others: WizardEvent[][] = [
       [], // a wizard just rebuilt by a reset
       [...TO_STEAM, { type: "steam.start" }],
-      [...TO_PAIR, { type: "pair.start" }],
-      [...TO_PAIR, { type: "pair.error", message: "Pairing failed." }],
+      [...TO_PAIR, { type: "pair.start", listening: false }],
+      [...TO_PAIR, { type: "pair.start", listening: true }, { type: "pair.timeout" }],
     ];
     for (const events of others) {
       const state = reduceAll(events);

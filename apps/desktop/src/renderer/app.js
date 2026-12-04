@@ -188,6 +188,7 @@ function initWizard() {
       if (status === "error") return "Try again ▸";
     }
     if (s.current === "intents" && status === "error") return "Check again ▸";
+    if (s.current === "pair" && status === "error") return "Try again ▸";
     return PRIMARY_LABEL[s.current] ?? "Continue ▸";
   }
 
@@ -276,13 +277,11 @@ function initWizard() {
       "hidden",
       !(s.current === "steam" && failed && s.offerDiagnostics),
     );
-    // pair status caption
+    // pair status caption: derived in the main process (wizard-machine.ts
+    // pairCaption) from the push health, so it says "Listening" only once a
+    // pairing can actually arrive.
     const pairCap = document.querySelector("[data-pair-status]");
-    if (pairCap) {
-      if (s.pairedServerName) pairCap.textContent = `Paired: ${s.pairedServerName}`;
-      else if (s.steps.pair === "busy") pairCap.textContent = "Listening — pair in-game now…";
-      else pairCap.textContent = "Waiting for a pairing…";
-    }
+    if (pairCap) pairCap.textContent = s.pairCaption ?? "Waiting for a pairing…";
     // finish copy: which steps remain depends on whether Conduit made its channels
     const finishCap = document.querySelector("[data-finish-status]");
     if (s.finish) {
@@ -321,7 +320,8 @@ function initWizard() {
     } else if (state.current === "steam") {
       render(await api.connectSteam());
     } else if (state.current === "pair") {
-      // Pairing is armed automatically; this button re-arms after an error.
+      // Pairing is armed automatically; this button re-arms after an error
+      // (Try again, after no pairing arrived in time).
       await api.beginPairing();
     } else if (state.current === "finish") {
       if (finishing) return;
@@ -353,21 +353,23 @@ function initStatus() {
   const renewBtn = document.getElementById("renew-steam");
   const renewResult = document.getElementById("renew-steam-result");
 
-  const OVERALL_TEXT = {
-    online: "all systems go",
-    idle: "reconnecting…",
-    down: "connection lost",
-  };
-
   function render(snap) {
     overallDot.className = `dot ${snap.overall}`;
-    overallCap.textContent = OVERALL_TEXT[snap.overall] ?? "";
+    // Names the worst row, e.g. "Push notifications: can't reach Google".
+    overallCap.textContent = snap.overallCaption ?? "";
     tokenCap.textContent = snap.tokenCaption ?? "";
-    // The button shows only while a renewal is needed: a sign-in from the tray
-    // menu clears the need too, and must take the button away. The outcome line
-    // of a sign-in started here stays up after the button has gone.
-    renewBtn.classList.toggle("hidden", !snap.steamSignInNeeded);
-    renewBox.classList.toggle("hidden", !snap.steamSignInNeeded && renewResult.textContent === "");
+    // The button shows only while a renewal is needed, or while Google rejects
+    // the push registration (then it re-registers: "Try again now", or the
+    // Steam sign-in when that is the fix). Fixing it from the tray menu clears
+    // the need too, and must take the button away. The outcome line of a run
+    // started here stays up after the button has gone.
+    const needed = Boolean(snap.steamSignInNeeded || snap.pushAction);
+    if (!renewBtn.disabled) {
+      renewBtn.textContent =
+        snap.pushAction === "retry" ? "Try again now" : "Sign in with Steam again";
+    }
+    renewBtn.classList.toggle("hidden", !needed);
+    renewBox.classList.toggle("hidden", !needed && renewResult.textContent === "");
 
     rowsEl.innerHTML = "";
     if (!snap.rows.length) {
@@ -393,10 +395,14 @@ function initStatus() {
     }
   }
 
-  // Opens the Steam window; the main process reports a one-line outcome.
+  // Opens the Steam window (or re-registers push); the main process reports a
+  // one-line outcome.
   renewBtn.addEventListener("click", async () => {
     renewBtn.disabled = true;
-    renewResult.textContent = "Waiting for Steam sign-in…";
+    renewResult.textContent =
+      renewBtn.textContent === "Try again now"
+        ? "Registering with Google again…"
+        : "Waiting for Steam sign-in…";
     try {
       const result = await api.renewSteamSignIn();
       renewResult.textContent = result.message;

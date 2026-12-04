@@ -31,8 +31,8 @@ import { promises as fs } from "node:fs";
 
 import { app, BrowserWindow, clipboard, dialog, ipcMain, powerMonitor, shell } from "electron";
 
-import { BotCore } from "@conduit/bot-core";
-import { FcmService } from "@conduit/fcm";
+import { BotCore, type PushHealth } from "@conduit/bot-core";
+import { FACEPUNCH_LOGIN_URL, FcmService } from "@conduit/fcm";
 import { DiscordAdapter } from "@conduit/discord";
 
 import { Coordinator } from "./coordinator.js";
@@ -41,7 +41,7 @@ import { sendPushover } from "./pushover.js";
 import { SafeStorageSecretBox } from "./safe-storage-box.js";
 import { BotCorePanelStore } from "./panel-store-bridge.js";
 import { createLogger, type LogRing } from "./logger.js";
-import { assembleDiagnostics } from "./diagnostics.js";
+import { assembleDiagnostics, PushStatusMemory } from "./diagnostics.js";
 import { BOT_AVATAR_PATH } from "./asset-paths.js";
 import { applyStartOnLogin, isHiddenLaunch } from "./start-on-login.js";
 import {
@@ -100,6 +100,7 @@ import {
 import {
   SteamSignInError,
   classifySteamConnectError,
+  pushRecoveryResult,
   refuseWrongSteamAccount,
   steamFailureEvent,
   steamRenewalResult,
@@ -144,6 +145,8 @@ export class DesktopApp {
   private pairingArmed = false;
   /** Detaches the in-flight pairing wait (set while armed, cleared on settle). */
   private cancelPairingWait?: () => void;
+  /** The push connection's last failure, connect time and port, for diagnostics. */
+  private readonly pushMemory = new PushStatusMemory();
 
   private readonly dataDir: string;
   /** Live Discord checks for the wizard (token → application, invite → servers). */
@@ -166,6 +169,8 @@ export class DesktopApp {
     this.store = new PersistentStateStore({ dataDir: this.dataDir, secretBox });
 
     this.fcm = new FcmService({ logger });
+    // Diagnostics only (no secrets): the health itself is bot-core's.
+    this.fcm.on("pushStatusChanged", (status) => this.pushMemory.observe(status));
     this.core = new BotCore(this.store, this.fcm, { logger, pushover: sendPushover });
     const panelStore = new BotCorePanelStore(this.core);
 
@@ -287,7 +292,16 @@ export class DesktopApp {
     // The "go online" status is emitted during coordinator.start(), before the
     // tray exists, so that push is dropped. Seed the freshly-created tray with
     // the current snapshot so it reflects reality instead of its initial "down".
-    this.tray.setLevel(this.coordinator.snapshot().overall);
+    this.showTrayStatus(this.coordinator.snapshot());
+  }
+
+  /** The tray icon's colour, its tooltip naming the worst row, and its menu. */
+  private showTrayStatus(snap: StatusSnapshot): void {
+    this.tray?.setStatus(
+      snap.overall as TrayLevel,
+      snap.overallCaption,
+      snap.pushAction === "retry",
+    );
   }
 
   /**
@@ -297,14 +311,62 @@ export class DesktopApp {
    * is refused before its token reaches fcm. bot-core saves the new token and
    * reconnects. One run at a time, whether started from the tray or the status
    * window.
+   *
+   * While Google rejects the push registration, the same slot re-registers it
+   * instead ({@link runPushRecovery}): a renewal keeps the rejected device, and
+   * a recovery that needs a sign-in opens the Steam window itself, saving the
+   * new Steam token with the new device. "Try again now" comes here too.
    */
   private renewSteamSignIn(): Promise<SteamRenewalResult> {
     if (!this.steamRenewal) {
-      this.steamRenewal = this.runSteamRenewal().finally(() => {
+      const run =
+        this.core.getPushHealth().level === "rejected"
+          ? this.runPushRecovery()
+          : this.runSteamRenewal();
+      this.steamRenewal = run.finally(() => {
         this.steamRenewal = undefined;
       });
     }
     return this.steamRenewal;
+  }
+
+  /**
+   * Re-register rejected push notifications through bot-core. When Facepunch
+   * refuses the stored Steam token, bot-core opens the Steam window through
+   * `onSteamLogin`, which hands the token straight back (bot-core checks the
+   * account against the paired servers).
+   */
+  private async runPushRecovery(): Promise<SteamRenewalResult> {
+    let tokenCaptured = false;
+    const parent =
+      this.statusWindow && !this.statusWindow.isDestroyed() && this.statusWindow.isVisible()
+        ? this.statusWindow
+        : undefined;
+    try {
+      await this.coordinator.recoverPush({
+        onSteamLogin: () =>
+          new Promise((resolve, reject) => {
+            openSteamLoginWindow({
+              url: FACEPUNCH_LOGIN_URL,
+              parent,
+              onToken: (signIn) => {
+                tokenCaptured = true;
+                resolve(signIn);
+              },
+              onCancelled: () => reject(new SteamSignInError({ kind: "cancelled" })),
+              onFailed: (failure) => reject(new SteamSignInError(failure)),
+            });
+          }),
+      });
+      return pushRecoveryResult(undefined);
+    } catch (err) {
+      const result = pushRecoveryResult(err, { tokenCaptured });
+      this.log.warn?.(
+        { err, failure: (err as { failure?: unknown }).failure },
+        "push recovery from the tray failed",
+      );
+      return result;
+    }
   }
 
   private async runSteamRenewal(): Promise<SteamRenewalResult> {
@@ -367,7 +429,7 @@ export class DesktopApp {
   }
 
   private onStatusSnapshot(snap: StatusSnapshot): void {
-    this.tray?.setLevel(snap.overall as TrayLevel);
+    this.showTrayStatus(snap);
     if (this.statusWindow && !this.statusWindow.isDestroyed()) {
       this.statusWindow.webContents.send(IPC_EVENT_STATUS, snap);
     }
@@ -425,34 +487,51 @@ export class DesktopApp {
   private armPairing(): void {
     if (this.pairingArmed) return;
     this.pairingArmed = true;
-    this.applyWizardEvent({ type: "pair.start" });
+    // The caption follows bot-core's push health: a pairing can only arrive
+    // once Conduit is listening to Google's push service.
+    this.applyWizardEvent({
+      type: "pair.start",
+      listening: this.core.getPushHealth().level === "listening",
+    });
 
-    const onPaired = (server: { name: string }): void => {
+    const onPush = (health: PushHealth): void => {
+      this.applyWizardEvent({ type: "pair.push", listening: health.level === "listening" });
+    };
+    const detach = (): void => {
       this.core.off("serverPaired", onPaired);
+      this.core.off("pushHealthChanged", onPush);
       this.pairingArmed = false;
       this.cancelPairingWait = undefined;
+    };
+    const onPaired = (server: { name: string }): void => {
+      detach();
       this.applyWizardEvent({
         type: "pair.received",
         serverName: server.name,
       });
     };
     this.core.on("serverPaired", onPaired);
-    this.cancelPairingWait = () => {
-      this.core.off("serverPaired", onPaired);
-      this.pairingArmed = false;
-      this.cancelPairingWait = undefined;
-    };
+    this.core.on("pushHealthChanged", onPush);
+    this.cancelPairingWait = detach;
 
-    this.core.beginPairing().catch((err) => {
-      this.core.off("serverPaired", onPaired);
-      this.pairingArmed = false;
-      this.cancelPairingWait = undefined;
-      this.applyWizardEvent({
-        type: "pair.error",
-        message: "Pairing failed. Make sure you clicked Pair in-game.",
-      });
-      this.log.warn?.({ err }, "wizard: beginPairing failed");
-    });
+    this.core.beginPairing().then(
+      ({ paired }) => {
+        // A pairing that arrived is shown by serverPaired, once bot-core has
+        // saved the server.
+        if (paired || !this.pairingArmed) return;
+        detach();
+        this.applyWizardEvent({ type: "pair.timeout" });
+        this.log.info?.({}, "wizard: no pairing request arrived in time");
+      },
+      (err) => {
+        if (!this.pairingArmed) return;
+        detach();
+        // No stored credentials, or credentials the push service cannot use:
+        // the Steam step registers new ones.
+        this.applyWizardEvent({ type: "pair.rejected" });
+        this.log.warn?.({ err }, "wizard: beginPairing failed; back to the Steam step");
+      },
+    );
   }
 
   /** The bot token from the wizard's bot step (or, when re-running it, the stored one). */
@@ -876,6 +955,7 @@ export class DesktopApp {
     const servers = this.core.listServers();
     const entityCount = servers.reduce((n, s) => n + this.core.listEntities(s.id).length, 0);
     const persistentIds = await this.store.getPersistentIds();
+    this.pushMemory.observe(this.fcm.pushStatus);
     return assembleDiagnostics({
       appVersion: app.getVersion(),
       platform: {
@@ -893,6 +973,7 @@ export class DesktopApp {
         hasDiscordToken: Boolean(creds?.discordBotToken),
       },
       steamTokenExpiresAt: creds?.steamTokenExpiresAt,
+      push: this.pushMemory.diagnostics(this.core.getPushHealth()),
       recentLogLines: this.logRing.lines(),
       generatedAt: Date.now(),
     });

@@ -191,6 +191,65 @@ export function steamFailureEvent(failure: SteamSignInFailure): WizardEvent {
   return { type: "steam.error", message, offerDiagnostics };
 }
 
+/** Matches on `err.name`, as the adapters do, so a copy of the error class still matches. */
+function errorName(err: unknown): string | undefined {
+  return err instanceof Error ? err.name : undefined;
+}
+
+/**
+ * The status window's line after re-registering rejected push notifications
+ * ("Try again now", or "Sign in with Steam again" while push is rejected):
+ * success, or what to do about the failure. `err` is what bot-core's
+ * `recoverPush` threw: a `PushRecoveryError` (its `failure` says why), the
+ * Steam window's own failure (unchanged), or a `StateError` when push is no
+ * longer rejected. `progress.tokenCaptured`: the Steam window handed back a
+ * token (a failure after it is the registration's).
+ */
+export function pushRecoveryResult(
+  err: unknown,
+  progress: { tokenCaptured: boolean } = { tokenCaptured: false },
+): SteamRenewalResult {
+  if (err === undefined) {
+    return {
+      ok: true,
+      message:
+        "Push notifications are back: Conduit registered with Google again. Pair again any server you tried to pair meanwhile.",
+    };
+  }
+  switch (errorName(err)) {
+    case "PushRecoveryError":
+      switch ((err as { failure?: unknown }).failure) {
+        case "steam":
+          return {
+            ok: false,
+            message:
+              "Facepunch didn't accept the Steam sign-in, so push notifications are still off. Click Sign in with Steam again to retry.",
+          };
+        case "wrongAccount":
+          return { ok: false, message: steamFailureCopy({ kind: "wrong-account" }).message };
+        case "ourBug":
+          return {
+            ok: false,
+            message:
+              "Google rejected Conduit's new push registration too. Check for a Conduit update, and click Copy diagnostics to include it when you report this.",
+          };
+        default:
+          return {
+            ok: false,
+            message:
+              "Google or Facepunch didn't take a new push registration right now. Conduit tries again daily; try again later, and check for a Conduit update.",
+          };
+      }
+    case "StateError":
+      return {
+        ok: false,
+        message: "Push notifications don't need fixing any more, so nothing was changed.",
+      };
+    default:
+      return steamRenewalResult(classifySteamConnectError(err, progress));
+  }
+}
+
 /**
  * The status window's line after "Sign in with Steam again" (outside the
  * wizard): success, or the failure's copy. Cancelling is not an error.

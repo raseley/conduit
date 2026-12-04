@@ -74,7 +74,13 @@ export const IPC_RESET_CONFIG = "invoke:app:resetConfig";
 export const IPC_STATUS_GET = "invoke:status:get";
 /** Assemble + return a redacted diagnostics bundle ("Copy diagnostics"). */
 export const IPC_STATUS_COPY_DIAGNOSTICS = "invoke:status:copyDiagnostics";
-/** Sign in with Steam again (renew the companion auth token) from the tray. */
+/**
+ * The status window's sign-in box: sign in with Steam again (renew the
+ * companion auth token), or, while Google rejects the push registration,
+ * re-register it ("Try again now", or the same Steam button when the fix is a
+ * sign-in). The main process picks which from bot-core's push health; one run
+ * at a time, shared with the tray menu.
+ */
 export const IPC_STATUS_RENEW_STEAM = "invoke:status:renewSteam";
 
 // ── Main → renderer pushes ──────────────────────────────────────────────────
@@ -111,8 +117,10 @@ export interface StatusRow {
   id: string;
   /** Maps to a `status-*` token dot. */
   level: "online" | "idle" | "down";
-  /** Primary label, e.g. the server name or "Push listener (FCM)". */
+  /** Primary label, e.g. the server name or "Push notifications (pairing & death notices)". */
   label: string;
+  /** A shorter name for the overall caption ("Push notifications"); `label` when absent. */
+  shortLabel?: string;
   /** Muted caption, e.g. "connected · 14:21" or "reconnecting…". */
   caption: string;
 }
@@ -121,11 +129,22 @@ export interface StatusRow {
 export interface StatusSnapshot {
   /** Worst-of all rows; drives the tray icon color + the header chip. */
   overall: "online" | "idle" | "down";
+  /**
+   * The header caption and the tray tooltip: the worst row by name, e.g.
+   * "Push notifications: can't reach Google", or "all systems go".
+   */
+  overallCaption: string;
   rows: StatusRow[];
   /** e.g. "Steam token renews in 9 days" (text-muted caption). */
   tokenCaption: string;
   /** The operator must sign in with Steam again: show the "Sign in again" button. */
   steamSignInNeeded?: boolean;
+  /**
+   * Google rejects the push registration and someone must act: `steam` shows
+   * the "Sign in with Steam again" button (the fix is a sign-in), `retry` a
+   * "Try again now" button. Both re-register push through the same IPC call.
+   */
+  pushAction?: "steam" | "retry";
 }
 
 /** Outcome of {@link ConduitBridge.renewSteamSignIn}. Never carries a token or URL. */
@@ -173,7 +192,10 @@ export interface ConduitBridge {
   // status
   getStatus(): Promise<StatusSnapshot>;
   copyDiagnostics(): Promise<string>;
-  /** Sign in with Steam again (opens the Steam window). */
+  /**
+   * Sign in with Steam again (opens the Steam window), or re-register rejected
+   * push notifications (see {@link IPC_STATUS_RENEW_STEAM}).
+   */
   renewSteamSignIn(): Promise<SteamRenewalResult>;
   onStatus(cb: (snapshot: StatusSnapshot) => void): () => void;
 }
