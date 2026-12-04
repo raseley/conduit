@@ -1658,7 +1658,7 @@ describe("tray rows and captions", () => {
     [
       { level: "rejected", since: 1, needsAction: { cause: "google" } },
       "down",
-      "rejected by Google · try again now",
+      "rejected by Google · retrying daily, or retry now",
     ],
     [{ level: "stopped" }, "down", "stopped"],
   ])("push %j is %s, %s", (health, level, caption) => {

@@ -352,6 +352,7 @@ function initStatus() {
   const renewBox = document.getElementById("steam-renewal");
   const renewBtn = document.getElementById("renew-steam");
   const renewResult = document.getElementById("renew-steam-result");
+  const pushImpact = document.getElementById("push-impact");
 
   function render(snap) {
     overallDot.className = `dot ${snap.overall}`;
@@ -359,9 +360,9 @@ function initStatus() {
     overallCap.textContent = snap.overallCaption ?? "";
     tokenCap.textContent = snap.tokenCaption ?? "";
     // The button shows only while a renewal is needed, or while Google rejects
-    // the push registration (then it re-registers: "Try again now", or the
+    // the push registration (then it re-registers: "Retry push notifications now", or the
     // Steam sign-in when that is the fix). A Steam sign-in that is needed as
-    // well comes first: the game servers need it, and "Try again now" stays in
+    // well comes first: the game servers need it, and "Retry push notifications now" stays in
     // the tray menu. Fixing it from the tray menu clears the need too, and must
     // take the button away. The outcome line of a run started here stays up
     // after the button has gone.
@@ -369,10 +370,13 @@ function initStatus() {
     if (!renewBtn.disabled) {
       renewBtn.textContent =
         snap.pushAction === "retry" && !snap.steamSignInNeeded
-          ? "Try again now"
+          ? "Retry push notifications now"
           : "Sign in with Steam again";
     }
     renewBtn.classList.toggle("hidden", !needed);
+    // While push is rejected, say plainly what is and isn't affected, so nobody
+    // takes the red row for raid alarms being down.
+    pushImpact.classList.toggle("hidden", !snap.pushAction);
     renewBox.classList.toggle("hidden", !needed && renewResult.textContent === "");
 
     rowsEl.innerHTML = "";
@@ -403,7 +407,7 @@ function initStatus() {
   // one-line outcome.
   renewBtn.addEventListener("click", async () => {
     renewBtn.disabled = true;
-    const retry = renewBtn.textContent === "Try again now";
+    const retry = renewBtn.textContent === "Retry push notifications now";
     renewResult.textContent = retry
       ? "Registering with Google again…"
       : "Waiting for Steam sign-in…";

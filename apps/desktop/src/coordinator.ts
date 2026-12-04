@@ -132,7 +132,7 @@ export function pushStatusRow(health: PushHealth): StatusRow {
         "down",
         health.needsAction?.cause === "steam"
           ? "rejected by Google · sign in with Steam again"
-          : "rejected by Google · try again now",
+          : "rejected by Google · retrying daily, or retry now",
       );
     case "stopped":
       return row("down", "stopped");
@@ -749,7 +749,7 @@ export class Coordinator {
   }
 
   /**
-   * Re-register rejected push credentials now (the tray's "Try again now", or
+   * Re-register rejected push credentials now (the tray's "Retry push notifications now", or
    * "Sign in with Steam again" while push is rejected): bot-core's
    * `recoverPush`, with `opts.onSteamLogin` opening the Steam window when
    * Facepunch refuses the stored token. Throws whatever bot-core threw.

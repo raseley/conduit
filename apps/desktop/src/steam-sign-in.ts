@@ -200,8 +200,8 @@ function errorName(err: unknown): string | undefined {
 
 /**
  * What a click in the Steam sign-in slot runs (the tray's "Sign in with Steam
- * again…" and "Try again now", and the status window's button):
- * - `recoverPush`: re-register rejected push notifications. "Try again now"
+ * again…" and "Retry push notifications now", and the status window's button):
+ * - `recoverPush`: re-register rejected push notifications. "Retry push notifications now"
  *   always; "Sign in with Steam again" while push is rejected for want of a
  *   Steam sign-in, since the recovery signs in itself and saves the new token
  *   with the new device (a renewal would keep the rejected device).
@@ -222,7 +222,7 @@ export function steamSlotRun(
 
 /**
  * The status window's line after re-registering rejected push notifications
- * ("Try again now", or "Sign in with Steam again" while push is rejected):
+ * ("Retry push notifications now", or "Sign in with Steam again" while push is rejected):
  * success, or what to do about the failure. `err` is what bot-core's
  * `recoverPush` threw: a `PushRecoveryError` (its `failure` says why), the
  * Steam window's own failure (unchanged), a `PushRecoveryStoppedError` when a

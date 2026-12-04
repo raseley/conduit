@@ -243,7 +243,7 @@ function pushFix(cause: PushFixCause): string {
     case "ourBug":
       // A new device rejected too (our bug) has the same remedy as Google
       // refusing one: the daily retry, the tray's button, and an update.
-      return "Conduit tries again daily; choose **Try again now** from its tray, and check for a Conduit update";
+      return `Conduit tries again daily; right-click its tray icon and choose **Retry push notifications now**, and check for a Conduit update`;
   }
 }
 
@@ -254,8 +254,8 @@ function pushFix(cause: PushFixCause): string {
  */
 export function auditPushRejected(args: { time: Date; cause: PushFixCause }): string {
   return (
-    `${formatTimestamp(args.time)} 🔑 Google no longer accepts Conduit's push registration, so new pairings and death notices can't arrive. ` +
-    `Switches and paired alarms keep working. On the PC running Conduit, ${pushFix(args.cause)}.`
+    `${formatTimestamp(args.time)} 🔑 Push notifications stopped: Google no longer accepts Conduit, so new pairings and death notices can't arrive. ` +
+    `Switches and alarms still work. On the PC running Conduit, ${pushFix(args.cause)}.`
   );
 }
 
@@ -264,7 +264,7 @@ export function auditPushRejected(args: { time: Date; cause: PushFixCause }): st
  * posted (the two fold into one): the same sign-in fixes both.
  */
 export const PUSH_REJECTED_FOLD =
-  "Google no longer accepts Conduit's push registration either, so new pairings and death notices can't arrive until then; the same sign-in fixes it.";
+  "Push notifications stopped too: Google no longer accepts Conduit, so new pairings and death notices can't arrive until then; switches and alarms still work, and the same sign-in fixes it.";
 
 /**
  * A rejected push notice folded into a Steam sign-in notice that could not be
@@ -273,8 +273,8 @@ export const PUSH_REJECTED_FOLD =
  */
 export function auditPushRejectedFolded(args: { time: Date }): string {
   return (
-    `${formatTimestamp(args.time)} 🔑 Google no longer accepts Conduit's push registration either, so new pairings and death notices can't arrive. ` +
-    "Switches and paired alarms keep working. The Steam sign-in asked for above fixes both."
+    `${formatTimestamp(args.time)} 🔑 Push notifications stopped too: Google no longer accepts Conduit, so new pairings and death notices can't arrive. ` +
+    "Switches and alarms still work. The Steam sign-in asked for above fixes both."
   );
 }
 
@@ -290,7 +290,7 @@ export function auditPushRecovered(args: {
 }): string {
   const ts = formatTimestamp(args.time);
   if (!args.reregistered) {
-    return `${ts} 🟢 Push notifications back: Google accepts Conduit's push registration again.`;
+    return `${ts} 🟢 Push notifications back: Google accepts Conduit again.`;
   }
   return (
     `${ts} 🟢 Push notifications back: Conduit re-registered with Google. ` +

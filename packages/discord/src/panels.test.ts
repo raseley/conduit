@@ -676,15 +676,18 @@ describe("the Server message's push line", () => {
     );
   });
 
-  it("says who must act when Google rejects the registration", () => {
-    expect(
-      pushPanelLine(
-        { level: "rejected", since: SINCE, needsAction: { cause: "google" } },
-        "connected",
-      ),
-    ).toBe(
-      "-# ⚠️ Push notifications stopped: rejected by Google <t:1700000000:R> · new pairings and death notices won't arrive until an admin fixes it on the PC running Conduit",
-    );
+  it("says who must act when Google rejects the registration, and that switches and alarms still work", () => {
+    const stopped =
+      "-# ⚠️ Push notifications stopped: rejected by Google <t:1700000000:R> · new pairings and death notices won't arrive until an admin fixes it on the PC running Conduit";
+    const health: PushHealth = {
+      level: "rejected",
+      since: SINCE,
+      needsAction: { cause: "google" },
+    };
+    expect(pushPanelLine(health, "connected")).toBe(`${stopped} · switches and alarms still work`);
+    // Not claimed while the server itself is down.
+    expect(pushPanelLine(health, "reconnecting")).toBe(stopped);
+    expect(pushPanelLine(health, "offline")).toBe(stopped);
   });
 
   it.each<PushHealth>([
@@ -720,7 +723,9 @@ describe("pushStatusText", () => {
     const rejected = (cause: "steam" | "google" | "ourBug"): string =>
       pushStatusText({ level: "rejected", since: 1, needsAction: { cause } });
     expect(rejected("steam")).toMatch(/^rejected by Google · sign in with Steam again/);
-    expect(rejected("google")).toMatch(/^rejected by Google · choose Try again now/);
+    expect(rejected("google")).toMatch(
+      /^rejected by Google · retrying daily, or choose Retry push notifications now/,
+    );
     expect(rejected("ourBug")).toBe(rejected("google"));
   });
 });

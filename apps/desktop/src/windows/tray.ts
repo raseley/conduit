@@ -50,7 +50,7 @@ export function buildTrayIcon(level: TrayLevel): NativeImage {
 export class ConduitTray {
   private tray?: Tray;
   private level: TrayLevel = "down";
-  /** Whether the menu offers "Try again now" (push rejected, fixed by re-registering). */
+  /** Whether the menu offers "Retry push notifications now" (push rejected, fixed by re-registering). */
   private offerRetry = false;
 
   constructor(
@@ -58,7 +58,7 @@ export class ConduitTray {
     private readonly onQuit: () => void,
     /**
      * "Sign in with Steam again…" (`signIn`), to renew an expiring or expired
-     * token, or "Try again now" (`retry`), to re-register rejected push
+     * token, or "Retry push notifications now" (`retry`), to re-register rejected push
      * notifications; main decides what each runs (`steamSlotRun`).
      */
     private readonly onSignInAgain: (action: SteamSlotAction) => void,
@@ -93,7 +93,7 @@ export class ConduitTray {
       { label: "Status…", click: () => this.onShowStatus() },
       { label: "Sign in with Steam again…", click: () => this.onSignInAgain("signIn") },
       {
-        label: "Try again now",
+        label: "Retry push notifications now",
         visible: this.offerRetry,
         click: () => this.onSignInAgain("retry"),
       },

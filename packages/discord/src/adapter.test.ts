@@ -4782,11 +4782,11 @@ describe("adapter: push notifications", () => {
       ["steam", "right-click its tray icon and choose **Sign in with Steam again…**"],
       [
         "google",
-        "Conduit tries again daily; choose **Try again now** from its tray, and check for a Conduit update",
+        "Conduit tries again daily; right-click its tray icon and choose **Retry push notifications now**, and check for a Conduit update",
       ],
       [
         "ourBug",
-        "Conduit tries again daily; choose **Try again now** from its tray, and check for a Conduit update",
+        "Conduit tries again daily; right-click its tray icon and choose **Retry push notifications now**, and check for a Conduit update",
       ],
     ] as const)(
       "a rejected notice (%s) notifies, pinging the admin roles, with its fix",
@@ -4796,7 +4796,7 @@ describe("adapter: push notifications", () => {
         await h.settle();
 
         expect(h.chan.lines()).toEqual([
-          `<@&ADMIN> [14:03:05] 🔑 Google no longer accepts Conduit's push registration, so new pairings and death notices can't arrive. Switches and paired alarms keep working. On the PC running Conduit, ${fix}.`,
+          `<@&ADMIN> [14:03:05] 🔑 Push notifications stopped: Google no longer accepts Conduit, so new pairings and death notices can't arrive. Switches and alarms still work. On the PC running Conduit, ${fix}.`,
         ]);
         const [payload] = linePayloads(h);
         expect(payload?.flags).toBeUndefined();
@@ -4837,7 +4837,7 @@ describe("adapter: push notifications", () => {
       const edit = h.chan.editsTo(steam!.id).at(-1) ?? "";
       expect(edit).toContain("Facepunch no longer accepts Conduit's Steam sign-in");
       expect(edit).toContain(
-        "Google no longer accepts Conduit's push registration either, so new pairings and death notices can't arrive until then; the same sign-in fixes it.",
+        "Push notifications stopped too: Google no longer accepts Conduit, so new pairings and death notices can't arrive until then; switches and alarms still work, and the same sign-in fixes it.",
       );
       expect(h.core.pushNoticesRecorded.map((r) => r.channelId)).toEqual(["log-chan"]);
     });
@@ -4853,7 +4853,7 @@ describe("adapter: push notifications", () => {
       await h.settle();
 
       expect(h.chan.lines()).toEqual([
-        "<@&ADMIN> [14:03:05] 🔑 Google no longer accepts Conduit's push registration, so new pairings and death notices can't arrive. Switches and paired alarms keep working. On the PC running Conduit, right-click its tray icon and choose **Sign in with Steam again…**.",
+        "<@&ADMIN> [14:03:05] 🔑 Push notifications stopped: Google no longer accepts Conduit, so new pairings and death notices can't arrive. Switches and alarms still work. On the PC running Conduit, right-click its tray icon and choose **Sign in with Steam again…**.",
       ]);
       const [payload] = linePayloads(h);
       expect(payload?.flags).toBeUndefined();
@@ -4877,7 +4877,7 @@ describe("adapter: push notifications", () => {
       await h.settle();
 
       expect(h.chan.lines().at(-1)).toBe(
-        "[14:03:05] 🔑 Google no longer accepts Conduit's push registration either, so new pairings and death notices can't arrive. Switches and paired alarms keep working. The Steam sign-in asked for above fixes both.",
+        "[14:03:05] 🔑 Push notifications stopped too: Google no longer accepts Conduit, so new pairings and death notices can't arrive. Switches and alarms still work. The Steam sign-in asked for above fixes both.",
       );
       expect(linePayloads(h).at(-1)?.flags).toBe(MessageFlags.SuppressNotifications);
       expect(h.core.pushNoticesRecorded).toHaveLength(1);
@@ -4904,7 +4904,7 @@ describe("adapter: push notifications", () => {
       h.core.setDuePushNotice({ kind: "recovered", rejectedSince: SINCE, reregistered: false });
       await h.settle();
       expect(h.chan.lines()).toEqual([
-        "[14:03:05] 🟢 Push notifications back: Google accepts Conduit's push registration again.",
+        "[14:03:05] 🟢 Push notifications back: Google accepts Conduit again.",
       ]);
     });
 

@@ -313,7 +313,7 @@ export class DesktopApp {
    * reconnects. One run at a time, whether started from the tray or the status
    * window.
    *
-   * "Try again now" re-registers rejected push notifications instead
+   * "Retry push notifications now" re-registers rejected push notifications instead
    * ({@link runPushRecovery}), through the same slot; so does the Steam button
    * while push is rejected for want of a sign-in, since a renewal keeps the
    * rejected device and the recovery opens the Steam window itself, saving the

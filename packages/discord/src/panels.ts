@@ -893,7 +893,7 @@ export function pushStatusText(health: PushHealth): string {
     case "rejected":
       return health.needsAction?.cause === "steam"
         ? "rejected by Google · sign in with Steam again on the PC running Conduit"
-        : "rejected by Google · choose Try again now in Conduit's tray on the PC running it";
+        : "rejected by Google · retrying daily, or choose Retry push notifications now in Conduit's tray on the PC running it";
     case "stopped":
       return "stopped";
   }
@@ -918,7 +918,10 @@ export function pushPanelLine(
     return status === "connected" ? `${lost} · switches and alarms are unaffected` : lost;
   }
   if (level === "rejected") {
-    return `-# ⚠️ Push notifications stopped: rejected by Google ${relativeTime(since)} · new pairings and death notices won't arrive until an admin fixes it on the PC running Conduit`;
+    const stopped = `-# ⚠️ Push notifications stopped: rejected by Google ${relativeTime(since)} · new pairings and death notices won't arrive until an admin fixes it on the PC running Conduit`;
+    // Said only while the server is connected, as for the "lost" line: that is
+    // when switches and alarms really do still work.
+    return status === "connected" ? `${stopped} · switches and alarms still work` : stopped;
   }
   return undefined;
 }

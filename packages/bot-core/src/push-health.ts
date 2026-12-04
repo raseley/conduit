@@ -40,7 +40,7 @@ export type PushHealthLevel =
  * - `steam`: sign in with Steam again (Facepunch needs a working Steam token to
  *   register a new device).
  * - `google`: Google refused a new registration, or Facepunch could not be
- *   reached for it; Conduit tries again daily, and "Try again now" runs it.
+ *   reached for it; Conduit tries again daily, and "Retry push notifications now" runs it.
  * - `ourBug`: the new device was rejected too, which points at Conduit (or a
  *   change in Google's protocol); the same remedy as `google`.
  */

@@ -100,7 +100,7 @@ describe("steamSlotRun (what the Steam sign-in slot's buttons run)", () => {
   const rejected = (cause: "steam" | "google" | "ourBug") =>
     ({ level: "rejected", since: 1, needsAction: { cause } }) as const;
 
-  it("Try again now always re-registers push", () => {
+  it("Retry push notifications now always re-registers push", () => {
     expect(steamSlotRun("retry", rejected("google"))).toBe("recoverPush");
     expect(steamSlotRun("retry", { level: "listening" })).toBe("recoverPush");
   });
