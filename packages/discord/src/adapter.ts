@@ -4411,8 +4411,9 @@ export class DiscordAdapter {
     status: ServerConnectionStatus;
     previous: ServerConnectionStatus;
     connectingSince?: number;
+    connectingAfterPairing?: boolean;
   }): Promise<void> {
-    const { serverId, status, previous, connectingSince } = change;
+    const { serverId, status, previous, connectingSince, connectingAfterPairing } = change;
     const server = this.core.listServers().find((s) => s.id === serverId);
     const line =
       status === "offline"
@@ -4431,7 +4432,10 @@ export class DiscordAdapter {
           name: server?.name ?? serverId,
           status: line,
           ...(line === "offline" && connectingSince !== undefined
-            ? { connectingSince: new Date(connectingSince) }
+            ? {
+                connectingSince: new Date(connectingSince),
+                ...(connectingAfterPairing ? { afterPairing: true } : {}),
+              }
             : {}),
         }),
       );
@@ -4525,9 +4529,12 @@ export class DiscordAdapter {
    *   `offline` went), in the style of a server's 🔴/🟢 lines.
    * - `rejected`: notifying, pinging the admin roles, in the logging channel or
    *   the control channel when there is none, as the Steam sign-in notice is.
-   *   When that notice already asked for the same sign-in, the two fold into
-   *   one: its message gains a sentence, or, when this session did not post it,
-   *   a silent line follows it.
+   *   When that notice already asked for the same sign-in and this session
+   *   posted it, the two fold into one: its message gains a sentence (or a
+   *   silent line follows it when the edit fails). bot-core knows only that
+   *   the Steam notice was sent out, not that it reached Discord (the gateway
+   *   may have been down, or the post failed), so one this session did not
+   *   post gets the full, notifying notice.
    * - `recovered`: a silent line where the `rejected` went.
    */
   private async postPushNotice(notice: PushNotice): Promise<string | undefined> {
@@ -4547,7 +4554,9 @@ export class DiscordAdapter {
         posted = Boolean(await this.sendText(channelId, auditPushBack({ time, ...notice })));
         return posted ? channelId : undefined;
       case "rejected": {
-        if (notice.steamNoticeSent) return this.foldPushRejected(time);
+        if (notice.steamNoticeSent && this.steamNotice) {
+          return this.foldPushRejected(this.steamNotice, time);
+        }
         channelId = config.loggingChannelId ?? config.controlChannelId;
         if (!channelId) break;
         const roles = [...new Set(config.roleCapabilities.admin)];
@@ -4571,37 +4580,34 @@ export class DiscordAdapter {
   }
 
   /**
-   * A rejected push notice whose fix is the Steam sign-in already asked for:
-   * add a sentence to that notice (an edit pings nobody again), or, when this
-   * session did not post it (a restart since) or the edit fails, post a silent
-   * line after it. Returns the channel, or `undefined` when nothing was posted.
+   * A rejected push notice whose fix is the Steam sign-in this session's
+   * notice (`steam`) already asked for: add a sentence to that notice (an edit
+   * pings nobody again), or, when the edit fails, post a silent line after it.
+   * Returns the channel, or `undefined` when nothing was posted.
    */
-  private async foldPushRejected(time: Date): Promise<string | undefined> {
-    const steam = this.steamNotice;
-    if (steam) {
-      const channel = await this.fetchTextChannel(steam.channelId);
-      try {
-        if (channel) {
-          const message = await channel.messages.fetch(steam.messageId);
-          const content = `${steam.content} ${PUSH_REJECTED_FOLD}`;
-          const roles = [...new Set(this.core.getConfig().roleCapabilities.admin)];
-          await message.edit({ content, allowedMentions: { parse: [], roles } });
-          this.steamNotice = { ...steam, content };
-          this.log.info(
-            { channelId: steam.channelId },
-            "push rejected notice folded into the steam notice",
-          );
-          return steam.channelId;
-        }
-      } catch (err) {
-        this.log.warn({ err, channelId: steam.channelId }, "folding into the steam notice failed");
+  private async foldPushRejected(
+    steam: { channelId: string; messageId: string; content: string },
+    time: Date,
+  ): Promise<string | undefined> {
+    const channel = await this.fetchTextChannel(steam.channelId);
+    try {
+      if (channel) {
+        const message = await channel.messages.fetch(steam.messageId);
+        const content = `${steam.content} ${PUSH_REJECTED_FOLD}`;
+        const roles = [...new Set(this.core.getConfig().roleCapabilities.admin)];
+        await message.edit({ content, allowedMentions: { parse: [], roles } });
+        this.steamNotice = { ...steam, content };
+        this.log.info(
+          { channelId: steam.channelId },
+          "push rejected notice folded into the steam notice",
+        );
+        return steam.channelId;
       }
+    } catch (err) {
+      this.log.warn({ err, channelId: steam.channelId }, "folding into the steam notice failed");
     }
-    const config = this.core.getConfig();
-    const channelId = steam?.channelId ?? config.loggingChannelId ?? config.controlChannelId;
-    if (!channelId) return undefined;
-    const sent = await this.sendText(channelId, auditPushRejectedFolded({ time }));
-    return sent ? channelId : undefined;
+    const sent = await this.sendText(steam.channelId, auditPushRejectedFolded({ time }));
+    return sent ? steam.channelId : undefined;
   }
 
   // Alarm + death are audit-log events: they post a plain line to the logging

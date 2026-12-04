@@ -19,6 +19,7 @@ import { Tray, Menu, nativeImage, type NativeImage } from "electron";
 
 import { rasterizeMark, statusVariant, toBgra, type MarkLevel } from "../conduit-mark.js";
 import { APP_NAME } from "../constants.js";
+import type { SteamSlotAction } from "../ipc-contract.js";
 
 /** The three status levels. */
 export type TrayLevel = MarkLevel;
@@ -56,10 +57,11 @@ export class ConduitTray {
     private readonly onShowStatus: () => void,
     private readonly onQuit: () => void,
     /**
-     * Re-run the Steam sign-in, to renew an expiring or expired token; while
-     * push is rejected, re-register it ("Try again now" runs the same).
+     * "Sign in with Steam again…" (`signIn`), to renew an expiring or expired
+     * token, or "Try again now" (`retry`), to re-register rejected push
+     * notifications; main decides what each runs (`steamSlotRun`).
      */
-    private readonly onSignInAgain: () => void,
+    private readonly onSignInAgain: (action: SteamSlotAction) => void,
   ) {}
 
   /** Create the tray (call once the app is ready). */
@@ -89,8 +91,12 @@ export class ConduitTray {
     if (!this.tray) return;
     const menu = Menu.buildFromTemplate([
       { label: "Status…", click: () => this.onShowStatus() },
-      { label: "Sign in with Steam again…", click: () => this.onSignInAgain() },
-      { label: "Try again now", visible: this.offerRetry, click: () => this.onSignInAgain() },
+      { label: "Sign in with Steam again…", click: () => this.onSignInAgain("signIn") },
+      {
+        label: "Try again now",
+        visible: this.offerRetry,
+        click: () => this.onSignInAgain("retry"),
+      },
       { type: "separator" },
       { label: `Quit ${APP_NAME}`, click: () => this.onQuit() },
     ]);

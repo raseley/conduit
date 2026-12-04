@@ -31,7 +31,7 @@ import { promises as fs } from "node:fs";
 
 import { app, BrowserWindow, clipboard, dialog, ipcMain, powerMonitor, shell } from "electron";
 
-import { BotCore, type PushHealth } from "@conduit/bot-core";
+import { BotCore } from "@conduit/bot-core";
 import { FACEPUNCH_LOGIN_URL, FcmService } from "@conduit/fcm";
 import { DiscordAdapter } from "@conduit/discord";
 
@@ -72,8 +72,10 @@ import {
   type BeginPairingResult,
   type StatusSnapshot,
   type SteamRenewalResult,
+  type SteamSlotAction,
   type SubmitResult,
 } from "./ipc-contract.js";
+import { PairingWait } from "./pairing-wait.js";
 import {
   INTENT_OFF_MESSAGE,
   discordProbeMessage,
@@ -104,6 +106,7 @@ import {
   refuseWrongSteamAccount,
   steamFailureEvent,
   steamRenewalResult,
+  steamSlotRun,
 } from "./steam-sign-in.js";
 
 /** Wizard copy when a picked server is no longer among the detected choices. */
@@ -141,10 +144,8 @@ export class DesktopApp {
   private botUserId?: string;
   /** The servers last detected on the invite step, with the bot's permissions in each. */
   private detectedGuilds: DiscordGuild[] = [];
-  /** True while a pairing wait is armed (guards against double-arming). */
-  private pairingArmed = false;
-  /** Detaches the in-flight pairing wait (set while armed, cleared on settle). */
-  private cancelPairingWait?: () => void;
+  /** The wizard's pair-step wait, made on first use (bot-core exists by then). */
+  private pairingWait?: PairingWait;
   /** The push connection's last failure, connect time and port, for diagnostics. */
   private readonly pushMemory = new PushStatusMemory();
 
@@ -282,9 +283,9 @@ export class DesktopApp {
       () => {
         void this.shutdown().finally(() => app.quit());
       },
-      () => {
-        void this.renewSteamSignIn().then((result) => {
-          this.log.info?.({ ok: result.ok }, "tray: steam sign-in again finished");
+      (action) => {
+        void this.renewSteamSignIn(action).then((result) => {
+          this.log.info?.({ ok: result.ok, action }, "tray: steam sign-in again finished");
         });
       },
     );
@@ -312,15 +313,16 @@ export class DesktopApp {
    * reconnects. One run at a time, whether started from the tray or the status
    * window.
    *
-   * While Google rejects the push registration, the same slot re-registers it
-   * instead ({@link runPushRecovery}): a renewal keeps the rejected device, and
-   * a recovery that needs a sign-in opens the Steam window itself, saving the
-   * new Steam token with the new device. "Try again now" comes here too.
+   * "Try again now" re-registers rejected push notifications instead
+   * ({@link runPushRecovery}), through the same slot; so does the Steam button
+   * while push is rejected for want of a sign-in, since a renewal keeps the
+   * rejected device and the recovery opens the Steam window itself, saving the
+   * new Steam token with the new device (see `steamSlotRun`).
    */
-  private renewSteamSignIn(): Promise<SteamRenewalResult> {
+  private renewSteamSignIn(action: SteamSlotAction): Promise<SteamRenewalResult> {
     if (!this.steamRenewal) {
       const run =
-        this.core.getPushHealth().level === "rejected"
+        steamSlotRun(action, this.core.getPushHealth()) === "recoverPush"
           ? this.runPushRecovery()
           : this.runSteamRenewal();
       this.steamRenewal = run.finally(() => {
@@ -469,7 +471,7 @@ export class DesktopApp {
 
   /** Forget the wizard's progress, for a fresh run after a reset. */
   private resetWizard(): void {
-    this.cancelPairingWait?.();
+    this.pairingWait?.cancel();
     this.wizardState = initialWizardSnapshot();
     this.pendingDiscordToken = undefined;
     this.botUserId = undefined;
@@ -478,60 +480,17 @@ export class DesktopApp {
   }
 
   /**
-   * Wait for the first server pairing, through bot-core (which arms the push
-   * listener if the runtime has not, and never disarms it here). Called
+   * Wait for the first server pairing (see {@link PairingWait}). Called
    * automatically when the wizard reaches the pair step (and again by the
-   * renderer's retry button after an error). Idempotent while a wait is in
-   * flight, so a stray re-trigger never stacks listeners.
+   * renderer's retry button after an error); a no-op while a wait is in flight.
    */
   private armPairing(): void {
-    if (this.pairingArmed) return;
-    this.pairingArmed = true;
-    // The caption follows bot-core's push health: a pairing can only arrive
-    // once Conduit is listening to Google's push service.
-    this.applyWizardEvent({
-      type: "pair.start",
-      listening: this.core.getPushHealth().level === "listening",
-    });
-
-    const onPush = (health: PushHealth): void => {
-      this.applyWizardEvent({ type: "pair.push", listening: health.level === "listening" });
-    };
-    const detach = (): void => {
-      this.core.off("serverPaired", onPaired);
-      this.core.off("pushHealthChanged", onPush);
-      this.pairingArmed = false;
-      this.cancelPairingWait = undefined;
-    };
-    const onPaired = (server: { name: string }): void => {
-      detach();
-      this.applyWizardEvent({
-        type: "pair.received",
-        serverName: server.name,
-      });
-    };
-    this.core.on("serverPaired", onPaired);
-    this.core.on("pushHealthChanged", onPush);
-    this.cancelPairingWait = detach;
-
-    this.core.beginPairing().then(
-      ({ paired }) => {
-        // A pairing that arrived is shown by serverPaired, once bot-core has
-        // saved the server.
-        if (paired || !this.pairingArmed) return;
-        detach();
-        this.applyWizardEvent({ type: "pair.timeout" });
-        this.log.info?.({}, "wizard: no pairing request arrived in time");
-      },
-      (err) => {
-        if (!this.pairingArmed) return;
-        detach();
-        // No stored credentials, or credentials the push service cannot use:
-        // the Steam step registers new ones.
-        this.applyWizardEvent({ type: "pair.rejected" });
-        this.log.warn?.({ err }, "wizard: beginPairing failed; back to the Steam step");
-      },
+    this.pairingWait ??= new PairingWait(
+      this.core,
+      (event) => this.applyWizardEvent(event),
+      this.log,
     );
+    this.pairingWait.arm();
   }
 
   /** The bot token from the wizard's bot step (or, when re-running it, the stored one). */
@@ -890,8 +849,11 @@ export class DesktopApp {
 
     ipcMain.handle(IPC_STATUS_GET, async (): Promise<StatusSnapshot> => this.buildStatusSnapshot());
 
-    ipcMain.handle(IPC_STATUS_RENEW_STEAM, async (): Promise<SteamRenewalResult> =>
-      this.renewSteamSignIn(),
+    ipcMain.handle(
+      IPC_STATUS_RENEW_STEAM,
+      async (_event, action: unknown): Promise<SteamRenewalResult> =>
+        // From the renderer: anything but "retry" is the Steam button.
+        this.renewSteamSignIn(action === "retry" ? "retry" : "signIn"),
     );
 
     ipcMain.handle(IPC_STATUS_COPY_DIAGNOSTICS, async (): Promise<string> => {

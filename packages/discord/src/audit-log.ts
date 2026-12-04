@@ -160,11 +160,19 @@ export function auditServerStatus(args: {
    * "offline since Conduit started at 09:14".
    */
   connectingSince?: Date;
+  /**
+   * With `connectingSince`: the server was paired during this session, so
+   * that is when it was paired, and the line reads "offline since it was
+   * paired at 14:32" (Conduit started earlier).
+   */
+  afterPairing?: boolean;
 }): string {
   const dot = args.status === "online" ? "🟢" : "🔴";
   const since =
     args.status === "offline" && args.connectingSince
-      ? ` since Conduit started at ${formatClock(args.connectingSince)}`
+      ? args.afterPairing
+        ? ` since it was paired at ${formatClock(args.connectingSince)}`
+        : ` since Conduit started at ${formatClock(args.connectingSince)}`
       : "";
   return `${formatTimestamp(args.time)} ${dot} ${args.name} ${args.status}${since}`;
 }

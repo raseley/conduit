@@ -170,7 +170,7 @@ export interface PushNoticeInput {
  * The notice due now, if any. One notice is open at a time (`posted`): an
  * `offline` is closed by `back`, a `rejected` by `recovered`; a `rejected`
  * supersedes an open `offline` (never both for one episode). A `rejected`
- * notice is posted once per episode and cause, an `offline` once per outage
+ * notice is posted once per episode and remedy, an `offline` once per outage
  * and no sooner than `offlineAllowedAt`.
  */
 export function duePushNotice(input: PushNoticeInput): PushNotice | undefined {
@@ -198,7 +198,15 @@ export function duePushNotice(input: PushNoticeInput): PushNotice | undefined {
   }
   if (health.level === "rejected" && health.needsAction && health.since !== undefined) {
     const { cause } = health.needsAction;
-    if (posted?.kind === "rejected" && posted.since === health.since && posted.cause === cause) {
+    // Posted once per episode: a change of cause within it (Google refusing
+    // today, the new device rejected tomorrow) posts again only when the fix
+    // it asks for changes, so the admins are not pinged twice with the same words.
+    if (
+      posted?.kind === "rejected" &&
+      posted.since === health.since &&
+      posted.cause !== undefined &&
+      sameRemedy(posted.cause, cause)
+    ) {
       return undefined;
     }
     return {
@@ -219,6 +227,19 @@ export function duePushNotice(input: PushNoticeInput): PushNotice | undefined {
     return { kind: "offline", since: health.since, cause: health.level };
   }
   return undefined;
+}
+
+/**
+ * Whether a rejected notice for `posted` already asks for the fix `cause`
+ * needs: a Steam sign-in for `steam`; Conduit's daily retry and "Try again
+ * now" for `google` and `ourBug` alike. A cause of another notice kind never matches.
+ */
+function sameRemedy(
+  posted: NonNullable<PushNoticeRecord["cause"]>,
+  cause: PushActionCause,
+): boolean {
+  if (posted === "unreachable" || posted === "googleErrors") return false;
+  return (posted === "steam") === (cause === "steam");
 }
 
 /** `notice` with the open notice's channel, when it recorded one. */

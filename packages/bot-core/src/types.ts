@@ -282,6 +282,13 @@ export interface PushRecoveryRecord {
    * successful post, through `BotCore.recordPushNoticePosted`.
    */
   noticePosted?: PushNoticeRecord;
+  /**
+   * A recovery registered a new device and its "re-registered" line is not
+   * posted yet: saved with the recovery, so a restart before the line goes out
+   * still says that pairing requests sent since `rejectedSince` were lost.
+   * Cleared once the line is recorded posted.
+   */
+  recoveredPending?: { rejectedSince: number };
 }
 
 /** A push notice that was posted and is still open; see {@link PushRecoveryRecord.noticePosted}. */

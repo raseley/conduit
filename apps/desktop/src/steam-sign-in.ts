@@ -14,7 +14,9 @@
  * Facepunch Login Failed reason such as `cancelled`.
  */
 
-import type { SteamRenewalResult } from "./ipc-contract.js";
+import type { PushHealth } from "@conduit/bot-core";
+
+import type { SteamRenewalResult, SteamSlotAction } from "./ipc-contract.js";
 import type { WizardEvent } from "./wizard-machine.js";
 
 /** How a Steam sign-in attempt failed. */
@@ -197,12 +199,34 @@ function errorName(err: unknown): string | undefined {
 }
 
 /**
+ * What a click in the Steam sign-in slot runs (the tray's "Sign in with Steam
+ * again…" and "Try again now", and the status window's button):
+ * - `recoverPush`: re-register rejected push notifications. "Try again now"
+ *   always; "Sign in with Steam again" while push is rejected for want of a
+ *   Steam sign-in, since the recovery signs in itself and saves the new token
+ *   with the new device (a renewal would keep the rejected device).
+ * - `renewSteam`: sign in with Steam again. While push is rejected for another
+ *   cause (Google refusing), the recovery would fail before it ever opened the
+ *   Steam window, so an expired Steam sign-in could not be renewed and the game
+ *   servers would stay cut off until Google relented.
+ */
+export function steamSlotRun(
+  action: SteamSlotAction,
+  push: PushHealth,
+): "recoverPush" | "renewSteam" {
+  if (action === "retry") return "recoverPush";
+  return push.level === "rejected" && push.needsAction?.cause === "steam"
+    ? "recoverPush"
+    : "renewSteam";
+}
+
+/**
  * The status window's line after re-registering rejected push notifications
  * ("Try again now", or "Sign in with Steam again" while push is rejected):
  * success, or what to do about the failure. `err` is what bot-core's
  * `recoverPush` threw: a `PushRecoveryError` (its `failure` says why), the
- * Steam window's own failure (unchanged), or a `StateError` when push is no
- * longer rejected. `progress.tokenCaptured`: the Steam window handed back a
+ * Steam window's own failure (unchanged), a `PushRecoveryStoppedError` when a
+ * stop or reset cut it short, or a `StateError` when push is no longer rejected. `progress.tokenCaptured`: the Steam window handed back a
  * token (a failure after it is the registration's).
  */
 export function pushRecoveryResult(
@@ -240,6 +264,14 @@ export function pushRecoveryResult(
               "Google or Facepunch didn't take a new push registration right now. Conduit tries again daily; try again later, and check for a Conduit update.",
           };
       }
+    case "PushRecoveryStoppedError":
+      // A stop or reset cut it short; a device it saved is listened on only
+      // once Conduit runs again.
+      return {
+        ok: false,
+        message:
+          "Conduit was stopped or reset before push notifications were fixed. Check the Push notifications row once Conduit is running again.",
+      };
     case "StateError":
       return {
         ok: false,

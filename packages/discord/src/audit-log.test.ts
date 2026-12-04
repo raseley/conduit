@@ -165,6 +165,16 @@ describe("push notice formatting", () => {
         connectingSince: new Date(2026, 5, 16, 9, 14, 59),
       }),
     ).toBe("[14:03:05] 🔴 Rusty offline since Conduit started at 09:14");
+    // Paired during the session: its first connect began at the pairing.
+    expect(
+      auditServerStatus({
+        time: t,
+        name: "Rusty",
+        status: "offline",
+        connectingSince: new Date(2026, 5, 16, 14, 32, 10),
+        afterPairing: true,
+      }),
+    ).toBe("[14:03:05] 🔴 Rusty offline since it was paired at 14:32");
     expect(auditServerStatus({ time: t, name: "Rusty", status: "offline" })).toBe(
       "[14:03:05] 🔴 Rusty offline",
     );

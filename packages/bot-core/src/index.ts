@@ -41,6 +41,7 @@ export {
 export {
   BotCoreError,
   PushRecoveryError,
+  PushRecoveryStoppedError,
   StateError,
   ValidationError,
   type PushRecoveryFailure,

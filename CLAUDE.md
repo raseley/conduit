@@ -145,7 +145,8 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   `offline`. **Start-up counts as a fresh drop**: a server bot-core begins connecting (at
   start-up, or a new pairing) is `reconnecting` with the same grace and `connectingSince`,
   so one that connects in time shows no red and writes no line, and one that does not goes
-  `offline` once ("since Conduit started at 09:14"); there is no start-up "online" line; after the client dropped a silent line it stays `reconnecting` until the new
+  `offline` once ("since Conduit started at 09:14", or for a server paired mid-session,
+  `connectingAfterPairing`, "since it was paired at 14:32"); there is no start-up "online" line; after the client dropped a silent line it stays `reconnecting` until the new
   socket's first frame (an open socket proves nothing then; with no entity to re-request it
   asks the time, so a server that is back has something to answer at once), so a server
   that accepts the socket and never answers goes offline once instead of flapping. On wake
@@ -192,7 +193,8 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   when `androidId`/`securityToken` changed) and restarts the listener on it
   (`pushRecovered`). A failure leaves the stored credentials unchanged and asks for action.
   `recoverPush(opts)` runs the same flow by hand (the tray's "Try again now", or "Sign in
-  with Steam again" while push is rejected), reusing a device a failed run kept; its
+  with Steam again" while the fix is a Steam sign-in), reusing a device a failed run kept
+  in this rejection (dropped when it ends); its
   `onSteamLogin` returns the Steam window's token straight to the registration, after the
   account check. **bot-core is the
   single writer of the stored credentials**: refresh, renewal, the wizard's first
@@ -287,6 +289,10 @@ unit-test without an Electron binary:
   follows bot-core's push health (`pairCaption`: connecting to Google's push service until
   listening); `beginPairing` resolving `{ paired: false }` after 5 minutes offers Try again,
   and a rejection sends the user back to the Steam step.
+- **`pairing-wait.ts`** — `PairingWait`, the pair step's wait on bot-core: one wait at a
+  time, each answering only for itself (one a reset ended changes nothing when it settles
+  later), and a timed-out wait still listens, so a pairing that arrives late moves the
+  wizard on.
 - **`discord-probe.ts`** — the wizard's Discord REST calls (`/applications/@me` checks
   the bot token and yields the Application ID, bot user id and intent flags;
   `/users/@me/guilds` finds the invited server and the bot's permissions there;
@@ -334,9 +340,10 @@ Besides `main.ts`, the modules that import `electron` are deliberately thin glue
 - **`windows/tray.ts`** — the tray icon (the Conduit mark, its ring and bar in the worst
   current status's color on the navy tile, drawn at 16 and 32px by `conduit-mark.ts`), its
   tooltip (the snapshot's overall caption) and its menu (Status…, Sign in with Steam
-  again…, Try again now while push is rejected, Quit). While Google rejects the push
-  registration, "Sign in with Steam again" and "Try again now" run push recovery instead of
-  a renewal, through `main.ts`'s one single-flight slot.
+  again…, Try again now while push is rejected, Quit). "Try again now" runs push recovery,
+  and so does "Sign in with Steam again" while push is rejected for want of a Steam
+  sign-in; otherwise it renews the Steam sign-in (`steamSlotRun` in `steam-sign-in.ts`),
+  all through `main.ts`'s one single-flight slot.
 - **`preload.mts`** — the `contextBridge` exposing the typed `window.conduit` bridge. It must
   stay `.mts` (emitted as `.mjs`): Electron picks ESM vs CJS for a preload by extension
   alone.

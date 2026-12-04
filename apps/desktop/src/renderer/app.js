@@ -360,13 +360,17 @@ function initStatus() {
     tokenCap.textContent = snap.tokenCaption ?? "";
     // The button shows only while a renewal is needed, or while Google rejects
     // the push registration (then it re-registers: "Try again now", or the
-    // Steam sign-in when that is the fix). Fixing it from the tray menu clears
-    // the need too, and must take the button away. The outcome line of a run
-    // started here stays up after the button has gone.
+    // Steam sign-in when that is the fix). A Steam sign-in that is needed as
+    // well comes first: the game servers need it, and "Try again now" stays in
+    // the tray menu. Fixing it from the tray menu clears the need too, and must
+    // take the button away. The outcome line of a run started here stays up
+    // after the button has gone.
     const needed = Boolean(snap.steamSignInNeeded || snap.pushAction);
     if (!renewBtn.disabled) {
       renewBtn.textContent =
-        snap.pushAction === "retry" ? "Try again now" : "Sign in with Steam again";
+        snap.pushAction === "retry" && !snap.steamSignInNeeded
+          ? "Try again now"
+          : "Sign in with Steam again";
     }
     renewBtn.classList.toggle("hidden", !needed);
     renewBox.classList.toggle("hidden", !needed && renewResult.textContent === "");
@@ -399,12 +403,12 @@ function initStatus() {
   // one-line outcome.
   renewBtn.addEventListener("click", async () => {
     renewBtn.disabled = true;
-    renewResult.textContent =
-      renewBtn.textContent === "Try again now"
-        ? "Registering with Google again…"
-        : "Waiting for Steam sign-in…";
+    const retry = renewBtn.textContent === "Try again now";
+    renewResult.textContent = retry
+      ? "Registering with Google again…"
+      : "Waiting for Steam sign-in…";
     try {
-      const result = await api.renewSteamSignIn();
+      const result = await api.renewSteamSignIn(retry ? "retry" : "signIn");
       renewResult.textContent = result.message;
     } finally {
       renewBtn.disabled = false;

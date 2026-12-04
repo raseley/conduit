@@ -4842,7 +4842,7 @@ describe("adapter: push notifications", () => {
       expect(h.core.pushNoticesRecorded.map((r) => r.channelId)).toEqual(["log-chan"]);
     });
 
-    it("after a restart, folds a rejected notice into a silent line that pings nobody", async () => {
+    it("a Steam notice this session did not post (sent while the gateway was down, or before a restart) gets the full, notifying notice", async () => {
       const h = await pushHarness();
       h.core.setDuePushNotice({
         kind: "rejected",
@@ -4853,9 +4853,33 @@ describe("adapter: push notifications", () => {
       await h.settle();
 
       expect(h.chan.lines()).toEqual([
-        "[14:03:05] 🔑 Google no longer accepts Conduit's push registration either, so new pairings and death notices can't arrive. Switches and paired alarms keep working. The Steam sign-in asked for above fixes both.",
+        "<@&ADMIN> [14:03:05] 🔑 Google no longer accepts Conduit's push registration, so new pairings and death notices can't arrive. Switches and paired alarms keep working. On the PC running Conduit, right-click its tray icon and choose **Sign in with Steam again…**.",
       ]);
-      expect(linePayloads(h)[0]?.flags).toBe(MessageFlags.SuppressNotifications);
+      const [payload] = linePayloads(h);
+      expect(payload?.flags).toBeUndefined();
+      expect(payload?.allowedMentions).toEqual({ parse: [], roles: ["ADMIN"] });
+      expect(h.core.pushNoticesRecorded).toHaveLength(1);
+    });
+
+    it("folds into a silent line that pings nobody when the Steam notice cannot be edited", async () => {
+      const h = await pushHarness();
+      h.core.emit("authRenewalNeeded", { reason: "rejected" });
+      await h.settle();
+      const [steam] = h.chan.sent;
+      h.chan.failFetch(steam!.id, discordError(10008, "Unknown Message"));
+
+      h.core.setDuePushNotice({
+        kind: "rejected",
+        since: SINCE,
+        cause: "steam",
+        steamNoticeSent: true,
+      });
+      await h.settle();
+
+      expect(h.chan.lines().at(-1)).toBe(
+        "[14:03:05] 🔑 Google no longer accepts Conduit's push registration either, so new pairings and death notices can't arrive. Switches and paired alarms keep working. The Steam sign-in asked for above fixes both.",
+      );
+      expect(linePayloads(h).at(-1)?.flags).toBe(MessageFlags.SuppressNotifications);
       expect(h.core.pushNoticesRecorded).toHaveLength(1);
     });
 

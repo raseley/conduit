@@ -43,6 +43,7 @@ import {
   PUSH_RECOVERY_WRITE_RETRY_INITIAL_MS,
   PUSH_REJECTIONS_FOR_RECOVERY,
   PushRecoveryError,
+  PushRecoveryStoppedError,
   StateError,
   SERVER_OFFLINE_GRACE_MS,
   SWITCH_AUTO_DELAY_DEFAULT,
@@ -4589,6 +4590,36 @@ describe("BotCore start-up server status", () => {
     });
     expect(h.core.getServerStatus("a")).toEqual({ status: "offline", connectingSince: CLOCK_NOW });
   });
+
+  it("a server paired during the session says its first connect came from the pairing, not the start-up", async () => {
+    const h = setup({ servers: [makeServer("a")] });
+    h.clientFactory.mockImplementation((options: ClientOptions) => {
+      const client = new FakeClient(options);
+      client.connect.mockRejectedValue(new ConnectionError("unreachable"));
+      return client as never;
+    });
+    const events: StatusEvent[] = [];
+    h.core.on("serverStatusChanged", (e) => events.push(e));
+    await h.core.start();
+    await expect(h.core.connectServer("a")).rejects.toThrow("unreachable");
+
+    h.fcm.emit("serverPairing", makePairing({ id: "b", name: "Server b", playerToken: "tok-b" }));
+    await settle();
+    await expect(h.core.connectServer("b")).rejects.toThrow("unreachable");
+    h.timers.fire(SERVER_OFFLINE_GRACE_MS);
+
+    const offline = events.filter((e) => e.status === "offline");
+    expect(offline).toEqual([
+      { serverId: "a", status: "offline", previous: "reconnecting", connectingSince: CLOCK_NOW },
+      {
+        serverId: "b",
+        status: "offline",
+        previous: "reconnecting",
+        connectingSince: CLOCK_NOW,
+        connectingAfterPairing: true,
+      },
+    ]);
+  });
 });
 
 // ── automatic push recovery ──────────────────────────────────────────────────
@@ -4616,8 +4647,10 @@ describe("BotCore push recovery", () => {
     expect(await h.store.getPersistentIds()).toEqual([]);
     expect(h.fcm.startListening).toHaveBeenLastCalledWith(saved?.fcm, []);
     expect(h.recovered).toEqual([{ rejectedSince: CLOCK_NOW }]);
+    // The re-registered line is saved with the recovery, until it is posted.
     expect(h.store.getConfig().pushRecovery).toEqual({
       lastAutoAttemptAt: CLOCK_NOW + PUSH_RECOVERY_DWELL_MS,
+      recoveredPending: { rejectedSince: CLOCK_NOW },
     });
     expect(h.levels()).toEqual(["connecting", "recovering", "connecting"]);
 
@@ -4914,6 +4947,105 @@ describe("BotCore push recovery", () => {
     expect(h.core.getPushHealth()).toEqual({ level: "stopped" });
   });
 
+  it("step 5, a failed write the store kept in memory: the retry still moves the listener to the new device", async () => {
+    const h = await pushCore({ persistentIds: ["old-1"] });
+    const write = h.store.setCredentials.bind(h.store);
+    // As PersistentStateStore does: the bundle lands in memory, then the save fails.
+    vi.spyOn(h.store, "setCredentials").mockImplementationOnce(async (credentials) => {
+      await write(credentials);
+      throw new Error("EPERM: rename");
+    });
+    h.reject();
+    await h.dwellOver();
+    expect(h.recovered).toEqual([]);
+
+    h.advance(PUSH_RECOVERY_WRITE_RETRY_INITIAL_MS);
+    h.timers.fire(PUSH_RECOVERY_WRITE_RETRY_INITIAL_MS);
+    await settle();
+
+    const saved = await h.store.getCredentials();
+    expect(h.fcm.startListening).toHaveBeenLastCalledWith(saved?.fcm, []);
+    expect(await h.store.getPersistentIds()).toEqual([]);
+    expect(h.recovered).toHaveLength(1);
+  });
+
+  it("a dwell slept through starts again at the wake: rejections from before the sleep re-register nothing", async () => {
+    const h = await pushCore();
+    h.reject();
+    h.advance(8 * 60 * 60_000);
+    h.timers.fire(PUSH_RECOVERY_DWELL_MS);
+    await settle();
+
+    expect(h.fcm.prepareDevice).not.toHaveBeenCalled();
+    expect(h.core.getPushHealth().level).toBe("recovering");
+    expect(
+      h.logger.logged("info", "push recovery dwell slept through: restarting it from now"),
+    ).toHaveLength(1);
+
+    // Still rejected a full dwell after the wake: now it re-registers.
+    await h.dwellOver();
+    expect(h.fcm.prepareDevice).toHaveBeenCalledTimes(1);
+  });
+
+  it("resumeFromSleep restarts a pending dwell from the wake", async () => {
+    const h = await pushCore();
+    h.reject();
+    const dwells = () => h.timers.armedDelays.filter((ms) => ms === PUSH_RECOVERY_DWELL_MS).length;
+    const before = dwells();
+
+    h.core.resumeFromSleep({});
+
+    expect(dwells()).toBe(before + 1);
+    expect(
+      [...h.timers.pending.values()].filter((t) => t.ms === PUSH_RECOVERY_DWELL_MS),
+    ).toHaveLength(1);
+  });
+
+  it("a device a failed run left is dropped when the rejection ends: a later rejection prepares and tests a new one", async () => {
+    const h = await pushCore();
+    h.fcm.completeRegistration.mockRejectedValueOnce(new FcmAuthError("401"));
+    h.reject();
+    await h.dwellOver();
+    expect(h.core.getPushHealth().needsAction).toEqual({ cause: "steam" });
+
+    // Google takes the old device back; weeks later it rejects it again.
+    h.login();
+    h.hold();
+    h.advance(14 * PUSH_AUTO_RECOVERY_INTERVAL_MS);
+    h.reject();
+    await h.dwellOver();
+
+    expect(h.fcm.prepareDevice).toHaveBeenCalledTimes(2);
+    expect(h.fcm.testDevice).toHaveBeenCalledTimes(2);
+    expect(h.recovered).toHaveLength(1);
+  });
+
+  it("a stop after the new device is saved rejects the manual run as stopped, not as fixed", async () => {
+    const h = await pushCore({
+      config: makeConfig({ pushRecovery: { lastAutoAttemptAt: CLOCK_NOW - 60_000 } }),
+    });
+    h.reject();
+    await h.dwellOver();
+    expect(h.core.getPushHealth().needsAction).toEqual({ cause: "google" });
+    const gate = deferred();
+    const setConfig = h.store.setConfig.bind(h.store);
+    vi.spyOn(h.store, "setConfig").mockImplementation(async (config) => {
+      if (config.pushRecovery?.recoveredPending) await gate.promise;
+      return setConfig(config);
+    });
+
+    const run = h.core.recoverPush().catch((e: unknown) => e);
+    await settle();
+    await h.core.stop();
+    gate.resolve();
+
+    const err = await run;
+    expect(err).toBeInstanceOf(PushRecoveryStoppedError);
+    expect(err).toBeInstanceOf(StateError);
+    expect((err as Error).name).toBe("PushRecoveryStoppedError");
+    expect(h.recovered).toEqual([]);
+  });
+
   it("clears the handled push ids only when the device identity changes", async () => {
     const h = await pushCore({
       credentials: makeFreshCreds({ gcm: { androidId: "1", securityToken: "2" } }),
@@ -5089,6 +5221,61 @@ describe("BotCore push notices", () => {
     expect(h.core.getDuePushNotice()).toBeUndefined();
   });
 
+  it("a restart before the re-registered line is posted still posts it, saying to pair again", async () => {
+    const h = await pushCore({
+      config: makeConfig({
+        pushRecovery: {
+          noticePosted: { kind: "rejected", since: 1_000, cause: "google", channelId: "log" },
+          recoveredPending: { rejectedSince: 1_000 },
+        },
+      }),
+    });
+    h.login();
+    h.hold();
+
+    const due = h.core.getDuePushNotice();
+    expect(due).toEqual({
+      kind: "recovered",
+      rejectedSince: 1_000,
+      reregistered: true,
+      channelId: "log",
+    });
+    await h.core.recordPushNoticePosted(due!, { channelId: "log" });
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+    expect(h.store.getConfig().pushRecovery).toBeUndefined();
+  });
+
+  it("a rejected notice is posted once per episode: a new cause pings again only when its fix differs", async () => {
+    const h = await pushCore();
+    h.fcm.testDevice.mockRejectedValueOnce(
+      new FcmConnectionError("rejected", { failure: "credentials" }),
+    );
+    h.reject();
+    await h.dwellOver();
+    const ourBug = h.core.getDuePushNotice()!;
+    expect(ourBug).toMatchObject({ kind: "rejected", cause: "ourBug" });
+    await h.core.recordPushNoticePosted(ourBug, { channelId: "log" });
+
+    // The daily retry: Google refuses a new registration. Same remedy, no new notice.
+    h.fcm.prepareDevice.mockRejectedValueOnce(new FcmConnectionError("register3 refused"));
+    h.advance(PUSH_AUTO_RECOVERY_INTERVAL_MS);
+    h.timers.fire(PUSH_AUTO_RECOVERY_INTERVAL_MS);
+    await settle();
+    expect(h.core.getPushHealth().needsAction).toEqual({ cause: "google" });
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+
+    // The next day Facepunch refuses the Steam token: a different fix, a new notice.
+    h.fcm.completeRegistration.mockRejectedValueOnce(new FcmAuthError("401"));
+    h.advance(PUSH_AUTO_RECOVERY_INTERVAL_MS);
+    h.timers.fire(PUSH_AUTO_RECOVERY_INTERVAL_MS);
+    await settle();
+    expect(h.core.getDuePushNotice()).toMatchObject({
+      kind: "rejected",
+      since: CLOCK_NOW,
+      cause: "steam",
+    });
+  });
+
   it("a failure to save a posted notice is logged, never thrown, and the notice stays due", async () => {
     const h = await pushCore();
     h.graceOver();
@@ -5135,6 +5322,24 @@ describe("BotCore pairing result", () => {
     expect(atArm).toBe(baseline + 1);
     h.fcm.emit("serverPairing", makePairing());
     await wait;
+  });
+
+  it("a stop ends a pairing wait at once, rather than let it time out later", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const h = setup({ credentials: makeStoredCreds() });
+    await h.core.start();
+    const baseline = h.fcm.listenerCount("serverPairing");
+    let outcome: { paired: boolean } | undefined;
+    void h.core.beginPairing().then((r) => (outcome = r));
+    await settle();
+    expect(outcome).toBeUndefined();
+
+    await h.core.stop();
+    await settle();
+
+    expect(outcome).toEqual({ paired: false });
+    expect(h.fcm.listenerCount("serverPairing")).toBe(baseline);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("a failed arm detaches its listeners and rejects", async () => {

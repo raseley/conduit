@@ -78,10 +78,17 @@ export const IPC_STATUS_COPY_DIAGNOSTICS = "invoke:status:copyDiagnostics";
  * The status window's sign-in box: sign in with Steam again (renew the
  * companion auth token), or, while Google rejects the push registration,
  * re-register it ("Try again now", or the same Steam button when the fix is a
- * sign-in). The main process picks which from bot-core's push health; one run
- * at a time, shared with the tray menu.
+ * sign-in). Carries the button's {@link SteamSlotAction}; the main process
+ * picks what to run from it and bot-core's push health (`steamSlotRun`). One
+ * run at a time, shared with the tray menu.
  */
 export const IPC_STATUS_RENEW_STEAM = "invoke:status:renewSteam";
+
+/**
+ * Which button of the Steam sign-in slot was used: `signIn` ("Sign in with
+ * Steam again") or `retry` ("Try again now").
+ */
+export type SteamSlotAction = "signIn" | "retry";
 
 // ── Main → renderer pushes ──────────────────────────────────────────────────
 
@@ -142,7 +149,9 @@ export interface StatusSnapshot {
   /**
    * Google rejects the push registration and someone must act: `steam` shows
    * the "Sign in with Steam again" button (the fix is a sign-in), `retry` a
-   * "Try again now" button. Both re-register push through the same IPC call.
+   * "Try again now" button (unless a Steam sign-in is needed as well: then the
+   * Steam button, and "Try again now" stays in the tray menu). Both go through
+   * the same IPC call, with the button's action.
    */
   pushAction?: "steam" | "retry";
 }
@@ -196,7 +205,7 @@ export interface ConduitBridge {
    * Sign in with Steam again (opens the Steam window), or re-register rejected
    * push notifications (see {@link IPC_STATUS_RENEW_STEAM}).
    */
-  renewSteamSignIn(): Promise<SteamRenewalResult>;
+  renewSteamSignIn(action?: SteamSlotAction): Promise<SteamRenewalResult>;
   onStatus(cb: (snapshot: StatusSnapshot) => void): () => void;
 }
 

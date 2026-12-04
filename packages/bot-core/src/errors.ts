@@ -16,6 +16,8 @@
  *                             (empty camera identifier, out-of-range delay).
  * - {@link PushRecoveryError} — re-registering rejected push credentials
  *                             failed; its `failure` says what would fix it.
+ * - {@link PushRecoveryStoppedError} — a stop or reset cut a push recovery
+ *                             short (a `StateError`).
  *
  * All extend {@link BotCoreError} so a single `instanceof` check catches any
  * bot-core-originated failure.
@@ -73,3 +75,11 @@ export class PushRecoveryError extends BotCoreError {
     this.failure = failure;
   }
 }
+
+/**
+ * A push recovery was cut short by a stop or a reset (the listener closed
+ * under it). A `StateError`, with a name of its own so a host can tell it from
+ * "nothing to recover": when it lands after the new device was saved, nothing
+ * listens on that device until Conduit runs again, so push is not fixed yet.
+ */
+export class PushRecoveryStoppedError extends StateError {}

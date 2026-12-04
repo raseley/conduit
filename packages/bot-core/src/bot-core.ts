@@ -39,6 +39,7 @@ import {
 
 import {
   PushRecoveryError,
+  PushRecoveryStoppedError,
   StateError,
   ValidationError,
   type PushRecoveryFailure,
@@ -250,9 +251,16 @@ export interface ServerStatus {
    * For a server that has not connected since bot-core began connecting it
    * (Conduit's start-up, or its pairing): when that began, ms epoch. Start-up
    * counts as a fresh drop: the server is `reconnecting` with the same grace
-   * period, and `offline` after it reads "since Conduit started at …".
+   * period, and `offline` after it reads "since Conduit started at …" (or,
+   * with {@link connectingAfterPairing}, since it was paired).
    */
   connectingSince?: number;
+  /**
+   * With `connectingSince`: the first connect came from the server's pairing
+   * during this session, not from Conduit's start-up, so `connectingSince` is
+   * when it was paired rather than when Conduit started.
+   */
+  connectingAfterPairing?: boolean;
 }
 
 /**
@@ -598,6 +606,8 @@ export class BotCore extends EventEmitter {
   /** State-lock timeout the adapter should honor. */
   readonly stateLockTimeoutMs: number;
   private readonly pairingTimeoutMs: number;
+  /** Ends each {@link beginPairing} wait in flight, `{ paired: false }`, when the listener closes. */
+  private readonly pairingWaits = new Set<() => void>();
 
   /** One managed client per connected server, keyed by server id. */
   private readonly clients = new Map<string, ManagedClient>();
@@ -617,6 +627,11 @@ export class BotCore extends EventEmitter {
   >();
   private readonly offlineGraceMs: number;
   private readonly now: () => number;
+  /**
+   * Servers paired during this session and not yet connected: their first
+   * connect reports {@link ServerStatus.connectingAfterPairing}.
+   */
+  private readonly pairedThisSession = new Set<string>();
 
   private started = false;
 
@@ -668,7 +683,11 @@ export class BotCore extends EventEmitter {
   // Automatic push recovery (D4c): re-register the device when Google rejects it.
 
   private recovery: RecoveryPhase = { phase: "idle" };
-  /** The new device a failed run left in memory, reused by the next run; never persisted. */
+  /**
+   * The new device a failed run left in memory, reused by the next run of the
+   * same rejection; dropped when the rejection ends or the listener closes.
+   * Never persisted.
+   */
   private recoveryCandidate: RecoveryCandidate | undefined;
   /** The run in flight, shared by a manual call meanwhile. */
   private recoveryRun: Promise<void> | undefined;
@@ -687,7 +706,10 @@ export class BotCore extends EventEmitter {
 
   // #conduit-log push notices (see getDuePushNotice).
 
-  /** A recovery's "re-registered" line, due until the adapter records it posted. */
+  /**
+   * A recovery's "re-registered" line, due until the adapter records it posted
+   * (also persisted, as `pushRecovery.recoveredPending`, for a restart before then).
+   */
   private pendingRecovered: { rejectedSince: number } | undefined;
   /** When the last `offline` notice was posted, for the 15-minute limit. */
   private lastOfflineNoticeAt: number | undefined;
@@ -772,6 +794,7 @@ export class BotCore extends EventEmitter {
       if (entry.graceTimer !== undefined) this.timers.clearTimer(entry.graceTimer);
     }
     this.connection.clear();
+    this.pairedThisSession.clear();
     // Every client is told to disconnect, and forgotten, before the first
     // close is waited for (a client stops for good the moment `disconnect()`
     // is called). Closed one after another, a client still waiting its turn
@@ -954,6 +977,9 @@ export class BotCore extends EventEmitter {
     // Disarmed before the connection closes, so nothing reads as armed meanwhile.
     const owned = this.pushListener;
     this.pushListener = undefined;
+    // No pairing can arrive now: a wizard's wait ends here rather than time out
+    // later, in the middle of a wait begun after a reset.
+    for (const end of [...this.pairingWaits]) end();
     this.endPushTracking();
     try {
       await this.fcm.stopListening();
@@ -1217,8 +1243,11 @@ export class BotCore extends EventEmitter {
    *
    * Resolves once the new device is saved and the listener restarted on it
    * (`pushRecovered`). Rejects with a {@link PushRecoveryError} whose `failure`
-   * says what would fix it, with whatever `onSteamLogin` threw (unchanged), or
-   * with a `StateError` when the listener is not running or not rejected.
+   * says what would fix it, with whatever `onSteamLogin` threw (unchanged),
+   * with a `PushRecoveryStoppedError` when a stop or reset cut it short (even
+   * after the new device was saved: nothing listens on it until Conduit runs
+   * again), or with a `StateError` when the listener is not running or not
+   * rejected.
    */
   recoverPush(opts: PushRecoveryOptions = {}): Promise<void> {
     if (this.recoveryRun) {
@@ -1275,12 +1304,29 @@ export class BotCore extends EventEmitter {
       { rejections: status.consecutiveRejections, dwellMs: PUSH_RECOVERY_DWELL_MS },
       "push credentials rejected by Google; re-registering if still rejected after the dwell",
     );
-    // The dwell: a new device only if Google still rejects this one after ten
-    // minutes with no successful login. A swap cannot be undone and loses the
-    // pushes Google still holds for the old device, so a short fault at Google
-    // must not cost them.
+    this.armRecoveryDwell();
+  }
+
+  /**
+   * (Re)start the dwell from now: a new device only if Google still rejects
+   * this one after ten minutes with no successful login. A swap cannot be
+   * undone and loses the pushes Google still holds for the old device, so a
+   * short fault at Google must not cost them. A sleep is not part of the
+   * dwell: one slept through starts again at the wake (as the graces do), since
+   * the rejections it counted are from before the sleep and the listener has
+   * not tried to log in since.
+   */
+  private armRecoveryDwell(): void {
+    this.clearRecoveryTimer("dwell");
+    const armedAt = this.now();
     this.recoveryDwellTimer = this.timers.setTimer(() => {
       this.recoveryDwellTimer = undefined;
+      const elapsedMs = this.now() - armedAt;
+      if (elapsedMs > PUSH_RECOVERY_DWELL_MS + GRACE_SLEEP_SLACK_MS) {
+        this.log.info({ elapsedMs }, "push recovery dwell slept through: restarting it from now");
+        this.armRecoveryDwell();
+        return;
+      }
       void this.tryAutoRecovery("the dwell ended");
     }, PUSH_RECOVERY_DWELL_MS);
   }
@@ -1293,6 +1339,9 @@ export class BotCore extends EventEmitter {
     this.clearRecoveryTimer("recheck");
     this.recoveryWaiting = false;
     this.recovery = { phase: "idle" };
+    // A device a failed run left belongs to this episode: one reused weeks
+    // later would skip its login test with Google, who may have dropped it.
+    this.recoveryCandidate = undefined;
     this.log.info({ was: phase, why }, "push rejection over");
   }
 
@@ -1419,6 +1468,7 @@ export class BotCore extends EventEmitter {
     this.recoveryWaits.clear();
     this.recoveryWaiting = false;
     this.recovery = { phase: "idle" };
+    this.recoveryCandidate = undefined;
   }
 
   /** The companion socket refused the Steam token, or it has expired. */
@@ -1542,20 +1592,30 @@ export class BotCore extends EventEmitter {
       this.store.getConfig().pushRecovery?.rejectedSince ??
       this.pushDropAt ??
       this.now();
+    // The "re-registered" line is due from the write on, and saved with the
+    // recovery: a stop or a restart before it is posted must still post it, or
+    // the new device's first login would read as Google taking the old one
+    // back, and nobody would be told to pair again. Not after a reset, which
+    // wiped the state this belongs to.
+    if (resetEpoch === this.resetEpoch) {
+      this.pendingRecovered = { rejectedSince };
+      try {
+        await this.persistPushRecovery((r) => {
+          delete r.rejectedSince;
+          r.recoveredPending = { rejectedSince };
+        });
+      } catch (err) {
+        this.log.warn({ err }, "push recovery: saving the re-registration failed");
+      }
+    }
     // Restarts the listener on the new device (its old generation's status is
     // ignored from then on) and reconnects the servers with the new Steam token.
     await this.afterCredentialWrite(write);
-    if (abandoned()) return;
+    // Stopped or reset meanwhile: the new device is saved, but nothing listens
+    // on it until Conduit runs again, so this is not reported as fixed.
+    if (abandoned()) throw recoveryStopped();
     this.recovery = { phase: "idle" };
     this.pushRejectedSince = undefined;
-    this.pendingRecovered = { rejectedSince };
-    try {
-      await this.persistPushRecovery((r) => {
-        delete r.rejectedSince;
-      });
-    } catch (err) {
-      this.log.warn({ err }, "push recovery: clearing the rejection time failed");
-    }
     this.log.info({ rejectedSince }, "push recovery: re-registered; listening on the new device");
     try {
       this.emitEvent("pushRecovered", { rejectedSince });
@@ -1701,14 +1761,23 @@ export class BotCore extends EventEmitter {
     resetEpoch: number,
     abandoned: () => boolean,
   ): Promise<CredentialWrite> {
+    // The bundle the first attempt replaced: a retry measures its change
+    // against it (see writeCredentials' `baseline`).
+    let first: { stored: StoredCredentials | undefined } | undefined;
     for (let attempt = 0; ; attempt += 1) {
       try {
-        const write = await this.writeCredentials("recover", resetEpoch, (stored) => {
-          if (!stored) {
-            throw new StateError("The stored credentials were cleared during the push recovery");
-          }
-          return { ...stored, fcm: fresh, steamTokenExpiresAt: fresh.steamTokenExpiresAt };
-        });
+        const write = await this.writeCredentials(
+          "recover",
+          resetEpoch,
+          (stored) => {
+            if (!stored) {
+              throw new StateError("The stored credentials were cleared during the push recovery");
+            }
+            first ??= { stored };
+            return { ...stored, fcm: fresh, steamTokenExpiresAt: fresh.steamTokenExpiresAt };
+          },
+          first,
+        );
         if (!write) throw new StateError("The push recovery saved nothing");
         return write;
       } catch (err) {
@@ -1777,7 +1846,7 @@ export class BotCore extends EventEmitter {
     return duePushNotice({
       health: this.pushHealth,
       posted: record?.noticePosted,
-      recovered: this.pendingRecovered,
+      recovered: this.pendingRecovered ?? record?.recoveredPending,
       listeningAt: this.pushListeningAt,
       offlineAllowedAt:
         this.lastOfflineNoticeAt === undefined
@@ -1812,6 +1881,7 @@ export class BotCore extends EventEmitter {
             return;
           case "recovered":
             delete r.noticePosted;
+            delete r.recoveredPending;
             return;
         }
       });
@@ -1931,8 +2001,10 @@ export class BotCore extends EventEmitter {
       if (entry.graceTimer !== undefined) this.timers.clearTimer(entry.graceTimer);
       Object.assign(entry, this.armGrace(serverId));
     }
-    // The push listener's grace too: a sleep is not an outage.
+    // The push listener's grace too: a sleep is not an outage. Nor is it part
+    // of the recovery's dwell, which waits for logins after the wake.
     if (pushListener && this.pushGraceTimer !== undefined) this.restartPushGrace();
+    if (pushListener && this.recoveryDwellTimer !== undefined) this.armRecoveryDwell();
     this.emitEvent("systemResumed", {
       ...(info.suspendedAt !== undefined ? { suspendedAt: info.suspendedAt } : {}),
       resumedAt,
@@ -1973,6 +2045,7 @@ export class BotCore extends EventEmitter {
     const status: ServerStatus = { status: entry.status };
     if (entry.lastSeenAt !== undefined) status.lastSeenAt = entry.lastSeenAt;
     if (entry.connectingSince !== undefined) status.connectingSince = entry.connectingSince;
+    if (entry.connectingAfterPairing) status.connectingAfterPairing = true;
     return status;
   }
 
@@ -1986,17 +2059,23 @@ export class BotCore extends EventEmitter {
   private markConnecting(serverId: string): void {
     if (this.connection.has(serverId)) return;
     const connectingSince = this.now();
+    // Paired during this session: its first connect is the pairing's, not
+    // Conduit's start-up, and its offline line must not claim otherwise.
+    const afterPairing = this.pairedThisSession.delete(serverId);
+    const pairing = afterPairing ? { connectingAfterPairing: true } : {};
     this.connection.set(serverId, {
       status: "reconnecting",
       connectingSince,
+      ...pairing,
       ...this.armGrace(serverId),
     });
-    this.log.info({ serverId, graceMs: this.offlineGraceMs }, "server connecting");
+    this.log.info({ serverId, graceMs: this.offlineGraceMs, ...pairing }, "server connecting");
     this.emitEvent("serverStatusChanged", {
       serverId,
       status: "reconnecting",
       previous: "offline",
       connectingSince,
+      ...pairing,
     });
   }
 
@@ -2081,10 +2160,17 @@ export class BotCore extends EventEmitter {
   private markOffline(serverId: string): void {
     const entry = this.connection.get(serverId);
     if (entry?.status !== "reconnecting") return;
-    const { lastSeenAt, connectingSince } = entry;
-    this.connection.set(serverId, { status: "offline", lastSeenAt, connectingSince });
+    const { lastSeenAt, connectingSince, connectingAfterPairing } = entry;
+    const pairing = connectingAfterPairing ? { connectingAfterPairing: true } : {};
+    this.connection.set(serverId, { status: "offline", lastSeenAt, connectingSince, ...pairing });
+    const firstConnect =
+      connectingSince === undefined
+        ? {}
+        : connectingAfterPairing
+          ? { afterPairing: true }
+          : { atStartUp: true };
     this.log.warn(
-      { serverId, graceMs: this.offlineGraceMs, ...(connectingSince ? { atStartUp: true } : {}) },
+      { serverId, graceMs: this.offlineGraceMs, ...firstConnect },
       "server offline: not back in time",
     );
     this.emitEvent("serverStatusChanged", {
@@ -2093,6 +2179,7 @@ export class BotCore extends EventEmitter {
       previous: "reconnecting",
       ...(lastSeenAt !== undefined ? { lastSeenAt } : {}),
       ...(connectingSince !== undefined ? { connectingSince } : {}),
+      ...pairing,
     });
   }
 
@@ -2793,7 +2880,7 @@ export class BotCore extends EventEmitter {
    * pairing listeners are attached before the arm, so a pairing that arrives
    * while it settles is not missed. Settling the wait never disarms the
    * listener: only {@link stop} and {@link reset} do, since alarm and death
-   * pushes ride on it too.
+   * pushes ride on it too; a stop or reset ends the wait (`{ paired: false }`).
    */
   async beginPairing(): Promise<{ paired: boolean }> {
     let settled = false;
@@ -2802,16 +2889,18 @@ export class BotCore extends EventEmitter {
     const outcome = new Promise<{ paired: boolean }>((resolve) => {
       settle = (paired) => resolve({ paired });
     });
-    const done = (paired: boolean): void => {
+    const done = (paired: boolean, why: string): void => {
       if (settled) return;
       settled = true;
       if (timer !== undefined) clearTimeout(timer);
       this.fcm.off("serverPairing", onPairing);
       this.fcm.off("entityPairing", onPairing);
-      this.log.info({ paired }, paired ? "pairing received" : "pairing wait timed out");
+      this.pairingWaits.delete(end);
+      this.log.info({ paired }, why);
       settle(paired);
     };
-    const onPairing = (): void => done(true);
+    const onPairing = (): void => done(true, "pairing received");
+    const end = (): void => done(false, "pairing wait ended: the push listener was closed");
     this.fcm.on("serverPairing", onPairing);
     this.fcm.on("entityPairing", onPairing);
     try {
@@ -2822,7 +2911,10 @@ export class BotCore extends EventEmitter {
       this.fcm.off("entityPairing", onPairing);
       throw err;
     }
-    if (!settled) timer = setTimeout(() => done(false), this.pairingTimeoutMs);
+    if (!settled) {
+      this.pairingWaits.add(end);
+      timer = setTimeout(() => done(false, "pairing wait timed out"), this.pairingTimeoutMs);
+    }
     return outcome;
   }
 
@@ -3048,11 +3140,18 @@ export class BotCore extends EventEmitter {
    * Throws a `StateError`, writing nothing, if a {@link reset} has happened since
    * the job started (`epoch`). The caller finishes with {@link afterCredentialWrite},
    * off the queue.
+   *
+   * `baseline`, for a write retried after a failure: what changed is measured
+   * against it rather than against the bundle stored now. A store may keep a
+   * bundle whose save failed in memory (`PersistentStateStore` does), and the
+   * retry would then find nothing changed: no listener on the new device, its
+   * handled push ids kept, its Steam token not adopted.
    */
   private writeCredentials(
     job: CredentialJob,
     epoch: number,
     produce: (stored: StoredCredentials | undefined) => StoredCredentials | undefined,
+    baseline?: { stored: StoredCredentials | undefined },
   ): Promise<CredentialWrite | undefined> {
     return this.enqueueCredentialJob(async () => {
       if (epoch !== this.resetEpoch) {
@@ -3068,11 +3167,12 @@ export class BotCore extends EventEmitter {
         return undefined;
       }
       await this.store.setCredentials(next);
-      const change = credentialsChange(stored, next);
+      const before = baseline ? baseline.stored : stored;
+      const change = credentialsChange(before, next);
       // The device Google knows is its androidId and securityToken (fcm's own
       // rule); a change elsewhere in the bundle (the Expo token, the keys)
       // keeps the device, and so its handled push ids.
-      const identityChanged = stored === undefined || !samePushDevice(stored.fcm, next.fcm);
+      const identityChanged = before === undefined || !samePushDevice(before.fcm, next.fcm);
       // After the credentials, on purpose: a crash between the two leaves the
       // new device with the old ids (harmless, and how it always was), never
       // the old device with its ids forgotten, which would replay its pushes.
@@ -3384,6 +3484,9 @@ export class BotCore extends EventEmitter {
       switchGroups: existing?.switchGroups,
     };
     await this.store.upsertServer(server);
+    // A new server's first connect (the host connects on serverPaired) is the
+    // pairing's, unless Conduit is connecting it already.
+    if (!existing && !this.connection.has(server.id)) this.pairedThisSession.add(server.id);
     this.log.info(
       { serverId: server.id, name: server.name, repaired: Boolean(existing) },
       "server paired",
@@ -3618,8 +3721,10 @@ function withSince(health: PushHealth, since: number | undefined): PushHealth {
 }
 
 /** A recovery run found the listener closed under it (a stop or reset). */
-function recoveryStopped(): StateError {
-  return new StateError("Conduit stopped during the push recovery; nothing more was done");
+function recoveryStopped(): PushRecoveryStoppedError {
+  return new PushRecoveryStoppedError(
+    "Conduit was stopped or reset during the push recovery; nothing more was done",
+  );
 }
 
 /** A deep copy of panel ids, keeping only the pages that are set. */
