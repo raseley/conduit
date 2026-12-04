@@ -351,6 +351,18 @@ main entry directly. Note `.js` extensions on relative imports (NodeNext resolut
   read, and the pull request that takes it says so and says what was read. That goes for a
   security update Dependabot opens too: when its release is younger than seven days, whoever
   merges it reads the change first and writes that in the pull request.
+- **Judge a dependency update by what it does here, not by its label or its age alone.** How
+  urgent a security alert is depends on whether the flaw can be reached in Conduit (is the
+  package in the shipped app or only in the build, and does the vulnerable call ever get
+  untrusted input), not on its severity label. That decides whether the fix is taken now,
+  under the exception above, or after the seven days; dismissing an alert stays the owner's
+  decision. Before picking a version by hand (a security fix, an override, a lockfile
+  refresh), read the release notes of every later release, and never take a version that a
+  later one corrects: an alert's "first patched version" may itself have been fixed since. A
+  new major version gets a packaging run before it merges, whatever its age
+  (`pnpm --filter @conduit/desktop dist`, or the CI workflow started by hand on the branch):
+  CI builds the `.exe` only on a release tag or a manual run, so a major that breaks
+  packaging would otherwise be found at release time.
 - TypeScript `strict` is on across the workspace (`tsconfig.base.json`); packages use
   project references (`composite: true`, build with `tsc -b`).
 - Prettier: 100 col, 2-space, double quotes, semicolons, trailing commas, LF line endings
