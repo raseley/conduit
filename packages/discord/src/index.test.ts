@@ -1962,13 +1962,21 @@ describe("DiscordAdapter audit log", () => {
     // @ts-expect-error inject the private client field
     adapter.client = client;
     const priv = adapter as unknown as {
-      onAlarmTriggered(a: { title: string; message: string }): Promise<void>;
+      postAlarmPush(
+        a: { title: string; message: string; receivedAt: number; late: boolean; level: undefined },
+        at: Date,
+      ): Promise<void>;
       onPlayerDeath(d: { name: string; message?: string }): Promise<void>;
     };
-    await priv.onAlarmTriggered({ title: "Base", message: "Raid!" });
+    await priv.postAlarmPush(
+      { title: "Base", message: "Raid!", receivedAt: 1, late: false, level: undefined },
+      at,
+    );
     await priv.onPlayerDeath({ name: "ShadowCat", message: "by Bob" });
     const lines = contentLines(sent);
-    expect(lines).toContain('[14:03:05] 🚨 Alarm "Base": Raid!');
+    expect(lines).toContain(
+      '[14:03:05] 🚨 Rust+ alarm notification: "Base — Raid!" (no server named)',
+    );
     expect(lines).toContain("[14:03:05] 💀 ShadowCat died: by Bob");
   });
 

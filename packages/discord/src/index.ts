@@ -17,6 +17,7 @@
  */
 
 export {
+  ASLEEP_LINE_WAIT_MS,
   DiscordAdapter,
   DISCORD_EDIT_CAP,
   EDIT_CAP_REBUILD_INTERVAL_MS,

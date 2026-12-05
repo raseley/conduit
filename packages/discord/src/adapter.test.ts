@@ -24,6 +24,8 @@ import {
   SERVER_OFFLINE_GRACE_MS,
 } from "@conduit/bot-core";
 import type {
+  AlarmPushShown,
+  AlarmWatchNotice,
   AppConfig,
   PairedEntity,
   PairedServer,
@@ -35,6 +37,7 @@ import type {
 } from "@conduit/bot-core";
 
 import {
+  ASLEEP_LINE_WAIT_MS,
   CAMERA_COOLDOWN_MS,
   DiscordAdapter,
   EDIT_CAP_REBUILD_INTERVAL_MS,
@@ -303,6 +306,11 @@ class FakeCore extends EventEmitter {
   recordPushNoticePosted = async (notice: PushNotice, posted: { channelId: string }) => {
     this.pushNoticesRecorded.push({ notice, channelId: posted.channelId });
     if (!this.pushRecordFails) this.duePushNotice = undefined;
+  };
+  /** Alarm watch notices the adapter reported as posted. */
+  readonly alarmWatchRecorded: AlarmWatchNotice[] = [];
+  recordAlarmWatchPosted = (notice: AlarmWatchNotice): void => {
+    this.alarmWatchRecorded.push(notice);
   };
 
   /** Per-entity `toggleEntity` failures (one member of a group failing). */
@@ -3633,7 +3641,7 @@ describe("adapter: bot-core domain events fan into panel updates", () => {
       for (const p of texts) expect(p.allowedMentions).toEqual({ parse: [] });
     });
 
-    it("the FCM alarm push notifies as Normal, without a mention", async () => {
+    it("an alarm push naming no server notifies as Normal, without a mention", async () => {
       const h = await startedHarness(loggingState());
       h.chan.reset();
 
@@ -3647,7 +3655,9 @@ describe("adapter: bot-core domain events fan into panel updates", () => {
       await flush();
 
       const payload = lastText(h);
-      expect(payload.content).toBe('[14:03:05] 🚨 Alarm "Base": Raid!');
+      expect(payload.content).toBe(
+        '[14:03:05] 🚨 Rust+ alarm notification: "Base — Raid!" (no server named)',
+      );
       expect(payload.flags).toBeUndefined();
       expect(payload.allowedMentions).toEqual({ parse: [] });
     });
@@ -3712,7 +3722,9 @@ describe("adapter: bot-core domain events fan into panel updates", () => {
     await h.settle();
 
     const lines = h.chan.lines();
-    expect(lines).toContain('[14:03:05] 🚨 Alarm "Base": Raid!');
+    expect(lines).toContain(
+      '[14:03:05] 🚨 Rust+ alarm notification: "Base — Raid!" (no server named)',
+    );
     expect(lines).toContain("[14:03:05] 💀 ShadowCat died: by Bob");
     expect(lines).toContain("[14:03:05] 💬 [TEAM] Bob: omw");
     // Team chat also refreshes the team line of the Server message.
@@ -4433,13 +4445,14 @@ describe("adapter: reconnecting before offline", () => {
       }
     }
 
-    async function live() {
+    async function live(opts: { entities?: PairedEntity[] } = {}) {
       const timers = makeTimers();
       const rust = new FakeRustClient();
       const core = new BotCore(
         new InMemoryStateStore({
           config: makeConfig({ loggingChannelId: "log-chan" }),
           servers: [makeServer(SERVER_ID, { panelMessageIds: { server: "server-1" } })],
+          ...(opts.entities ? { entities: opts.entities } : {}),
         }),
         new EventEmitter() as never,
         { clientFactory: () => rust as never, timers: timers.provider, now: () => 0 },
@@ -4533,6 +4546,35 @@ describe("adapter: reconnecting before offline", () => {
       ]);
     });
 
+    it("an alarm server's outage writes the alarm watch lines, pinging admins, instead of the plain ones", async () => {
+      const h = await live({ entities: [makeEntity(ALARM_ID, "alarm", { label: "Base Alarm" })] });
+      const seen: AlarmWatchNotice[] = [];
+      h.core.on("alarmWatch", (n) => seen.push(n));
+
+      h.rust.drop();
+      await h.settle();
+      h.timers.fire(SERVER_OFFLINE_GRACE_MS);
+      await h.settle();
+      // This harness has no push listener, so push reads as down.
+      expect(h.chan.lines()).toEqual([
+        "<@&ADMIN> [14:03:05] ⚠️ _Server srv-1_ offline since <t:0:t>: its alarms aren't being watched, and push notifications are down too, so no alarm alert for it can reach Discord. Keep Rust+ notifications on your phone.",
+      ]);
+      const ping = h.chan.sent.at(-1)?.payload as {
+        flags?: number;
+        allowedMentions?: unknown;
+      };
+      expect(ping.flags).toBeUndefined();
+      expect(ping.allowedMentions).toEqual({ parse: [], roles: ["ADMIN"] });
+      expect(seen.map((n) => n.kind)).toEqual(["serverOffline"]);
+
+      h.rust.back();
+      await h.settle();
+      expect(h.chan.lines().at(-1)).toBe(
+        "[14:03:05] ✅ _Server srv-1_ back online. Its alarms weren't watched <t:0:t>–<t:0:t> (1 min).",
+      );
+      expect(h.chan.lines()).toHaveLength(2);
+    });
+
     it("a 2 s blip makes no offline edit and writes no line", async () => {
       const h = await live();
 
@@ -4619,7 +4661,7 @@ describe("adapter: push notifications", () => {
       await h.settle();
       const lost = h.chan.editsTo("server-1").at(-1);
       expect(lost).toContain(
-        `-# ⚠️ Push notifications lost ${at(SINCE)}R> · new pairings and death notices won't arrive · switches and alarms are unaffected`,
+        `-# ⚠️ Push notifications lost ${at(SINCE)}R> · new pairings, death notices and the alarm backup are paused · switches and alarms still work`,
       );
       // Only the Server message carries it.
       expect(h.chan.editsTo("sw-1")).toEqual([]);
@@ -4698,7 +4740,7 @@ describe("adapter: push notifications", () => {
       await h.settle();
 
       expect(h.chan.lines()).toEqual([
-        `[14:03:05] 🔴 Push notifications offline since ${at(SINCE)}t>: can't reach Google. New pairings and death notices won't arrive until it reconnects; Conduit keeps retrying.`,
+        `[14:03:05] 🔴 Push notifications offline since ${at(SINCE)}t>: can't reach Google. New pairings and death notices won't arrive, and alarms have no backup, until it reconnects; Conduit keeps retrying.`,
       ]);
       const [payload] = linePayloads(h);
       expect(payload?.flags).toBe(MessageFlags.SuppressNotifications);
@@ -4728,7 +4770,7 @@ describe("adapter: push notifications", () => {
       });
       await h.settle();
       expect(h.chan.lines()).toEqual([
-        "[14:03:05] 🟢 Push notifications back after 29 min. Pairings and death notices sent meanwhile may arrive late.",
+        "[14:03:05] 🟢 Push notifications back after 29 min. Pairings, death notices and Rust+ alarm notifications sent meanwhile may arrive late.",
       ]);
       expect(h.core.pushNoticesRecorded.map((r) => r.channelId)).toEqual(["where-it-went"]);
     });
@@ -4808,7 +4850,7 @@ describe("adapter: push notifications", () => {
         await h.settle();
 
         expect(h.chan.lines()).toEqual([
-          `<@&ADMIN> [14:03:05] 🔑 Push notifications stopped: Google no longer accepts Conduit, so new pairings and death notices can't arrive. Switches and alarms still work. On the PC running Conduit, ${fix}.`,
+          `<@&ADMIN> [14:03:05] 🔑 Push notifications stopped: Google no longer accepts Conduit, so new pairings and death notices can't arrive, and alarms have no backup. Switches and alarms still work. On the PC running Conduit, ${fix}.`,
         ]);
         const [payload] = linePayloads(h);
         expect(payload?.flags).toBeUndefined();
@@ -4849,7 +4891,7 @@ describe("adapter: push notifications", () => {
       const edit = h.chan.editsTo(steam!.id).at(-1) ?? "";
       expect(edit).toContain("Facepunch no longer accepts Conduit's Steam sign-in");
       expect(edit).toContain(
-        "Push notifications stopped too: Google no longer accepts Conduit, so new pairings and death notices can't arrive until then; switches and alarms still work, and the same sign-in fixes it.",
+        "Push notifications stopped too: Google no longer accepts Conduit, so new pairings and death notices can't arrive, and alarms have no backup, until then; switches and alarms still work, and the same sign-in fixes it.",
       );
       expect(h.core.pushNoticesRecorded.map((r) => r.channelId)).toEqual(["log-chan"]);
     });
@@ -4865,7 +4907,7 @@ describe("adapter: push notifications", () => {
       await h.settle();
 
       expect(h.chan.lines()).toEqual([
-        "<@&ADMIN> [14:03:05] 🔑 Push notifications stopped: Google no longer accepts Conduit, so new pairings and death notices can't arrive. Switches and alarms still work. On the PC running Conduit, right-click its tray icon and choose **Sign in with Steam again…**.",
+        "<@&ADMIN> [14:03:05] 🔑 Push notifications stopped: Google no longer accepts Conduit, so new pairings and death notices can't arrive, and alarms have no backup. Switches and alarms still work. On the PC running Conduit, right-click its tray icon and choose **Sign in with Steam again…**.",
       ]);
       const [payload] = linePayloads(h);
       expect(payload?.flags).toBeUndefined();
@@ -4889,7 +4931,7 @@ describe("adapter: push notifications", () => {
       await h.settle();
 
       expect(h.chan.lines().at(-1)).toBe(
-        "[14:03:05] 🔑 Push notifications stopped too: Google no longer accepts Conduit, so new pairings and death notices can't arrive. Switches and alarms still work. The Steam sign-in asked for above fixes both.",
+        "[14:03:05] 🔑 Push notifications stopped too: Google no longer accepts Conduit, so new pairings and death notices can't arrive, and alarms have no backup. Switches and alarms still work. The Steam sign-in asked for above fixes both.",
       );
       expect(linePayloads(h).at(-1)?.flags).toBe(MessageFlags.SuppressNotifications);
       expect(h.core.pushNoticesRecorded).toHaveLength(1);
@@ -4926,6 +4968,472 @@ describe("adapter: push notifications", () => {
       h.core.setDuePushNotice({ kind: "offline", since: SINCE, cause: "unreachable" });
       await h.settle();
       expect(h.chan.lines()).toEqual([]);
+    });
+  });
+});
+
+describe("adapter: alarm pushes and alarm watching", () => {
+  const SENT = Date.UTC(2026, 5, 16, 12, 2, 0);
+  const t = (ms: number): string => `<t:${Math.floor(ms / 1000)}:t>`;
+  const SERVER = "Server srv-1";
+
+  /** Started, with the gateway ready (ShardReady). */
+  async function alarmHarness(opts: { config?: Partial<AppConfig>; ready?: boolean } = {}) {
+    const state = postedState({
+      config: makeConfig({ loggingChannelId: "log-chan", ...opts.config }),
+    });
+    const h = makeHarness(state, { existingMessages: POSTED_MESSAGES });
+    await h.start();
+    if (opts.ready !== false) {
+      h.client.emit(Events.ShardReady, 0);
+      await h.settle();
+    }
+    h.chan.reset();
+    // Which channel each line went to: every lookup goes through the cache first.
+    const channelIds: string[] = [];
+    const cache = h.client.channels.cache;
+    const get = cache.get.bind(cache);
+    cache.get = (id: string) => {
+      channelIds.push(id);
+      return get(id);
+    };
+    return { ...h, channelIds };
+  }
+
+  const payloads = (h: ReturnType<typeof makeHarness>) =>
+    h.chan.sent
+      .map(
+        (s) =>
+          s.payload as {
+            content?: string;
+            flags?: number;
+            allowedMentions?: { parse?: string[]; roles?: string[] };
+          },
+      )
+      .filter((p) => typeof p.content === "string");
+
+  const fresh = (overrides: Partial<AlarmPushShown> = {}): AlarmPushShown => ({
+    serverId: SERVER_ID,
+    serverName: SERVER,
+    title: "Alarm",
+    message: "Your base is under attack!",
+    sentAt: SENT,
+    receivedAt: SENT + 300,
+    late: false,
+    level: undefined,
+    ...overrides,
+  });
+
+  const offline = (
+    overrides: Partial<AlarmWatchNotice & { kind: "serverOffline" }> = {},
+  ): AlarmWatchNotice => ({
+    kind: "serverOffline",
+    serverId: SERVER_ID,
+    serverName: SERVER,
+    since: SENT,
+    pushDown: false,
+    ping: true,
+    ...overrides,
+  });
+
+  describe("shown alarm pushes", () => {
+    it("a fresh push posts at its level, with the mention, naming the server and sent time", async () => {
+      const h = await alarmHarness();
+      h.core.emit("alarmPushShown", fresh({ level: "active", pushoverSeverity: "high" }));
+      await h.settle();
+
+      expect(h.chan.lines()).toEqual([
+        `@here [14:03:05] 🚨 Rust+ alarm notification while Conduit wasn't connected to _${SERVER}_, sent ${t(SENT)}: "Alarm — Your base is under attack!" (Rust+ doesn't say which alarm)`,
+      ]);
+      const [payload] = payloads(h);
+      expect(payload?.flags).toBeUndefined();
+      expect(payload?.allowedMentions).toEqual({ parse: ["everyone"] });
+      expect(h.channelIds).toEqual(["log-chan"]);
+      // bot-core sends the Pushover notification; the adapter asks for nothing.
+      expect(h.core.calls).toEqual([]);
+    });
+
+    it("a fresh push at Normal level notifies without a mention", async () => {
+      const h = await alarmHarness();
+      h.core.emit("alarmPushShown", fresh());
+      await h.settle();
+      const [payload] = payloads(h);
+      expect(payload?.content?.startsWith("[14:03:05] 🚨 Rust+ alarm notification")).toBe(true);
+      expect(payload?.flags).toBeUndefined();
+      expect(payload?.allowedMentions).toEqual({ parse: [] });
+    });
+
+    it("a late push is a silent line saying how late it was delivered", async () => {
+      const h = await alarmHarness();
+      const sentAt = SENT - (5 * 60 + 31) * 60_000;
+      h.core.emit(
+        "alarmPushShown",
+        fresh({ sentAt, receivedAt: SENT, late: true, level: "silent" }),
+      );
+      await h.settle();
+
+      expect(h.chan.lines()).toEqual([
+        `[14:03:05] 🚨 Rust+ alarm notification while Conduit wasn't connected to _${SERVER}_, sent ${t(sentAt)}, delivered 5 h 31 min late: "Alarm — Your base is under attack!"`,
+      ]);
+      const [payload] = payloads(h);
+      expect(payload?.flags).toBe(MessageFlags.SuppressNotifications);
+      expect(payload?.allowedMentions).toEqual({ parse: [] });
+    });
+
+    it("a push for a server Conduit hasn't paired has no server clause", async () => {
+      const h = await alarmHarness();
+      h.core.emit("alarmPushShown", fresh({ serverId: "srv-other", serverName: undefined }));
+      await h.settle();
+      expect(h.chan.lines()).toEqual([
+        `[14:03:05] 🚨 Rust+ alarm notification, sent ${t(SENT)}: "Alarm — Your base is under attack!" (from a server Conduit hasn't paired)`,
+      ]);
+      expect(payloads(h)[0]?.flags).toBeUndefined();
+    });
+
+    it("goes to the control channel when there is no logging channel, where the ⚠️ line said", async () => {
+      const h = await alarmHarness({ config: { loggingChannelId: undefined } });
+      h.core.emit("alarmPushShown", fresh());
+      await h.settle();
+      expect(h.chan.lines()).toHaveLength(1);
+      expect(h.channelIds).toEqual(["control-chan"]);
+    });
+  });
+
+  describe("alarm watch lines", () => {
+    it("a server offline with push healthy pings the admin roles, and is recorded once posted", async () => {
+      const h = await alarmHarness();
+      const notice = offline();
+      h.core.emit("alarmWatch", notice);
+      await h.settle();
+
+      expect(h.chan.lines()).toEqual([
+        `<@&ADMIN> [14:03:05] ⚠️ _${SERVER}_ offline since ${t(SENT)}: its alarms aren't being watched. Any Rust+ alarm notification for it will be posted here, without the alarm's name. Keep Rust+ notifications on your phone.`,
+      ]);
+      const [payload] = payloads(h);
+      expect(payload?.flags).toBeUndefined();
+      expect(payload?.allowedMentions).toEqual({ parse: [], roles: ["ADMIN"] });
+      expect(h.channelIds).toEqual(["log-chan"]);
+      expect(h.core.alarmWatchRecorded).toEqual([notice]);
+    });
+
+    it("a server offline with push down says no alarm alert can reach Discord", async () => {
+      const h = await alarmHarness();
+      h.core.emit("alarmWatch", offline({ pushDown: true, pushDownSince: SENT - 60_000 }));
+      await h.settle();
+      expect(h.chan.lines()).toEqual([
+        `<@&ADMIN> [14:03:05] ⚠️ _${SERVER}_ offline since ${t(SENT)}: its alarms aren't being watched, and push notifications are down too, so no alarm alert for it can reach Discord. Keep Rust+ notifications on your phone.`,
+      ]);
+      expect(h.core.alarmWatchRecorded).toHaveLength(1);
+    });
+
+    it("an alarm server already down at start-up says since Conduit started", async () => {
+      const h = await alarmHarness();
+      h.core.emit("alarmWatch", offline({ firstConnect: "startUp" }));
+      h.core.emit("alarmWatch", offline({ firstConnect: "pairing" }));
+      await h.settle();
+      expect(h.chan.lines()).toEqual([
+        expect.stringContaining(
+          `_${SERVER}_ offline since Conduit started at ${t(SENT)}: its alarms`,
+        ),
+        expect.stringContaining(
+          `_${SERVER}_ offline since it was paired at ${t(SENT)}: its alarms`,
+        ),
+      ]);
+    });
+
+    it("pings in the control channel without a logging channel, as the Steam sign-in notice does", async () => {
+      const h = await alarmHarness({ config: { loggingChannelId: undefined } });
+      h.core.emit("alarmWatch", offline());
+      await h.settle();
+      expect(h.chan.lines()).toHaveLength(1);
+      expect(h.channelIds).toEqual(["control-chan"]);
+      expect(h.core.alarmWatchRecorded).toHaveLength(1);
+    });
+
+    it("mentions nobody but still notifies with no admin roles", async () => {
+      const h = await alarmHarness({
+        config: { roleCapabilities: { admin: [], user: ["USER"] } },
+      });
+      h.core.emit("alarmWatch", offline());
+      await h.settle();
+      const [payload] = payloads(h);
+      expect(payload?.content).toMatch(/^\[14:03:05\] ⚠️ /);
+      expect(payload?.flags).toBeUndefined();
+      expect(payload?.allowedMentions).toEqual({ parse: [] });
+    });
+
+    it("drops a line whose post failed: not recorded, not retried at the next ready", async () => {
+      const h = await alarmHarness();
+      h.chan.failSends(discordError(50013, "Missing Permissions"));
+      h.core.emit("alarmWatch", offline({ pushDown: true }));
+      await h.settle();
+      expect(h.core.alarmWatchRecorded).toEqual([]);
+
+      h.chan.failSends(undefined);
+      h.client.emit(Events.ShardResume, 0, 1);
+      await h.settle();
+      expect(h.chan.lines()).toEqual([]);
+    });
+
+    it("a server back is a silent line saying when its alarms weren't watched", async () => {
+      const h = await alarmHarness();
+      const backAt = SENT + 6 * 60_000 + 10_000;
+      h.core.emit("alarmWatch", {
+        kind: "serverBack",
+        serverId: SERVER_ID,
+        serverName: SERVER,
+        since: SENT,
+        backAt,
+        ping: false,
+      });
+      await h.settle();
+      expect(h.chan.lines()).toEqual([
+        `[14:03:05] ✅ _${SERVER}_ back online. Its alarms weren't watched ${t(SENT)}–${t(backAt)} (6 min).`,
+      ]);
+      expect(payloads(h)[0]?.flags).toBe(MessageFlags.SuppressNotifications);
+      // Only a ⚠️ line has anything for bot-core to record.
+      expect(h.core.alarmWatchRecorded).toEqual([]);
+    });
+
+    it("an alarm server's status change writes no plain line; a server without alarms keeps them", async () => {
+      const h = await alarmHarness();
+      h.core.emit("serverStatusChanged", {
+        serverId: SERVER_ID,
+        status: "offline",
+        previous: "reconnecting",
+        alarmServer: true,
+      });
+      h.core.emit("serverStatusChanged", {
+        serverId: SERVER_ID,
+        status: "connected",
+        previous: "offline",
+        alarmServer: true,
+      });
+      await h.settle();
+      expect(h.chan.lines()).toEqual([]);
+
+      h.core.emit("serverStatusChanged", {
+        serverId: SERVER_ID,
+        status: "offline",
+        previous: "reconnecting",
+      });
+      h.core.emit("serverStatusChanged", {
+        serverId: SERVER_ID,
+        status: "connected",
+        previous: "offline",
+      });
+      await h.settle();
+      expect(h.chan.lines()).toEqual([
+        "[14:03:05] 🔴 Server srv-1 offline",
+        "[14:03:05] 🟢 Server srv-1 online",
+      ]);
+    });
+  });
+
+  describe("the asleep line", () => {
+    const RESUMED = SENT + 6 * 3_600_000;
+    const asleep: AlarmWatchNotice = {
+      kind: "asleep",
+      suspendedAt: SENT,
+      resumedAt: RESUMED,
+      ping: false,
+    };
+
+    it("waits for Discord after the wake, then posts before the late alarm lines the wake brought", async () => {
+      const h = await alarmHarness();
+      h.core.emit("alarmWatch", asleep);
+      h.client.emit(Events.ShardDisconnect, {}, 0);
+      const late = fresh({
+        sentAt: SENT + 60_000,
+        receivedAt: RESUMED,
+        late: true,
+        level: "silent",
+      });
+      h.core.emit("alarmPushShown", late);
+      h.core.emit("alarmPushShown", { ...late, title: "Second" });
+      await h.settle();
+      expect(h.chan.lines()).toEqual([]);
+
+      h.client.emit(Events.ShardResume, 0, 1);
+      await h.settle();
+      expect(h.chan.lines()).toEqual([
+        `[14:03:05] 💤 Conduit's PC was asleep ${t(SENT)}–${t(RESUMED)}; alarms weren't watched.`,
+        expect.stringContaining('delivered 5 h 59 min late: "Alarm — Your base is under attack!"'),
+        expect.stringContaining('delivered 5 h 59 min late: "Second — Your base is under attack!"'),
+      ]);
+      expect(payloads(h)[0]?.flags).toBe(MessageFlags.SuppressNotifications);
+
+      // Once it is out, alarm lines post at once again.
+      h.core.emit("alarmPushShown", fresh({ title: "Third" }));
+      await h.settle();
+      expect(h.chan.lines().at(-1)).toContain('"Third — ');
+    });
+
+    it("a fresh alarm push is a firing now: it never waits behind the asleep line", async () => {
+      const h = await alarmHarness();
+      h.core.emit("alarmWatch", asleep);
+      h.client.emit(Events.ShardDisconnect, {}, 0);
+      h.core.emit("alarmPushShown", fresh({ level: "active" }));
+      await h.settle();
+      expect(h.chan.lines()).toEqual([expect.stringMatching(/^@here \[14:03:05\] 🚨 /)]);
+
+      h.client.emit(Events.ShardResume, 0, 1);
+      await h.settle();
+      expect(h.chan.lines()).toHaveLength(2);
+      expect(h.chan.lines()[1]).toContain("💤 Conduit's PC was asleep");
+    });
+
+    it("without a recorded suspend time, says asleep until the wake", async () => {
+      const h = await alarmHarness();
+      h.core.emit("alarmWatch", { kind: "asleep", resumedAt: RESUMED, ping: false });
+      h.client.emit(Events.ShardReady, 0);
+      await h.settle();
+      expect(h.chan.lines()).toEqual([
+        `[14:03:05] 💤 Conduit's PC was asleep until ${t(RESUMED)}; alarms weren't watched.`,
+      ]);
+    });
+
+    it("posts after the wait when the gateway stayed connected through a short sleep", async () => {
+      const h = await alarmHarness();
+      h.core.emit("alarmWatch", asleep);
+      h.core.emit("alarmPushShown", fresh({ title: "Held", late: true, level: "silent" }));
+      await h.settle();
+      expect(h.chan.lines()).toEqual([]);
+
+      h.timers.fire(ASLEEP_LINE_WAIT_MS);
+      await h.settle();
+      expect(h.chan.lines()).toEqual([
+        expect.stringContaining("💤 Conduit's PC was asleep"),
+        expect.stringContaining('"Held — '),
+      ]);
+    });
+
+    it("keeps waiting past the wait while the gateway is reconnecting, for its ready", async () => {
+      const h = await alarmHarness();
+      h.core.emit("alarmWatch", asleep);
+      h.client.emit(Events.ShardReconnecting, 0);
+      h.timers.fire(ASLEEP_LINE_WAIT_MS);
+      await h.settle();
+      expect(h.chan.lines()).toEqual([]);
+
+      h.client.emit(Events.ShardReady, 0);
+      await h.settle();
+      expect(h.chan.lines()).toEqual([expect.stringContaining("💤 Conduit's PC was asleep")]);
+      // Posted once: the wait's timer is gone.
+      h.timers.fire(ASLEEP_LINE_WAIT_MS);
+      h.client.emit(Events.ShardResume, 0, 1);
+      await h.settle();
+      expect(h.chan.lines()).toHaveLength(1);
+    });
+
+    it("a stop drops the waiting line and the alarm lines held behind it", async () => {
+      const h = await alarmHarness();
+      h.core.emit("alarmWatch", asleep);
+      h.core.emit("alarmPushShown", fresh({ late: true, level: "silent" }));
+      await h.adapter.stop();
+      expect(h.timers.pendingMs()).not.toContain(ASLEEP_LINE_WAIT_MS);
+      h.client.emit(Events.ShardReady, 0);
+      await h.settle();
+      expect(h.chan.lines()).toEqual([]);
+    });
+  });
+
+  describe("push notices naming alarm servers", () => {
+    const servers = [{ serverId: SERVER_ID, serverName: SERVER }];
+
+    it("a push offline line naming alarm servers pings the admin roles, and is recorded with its channel", async () => {
+      const h = await alarmHarness();
+      const notice: PushNotice = {
+        kind: "offline",
+        since: SENT,
+        cause: "unreachable",
+        alarmServers: servers,
+      };
+      h.core.setDuePushNotice(notice);
+      await h.settle();
+
+      expect(h.chan.lines()).toEqual([
+        `<@&ADMIN> [14:03:05] 🔴 Push notifications offline since ${t(SENT)}: can't reach Google. _${SERVER}_ is also offline, so no alarm alert for it can reach Discord until one is back. Conduit keeps retrying.`,
+      ]);
+      const [payload] = payloads(h);
+      expect(payload?.flags).toBeUndefined();
+      expect(payload?.allowedMentions).toEqual({ parse: [], roles: ["ADMIN"] });
+      expect(h.core.pushNoticesRecorded).toEqual([{ notice, channelId: "log-chan" }]);
+    });
+
+    it("falls back to the control channel without a logging channel (the plain offline line waits)", async () => {
+      const h = await alarmHarness({ config: { loggingChannelId: undefined } });
+      h.core.setDuePushNotice({
+        kind: "offline",
+        since: SENT,
+        cause: "googleErrors",
+        alarmServers: servers,
+      });
+      await h.settle();
+      expect(h.chan.lines()).toEqual([expect.stringContaining(": Google not responding. _")]);
+      expect(h.core.pushNoticesRecorded.map((r) => r.channelId)).toEqual(["control-chan"]);
+    });
+
+    it("a push back line naming alarm servers is silent, where the offline line went", async () => {
+      const h = await alarmHarness();
+      h.core.setDuePushNotice({
+        kind: "back",
+        since: SENT,
+        backAt: SENT + 29 * 60_000,
+        channelId: "control-chan",
+        alarmServers: servers,
+      });
+      await h.settle();
+      expect(h.chan.lines()).toEqual([
+        `[14:03:05] 🟢 Push notifications back after 29 min. Rust+ alarm notifications for _${SERVER}_ will be posted here again.`,
+      ]);
+      expect(payloads(h)[0]?.flags).toBe(MessageFlags.SuppressNotifications);
+      expect(h.core.pushNoticesRecorded.map((r) => r.channelId)).toEqual(["control-chan"]);
+    });
+
+    it("after a push blip, the back line with no offline line before it goes to the logging channel", async () => {
+      const h = await alarmHarness();
+      h.core.setDuePushNotice({
+        kind: "back",
+        since: SENT,
+        backAt: SENT + 30_000,
+        alarmServers: servers,
+      });
+      await h.settle();
+      expect(h.chan.lines()).toEqual([
+        expect.stringContaining("🟢 Push notifications back after 1 min."),
+      ]);
+      expect(h.core.pushNoticesRecorded.map((r) => r.channelId)).toEqual(["log-chan"]);
+    });
+
+    it("a server's ⚠️ line is posted and recorded before the next push notice is read", async () => {
+      const h = await alarmHarness();
+      // As bot-core: once the ⚠️ line saying push is down too is recorded, the
+      // server is flagged, and the due push offline line no longer names it.
+      const naming: PushNotice = {
+        kind: "offline",
+        since: SENT,
+        cause: "unreachable",
+        alarmServers: servers,
+      };
+      const plain: PushNotice = { kind: "offline", since: SENT, cause: "unreachable" };
+      h.core.getDuePushNotice = () =>
+        h.core.pushNoticesRecorded.length > 0
+          ? undefined
+          : h.core.alarmWatchRecorded.length > 0
+            ? plain
+            : naming;
+      h.core.emit("alarmWatch", offline({ pushDown: true }));
+      h.core.emit("pushNoticeDue", naming);
+      await h.settle();
+
+      const lines = h.chan.lines();
+      expect(lines).toHaveLength(2);
+      expect(lines[0]).toContain("⚠️ _");
+      expect(lines[1]).toContain("New pairings and death notices won't arrive");
+      // One ping only: the push line is the silent one.
+      expect(payloads(h)[1]?.flags).toBe(MessageFlags.SuppressNotifications);
+      expect(h.core.pushNoticesRecorded.map((r) => r.notice)).toEqual([plain]);
     });
   });
 });
