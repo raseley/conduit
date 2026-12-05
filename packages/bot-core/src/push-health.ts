@@ -6,6 +6,7 @@
  * its timing values and the pure rule for which notice is due.
  */
 
+import type { AlarmServerRef } from "./alarms.js";
 import type { PushNoticeRecord } from "./types.js";
 
 /**
@@ -64,13 +65,38 @@ export type PushNotice =
   /**
    * 🔴 Push has been red for the grace period: `unreachable` ("can't reach
    * Google") or `googleErrors` ("Google not responding"). Silent, no ping.
+   *
+   * With `alarmServers` (never empty when present): alarm servers are offline
+   * too and no line has yet said that no alarm alert for them can reach
+   * Discord. The line names them, pings the admin roles once (in the logging
+   * channel, or the control channel when there is none), and is not held back
+   * by the 15-minute limit; recording it sets each named server's "already
+   * said" flag.
    */
-  | { kind: "offline"; since: number; cause: "unreachable" | "googleErrors" }
+  | {
+      kind: "offline";
+      since: number;
+      cause: "unreachable" | "googleErrors";
+      alarmServers?: AlarmServerRef[];
+    }
   /**
    * 🟢 Push is listening again after an `offline` notice: it was down from
    * `since` to `backAt`. Goes to `channelId`, where the opener went, when known.
+   *
+   * With `alarmServers` (never empty when present): these alarm servers are
+   * still offline and a line said no alarm alert for them could reach Discord;
+   * the line says alarm pushes for them will be posted again. Silent. Due also
+   * after a push outage too short for an `offline` notice, when such a line
+   * was posted during it (`since` is then when push went down). Recording it
+   * clears every server's flag.
    */
-  | { kind: "back"; since: number; backAt: number; channelId?: string }
+  | {
+      kind: "back";
+      since: number;
+      backAt: number;
+      channelId?: string;
+      alarmServers?: AlarmServerRef[];
+    }
   /**
    * 🔑 Google rejects the push credentials and someone must act (`cause`).
    * Notifying, pinging the admin roles. `steamNoticeSent`: the Steam sign-in
@@ -164,6 +190,18 @@ export interface PushNoticeInput {
   now: number;
   /** The Steam sign-in's rejected/expired notice already went out for the current token. */
   steamNoticeSent: boolean;
+  /** The offline alarm servers, by whether a line already said no alarm alert for them can arrive. */
+  alarms?: AlarmNoticeInput;
+}
+
+/** The offline alarm servers, as {@link duePushNotice} reads them. */
+export interface AlarmNoticeInput {
+  /** Offline alarm servers no line has yet said are cut off from alarm alerts. */
+  unflagged: AlarmServerRef[];
+  /** Offline alarm servers a line said are cut off from alarm alerts (their flag is set). */
+  flagged: AlarmServerRef[];
+  /** With `flagged`: when push went down, as the earliest of those lines saw it. */
+  flaggedSince?: number;
 }
 
 /**
@@ -171,7 +209,9 @@ export interface PushNoticeInput {
  * `offline` is closed by `back`, a `rejected` by `recovered`; a `rejected`
  * supersedes an open `offline` (never both for one episode). A `rejected`
  * notice is posted once per episode and remedy, an `offline` once per outage
- * and no sooner than `offlineAllowedAt`.
+ * and no sooner than `offlineAllowedAt`, unless it names alarm servers (see
+ * {@link PushNotice}). A `back` naming flagged alarm servers is due once push
+ * is listening again, after an offline notice or not.
  */
 export function duePushNotice(input: PushNoticeInput): PushNotice | undefined {
   const { health, posted } = input;
@@ -181,18 +221,23 @@ export function duePushNotice(input: PushNoticeInput): PushNotice | undefined {
       posted,
     );
   }
+  const flagged = input.alarms?.flagged ?? [];
+  const alarmBack = flagged.length > 0 ? { alarmServers: flagged } : {};
   if (health.level === "listening") {
+    const backAt = input.listeningAt ?? input.now;
     if (posted?.kind === "offline") {
-      return withChannel(
-        { kind: "back", since: posted.since, backAt: input.listeningAt ?? input.now },
-        posted,
-      );
+      return withChannel({ kind: "back", since: posted.since, backAt, ...alarmBack }, posted);
     }
     if (posted?.kind === "rejected") {
       return withChannel(
         { kind: "recovered", rejectedSince: posted.since, reregistered: false },
         posted,
       );
+    }
+    // A push outage too short for an offline notice, during which a line said
+    // no alarm alert for an offline server could arrive: say they can again.
+    if (flagged.length > 0 && input.alarms?.flaggedSince !== undefined) {
+      return { kind: "back", since: input.alarms.flaggedSince, backAt, alarmServers: flagged };
     }
     return undefined;
   }
@@ -221,6 +266,13 @@ export function duePushNotice(input: PushNoticeInput): PushNotice | undefined {
     health.since !== undefined &&
     posted === undefined
   ) {
+    // Alarm servers offline that no line has said are cut off: this outage's
+    // line names them and pings, and so is not held back by the 15-minute
+    // limit (it is the only word that no alarm alert can reach Discord).
+    const unflagged = input.alarms?.unflagged ?? [];
+    if (unflagged.length > 0) {
+      return { kind: "offline", since: health.since, cause: health.level, alarmServers: unflagged };
+    }
     if (input.offlineAllowedAt !== undefined && input.now < input.offlineAllowedAt) {
       return undefined;
     }

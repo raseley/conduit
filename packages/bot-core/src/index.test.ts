@@ -19,6 +19,8 @@ import type {
   EntityInfo,
   PairingNotification,
   AlarmNotification,
+  AlarmPushShown,
+  AlarmWatchNotice,
   DeathNotification,
   FcmCredentials,
   TeamChatMessage,
@@ -391,6 +393,30 @@ describe("@conduit/bot-core", () => {
     expect(fcm.reconnectNow).toHaveBeenCalledTimes(1);
   });
 
+  // ── alarms not being watched ────────────────────────────────────────────────
+  it("an alarm server going offline and back emits alarmWatch notices in place of the plain lines", async () => {
+    const timers = new FakeTimers();
+    const alarm: PairedEntity = { serverId: SERVER.id, entityId: 7, entityType: "alarm" };
+    const { fake, core } = setup({ servers: [SERVER], entities: [alarm] }, { timers });
+    await core.start();
+    const watch: AlarmWatchNotice[] = [];
+    const marks: (true | undefined)[] = [];
+    core.on("alarmWatch", (n) => watch.push(n));
+    core.on("serverStatusChanged", (e) => marks.push(e.alarmServer));
+    await core.connectServer(SERVER.id);
+
+    fake.emit("disconnected", { code: 1006, reason: "drop" });
+    await timers.flush(); // the grace period runs out: offline
+    fake.connected = true;
+    fake.emit("connected");
+    core.resumeFromSleep({});
+
+    expect(watch.map((n) => n.kind)).toEqual(["serverOffline", "serverBack", "asleep"]);
+    // Push is not listening: no alarm alert for the server could reach Discord.
+    expect(watch[0]).toMatchObject({ serverId: SERVER.id, pushDown: true, ping: true });
+    expect(marks).toEqual([undefined, undefined, undefined, true, true]);
+  });
+
   // ── toggle + state-lock close path ─────────────────────────────────────────
   it("toggleEntity calls setEntityValue(on) and a later entityChanged flows through", async () => {
     const { fake, core } = setup({ servers: [SERVER] });
@@ -553,14 +579,85 @@ describe("@conduit/bot-core", () => {
   });
 
   // ── alarm ───────────────────────────────────────────────────────────────────
-  it("fcm alarm → alarmTriggered domain event", async () => {
+  it("an alarm push naming no paired server is shown at once, Normal, no Pushover", async () => {
     const { fcm, core } = setup();
     await core.start();
-    const seen: AlarmNotification[] = [];
-    core.on("alarmTriggered", (a) => seen.push(a));
-    const alarm: AlarmNotification = { title: "Raid", message: "incoming", receivedAt: 1_000 };
+    const seen: AlarmPushShown[] = [];
+    core.on("alarmPushShown", (a) => seen.push(a));
+    const alarm: AlarmNotification = {
+      title: "Alarm",
+      message: "Your base is under attack!",
+      serverId: "not-paired",
+      receivedAt: 1_000,
+    };
     fcm.emit("alarm", alarm);
-    expect(seen).toEqual([alarm]);
+    expect(seen).toEqual([
+      {
+        serverId: "not-paired",
+        title: "Alarm",
+        message: "Your base is under attack!",
+        receivedAt: 1_000,
+        late: false,
+        level: undefined,
+      },
+    ]);
+  });
+
+  it("an alarm push for a server that is not connected is shown at its alarms' level", async () => {
+    const pushover = vi.fn(async () => {});
+    const config: AppConfig = {
+      startOnLogin: false,
+      roleCapabilities: { admin: [], user: [] },
+      pushover: { appToken: "app-tok", userKey: "user-key" },
+    };
+    const alarms: PairedEntity[] = [
+      { serverId: SERVER.id, entityId: 7, entityType: "alarm", notificationLevel: "everyone" },
+      { serverId: SERVER.id, entityId: 8, entityType: "alarm", pushoverSeverity: "medium" },
+    ];
+    const { fcm, core } = setup({ config, servers: [SERVER], entities: alarms }, { pushover });
+    await core.start();
+    const seen: AlarmPushShown[] = [];
+    core.on("alarmPushShown", (a) => seen.push(a));
+
+    fcm.emit("alarm", {
+      title: "Alarm",
+      message: "Your base is under attack!",
+      serverId: SERVER.id,
+      sentAt: 999,
+      receivedAt: 1_000,
+    } satisfies AlarmNotification);
+
+    expect(seen).toEqual([
+      {
+        serverId: SERVER.id,
+        serverName: SERVER.name,
+        title: "Alarm",
+        message: "Your base is under attack!",
+        sentAt: 999,
+        receivedAt: 1_000,
+        late: false,
+        // Everyone is lowered to @here: the push cannot say which alarm fired.
+        level: "active",
+        pushoverSeverity: "medium",
+      },
+    ]);
+    await vi.waitFor(() => expect(pushover).toHaveBeenCalledTimes(1));
+    expect(pushover).toHaveBeenCalledWith(expect.objectContaining({ priority: 0 }));
+  });
+
+  it("an alarm push for a watched server is hidden by the next frame on its line", async () => {
+    const alarm: PairedEntity = { serverId: SERVER.id, entityId: 7, entityType: "alarm" };
+    const { fcm, core, fake } = setup({ servers: [SERVER], entities: [alarm] });
+    await core.start();
+    await core.connectServer(SERVER.id);
+    expect(core.isAlarmWatched(SERVER.id)).toBe(true);
+    const seen: AlarmPushShown[] = [];
+    core.on("alarmPushShown", (a) => seen.push(a));
+
+    fcm.emit("alarm", { title: "Alarm", message: "", serverId: SERVER.id, receivedAt: 1_000 });
+    fake.emit("frameReceived", { at: 1_001 });
+
+    expect(seen).toEqual([]);
   });
 
   // ── pushover ─────────────────────────────────────────────────────────────────

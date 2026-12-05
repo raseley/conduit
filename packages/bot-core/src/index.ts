@@ -39,6 +39,21 @@ export {
 } from "./bot-core.js";
 
 export {
+  ALARM_FRAME_WINDOW_MS,
+  ALARM_PUSH_HOLD_MS,
+  ALARM_PUSH_LATE_MS,
+  alarmPushLevel,
+  FRAME_RECORD_KEEP_MS,
+  FRAME_RECORD_MAX_INTERVALS,
+  FrameRecord,
+  isLatePush,
+  strongestPushoverSeverity,
+  type AlarmPushShown,
+  type AlarmServerRef,
+  type AlarmWatchNotice,
+} from "./alarms.js";
+
+export {
   BotCoreError,
   PushRecoveryError,
   PushRecoveryStoppedError,
