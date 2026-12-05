@@ -375,7 +375,7 @@ function initStatus() {
     }
     renewBtn.classList.toggle("hidden", !needed);
     // While push is rejected, say plainly what is and isn't affected, so nobody
-    // takes the red row for raid alarms being down.
+    // takes the red row for raid alarms being down (only their backup is).
     pushImpact.classList.toggle("hidden", !snap.pushAction);
     renewBox.classList.toggle("hidden", !needed && renewResult.textContent === "");
 

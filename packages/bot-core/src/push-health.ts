@@ -1,7 +1,7 @@
 /**
- * Push health: the one status of the push listener (pairings and death
- * notices arrive on it) that the tray, the panels and the log all show, and the
- * `#conduit-log` notices it leads to. bot-core holds the state
+ * Push health: the one status of the push listener (pairings, death notices
+ * and the alarm backup arrive on it) that the tray, the panels and the log all
+ * show, and the `#conduit-log` notices it leads to. bot-core holds the state
  * (`BotCore.getPushHealth`, `pushHealthChanged`); this module has its types,
  * its timing values and the pure rule for which notice is due.
  */

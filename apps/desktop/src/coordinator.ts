@@ -99,8 +99,12 @@ export function isRetryableDiscordStartError(err: unknown): boolean {
   return (err as { code?: unknown } | undefined)?.code !== "TokenInvalid";
 }
 
-/** The tray row's label for push notifications (pairings and death notices ride on them). */
-export const PUSH_ROW_LABEL = "Push notifications (pairing & death notices)";
+/**
+ * The tray row's label for push notifications: new pairings and death notices
+ * ride on them, and they back up alarms (a server's Rust+ alarm notification is
+ * posted when Conduit's own connection to it could not alert the alarm).
+ */
+export const PUSH_ROW_LABEL = "Push notifications (pairings, death notices & alarm backup)";
 
 /**
  * The tray row for bot-core's push health: its colour and caption. Amber

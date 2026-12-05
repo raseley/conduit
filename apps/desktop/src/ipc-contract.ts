@@ -124,7 +124,7 @@ export interface StatusRow {
   id: string;
   /** Maps to a `status-*` token dot. */
   level: "online" | "idle" | "down";
-  /** Primary label, e.g. the server name or "Push notifications (pairing & death notices)". */
+  /** Primary label, e.g. the server name or "Push notifications (pairings, death notices & alarm backup)". */
   label: string;
   /** A shorter name for the overall caption ("Push notifications"); `label` when absent. */
   shortLabel?: string;
