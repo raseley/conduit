@@ -3637,7 +3637,13 @@ describe("adapter: bot-core domain events fan into panel updates", () => {
       const h = await startedHarness(loggingState());
       h.chan.reset();
 
-      h.core.emit("alarmTriggered", { title: "Base", message: "Raid!" });
+      h.core.emit("alarmPushShown", {
+        title: "Base",
+        message: "Raid!",
+        receivedAt: 1,
+        late: false,
+        level: undefined,
+      });
       await flush();
 
       const payload = lastText(h);
@@ -3694,7 +3700,13 @@ describe("adapter: bot-core domain events fan into panel updates", () => {
     // Bob has joined the team since the panel was drawn.
     h.core.team = { leaderSteamId: "1", members: [teamMember("1", "Bob")] };
 
-    h.core.emit("alarmTriggered", { title: "Base", message: "Raid!" });
+    h.core.emit("alarmPushShown", {
+      title: "Base",
+      message: "Raid!",
+      receivedAt: 1,
+      late: false,
+      level: undefined,
+    });
     h.core.emit("playerDeath", { name: "ShadowCat", message: "by Bob" });
     h.core.emit("teamChat", { serverId: SERVER_ID, message: { name: "Bob", message: "omw" } });
     await h.settle();
@@ -4989,7 +5001,13 @@ describe("adapter: lifecycle", () => {
     });
     h.core.emit("serverStatusChanged", { serverId: SERVER_ID, status: "disconnected" });
     h.core.emit("serverPaired", makeServer("srv-new"));
-    h.core.emit("alarmTriggered", { title: "Base", message: "Raid!" });
+    h.core.emit("alarmPushShown", {
+      title: "Base",
+      message: "Raid!",
+      receivedAt: 1,
+      late: false,
+      level: undefined,
+    });
     h.core.emit("entityRemoved", {
       serverId: SERVER_ID,
       entityId: SWITCH_ID,
@@ -5006,7 +5024,7 @@ describe("adapter: lifecycle", () => {
   const DOMAIN_EVENTS = [
     "entityChanged",
     "serverStatusChanged",
-    "alarmTriggered",
+    "alarmPushShown",
     "playerDeath",
     "teamChat",
     "entityPaired",
@@ -5054,7 +5072,13 @@ describe("adapter: lifecycle", () => {
 
     for (const event of DOMAIN_EVENTS) expect(h.core.listenerCount(event)).toBe(1);
 
-    h.core.emit("alarmTriggered", { title: "Base", message: "Raid!" });
+    h.core.emit("alarmPushShown", {
+      title: "Base",
+      message: "Raid!",
+      receivedAt: 1,
+      late: false,
+      level: undefined,
+    });
     h.core.emit("entityChanged", {
       serverId: SERVER_ID,
       change: { entityId: MONITOR_ID, capacity: 24, items: [{ itemId: 69511070, quantity: 1 }] },

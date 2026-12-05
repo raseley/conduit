@@ -4227,7 +4227,7 @@ export class DiscordAdapter {
     listen("serverStatusChanged", (change) => {
       void this.onServerStatusChanged(change);
     });
-    listen("alarmTriggered", (alarm) => {
+    listen("alarmPushShown", (alarm) => {
       void this.onAlarmTriggered(alarm);
     });
     listen("playerDeath", (death) => {
