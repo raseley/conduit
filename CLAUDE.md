@@ -171,8 +171,10 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   connection's state at that moment; per offline alarm server one in-memory flag says a
   line already told that no alarm alert can reach Discord (set by
   `recordAlarmWatchPosted` or a recorded push "offline" notice, cleared by a "back"). A
-  push "offline" notice names the unflagged offline alarm servers (pinging, past the
-  15-minute limit) and a push "back" notice the flagged ones. It re-subscribes its entities itself on every reconnect (re-arming
+  push "offline" notice names the unflagged offline alarm servers (past the 15-minute
+  limit; its `ping` is true only when no such pinging line went out in the last 15
+  minutes, in memory, so a push connection flapping while a server stays offline pings
+  the admins once, not every cycle) and a push "back" notice the flagged ones. It re-subscribes its entities itself on every reconnect (re-arming
   auto-revert timers); a pass still running when a new socket opens starts over, since the
   server broadcasts an entity only on the socket that asked for it. A dropped server is `reconnecting` for a 60 s grace before it is
   `offline`. **Start-up counts as a fresh drop**: a server bot-core begins connecting (at
@@ -286,7 +288,7 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   Steam sign-in notice) and is reported with `recordAlarmWatchPosted` once posted, its ✅
   back line is silent; both run on the push notices' one chain, so a push notice read
   after them sees the flag. Push notices naming alarm servers: "offline" pings the admin
-  roles, "back" is silent. A failed alarm line is dropped, not retried. The 💤 line waits
+  roles when its `ping` says so (else the same line, silent), "back" is silent. A failed alarm line is dropped, not retried. The 💤 line waits
   for the next `ShardReady`/`ShardResume` after the wake (or `ASLEEP_LINE_WAIT_MS` with
   the gateway still connected), and late alarm push lines arriving meanwhile post after it.
   Allowed

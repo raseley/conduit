@@ -5348,6 +5348,7 @@ describe("adapter: alarm pushes and alarm watching", () => {
         since: SENT,
         cause: "unreachable",
         alarmServers: servers,
+        ping: true,
       };
       h.core.setDuePushNotice(notice);
       await h.settle();
@@ -5361,6 +5362,27 @@ describe("adapter: alarm pushes and alarm watching", () => {
       expect(h.core.pushNoticesRecorded).toEqual([{ notice, channelId: "log-chan" }]);
     });
 
+    it("one bot-core says not to ping is the same line, silent, with no mention", async () => {
+      const h = await alarmHarness();
+      const notice: PushNotice = {
+        kind: "offline",
+        since: SENT,
+        cause: "unreachable",
+        alarmServers: servers,
+        ping: false,
+      };
+      h.core.setDuePushNotice(notice);
+      await h.settle();
+
+      expect(h.chan.lines()).toEqual([
+        `[14:03:05] 🔴 Push notifications offline since ${t(SENT)}: can't reach Google. _${SERVER}_ is also offline, so no alarm alert for it can reach Discord until one is back. Conduit keeps retrying.`,
+      ]);
+      const [payload] = payloads(h);
+      expect(payload?.flags).toBe(MessageFlags.SuppressNotifications);
+      expect(payload?.allowedMentions).toEqual({ parse: [] });
+      expect(h.core.pushNoticesRecorded).toEqual([{ notice, channelId: "log-chan" }]);
+    });
+
     it("falls back to the control channel without a logging channel (the plain offline line waits)", async () => {
       const h = await alarmHarness({ config: { loggingChannelId: undefined } });
       h.core.setDuePushNotice({
@@ -5368,6 +5390,7 @@ describe("adapter: alarm pushes and alarm watching", () => {
         since: SENT,
         cause: "googleErrors",
         alarmServers: servers,
+        ping: true,
       });
       await h.settle();
       expect(h.chan.lines()).toEqual([expect.stringContaining(": Google not responding. _")]);
@@ -5430,6 +5453,7 @@ describe("adapter: alarm pushes and alarm watching", () => {
         since: SENT,
         cause: "unreachable",
         alarmServers: servers,
+        ping: true,
       };
       const plain: PushNotice = { kind: "offline", since: SENT, cause: "unreachable" };
       h.core.getDuePushNotice = () =>

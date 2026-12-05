@@ -239,7 +239,8 @@ function nameList(servers: readonly AlarmServerName[]): string {
  * - With `alarmServers` (never empty): those alarm servers are offline too and
  *   no line has yet said so, so no alarm alert for them can reach Discord at
  *   all, neither from the game server connection nor as a Rust+ alarm
- *   notification. The caller pings the admin roles with it, once.
+ *   notification. The caller pings the admin roles with it when bot-core's
+ *   notice says so (at most once in 15 minutes), else posts it silently.
  */
 export function auditPushOffline(args: {
   time: Date;

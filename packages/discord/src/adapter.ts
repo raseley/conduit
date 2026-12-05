@@ -4580,8 +4580,9 @@ export class DiscordAdapter {
    * - `offline` / `back`: silent lines in the logging channel (`back` where its
    *   `offline` went), in the style of a server's 🔴/🟢 lines. An `offline`
    *   naming alarm servers (`alarmServers`) is the one word that no alarm
-   *   alert for them can reach Discord: notifying, pinging the admin roles, in
-   *   the logging channel or the control channel when there is none. A `back`
+   *   alert for them can reach Discord: in the logging channel or the control
+   *   channel when there is none, notifying and pinging the admin roles when
+   *   bot-core says so (`ping`, at most once in 15 minutes), else silent. A `back`
    *   naming them stays silent, and with no `offline` before it goes where
    *   their ⚠️ lines did (the logging channel, else the control channel).
    * - `rejected`: notifying, pinging the admin roles, in the logging channel or
@@ -4604,8 +4605,15 @@ export class DiscordAdapter {
         if (notice.alarmServers && notice.alarmServers.length > 0) {
           channelId = config.loggingChannelId ?? config.controlChannelId;
           if (!channelId) break;
-          const roles = [...new Set(config.roleCapabilities.admin)];
           const line = auditPushOffline({ time, ...notice });
+          // bot-core decides the ping: "admins, this once", at most once in 15
+          // minutes, so a flapping push connection does not ping every cycle.
+          // Otherwise the same line, silent.
+          if (notice.ping !== true) {
+            posted = Boolean(await this.sendText(channelId, line));
+            return posted ? channelId : undefined;
+          }
+          const roles = [...new Set(config.roleCapabilities.admin)];
           posted = Boolean(
             await this.sendText(channelId, `${roleMentionPrefix(roles)}${line}`, {
               notify: true,

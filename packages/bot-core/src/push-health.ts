@@ -68,16 +68,21 @@ export type PushNotice =
    *
    * With `alarmServers` (never empty when present): alarm servers are offline
    * too and no line has yet said that no alarm alert for them can reach
-   * Discord. The line names them, pings the admin roles once (in the logging
-   * channel, or the control channel when there is none), and is not held back
-   * by the 15-minute limit; recording it sets each named server's "already
-   * said" flag.
+   * Discord. The line names them (in the logging channel, or the control
+   * channel when there is none), is not held back by the 15-minute limit, and
+   * recording it sets each named server's "already said" flag. `ping` (set
+   * with `alarmServers`) says whether it pings the admin roles: "admins, this
+   * once", so only when no pinging line of this kind was posted in the last
+   * {@link PUSH_NOTICE_MIN_INTERVAL_MS}. Each "back" clears the flags, so a
+   * push connection flapping while a server stays offline brings this line on
+   * every cycle; within the window it is posted silently.
    */
   | {
       kind: "offline";
       since: number;
       cause: "unreachable" | "googleErrors";
       alarmServers?: AlarmServerRef[];
+      ping?: boolean;
     }
   /**
    * 🟢 Push is listening again after an `offline` notice: it was down from
@@ -187,6 +192,11 @@ export interface PushNoticeInput {
   listeningAt?: number;
   /** The earliest time a new `offline` notice may be posted (the 15-minute limit). */
   offlineAllowedAt?: number;
+  /**
+   * The earliest time an `offline` notice naming alarm servers may ping the
+   * admin roles again (15 minutes after the last one that did).
+   */
+  alarmPingAllowedAt?: number;
   now: number;
   /** The Steam sign-in's rejected/expired notice already went out for the current token. */
   steamNoticeSent: boolean;
@@ -210,7 +220,7 @@ export interface AlarmNoticeInput {
  * supersedes an open `offline` (never both for one episode). A `rejected`
  * notice is posted once per episode and remedy, an `offline` once per outage
  * and no sooner than `offlineAllowedAt`, unless it names alarm servers (see
- * {@link PushNotice}). A `back` naming flagged alarm servers is due once push
+ * {@link PushNotice}; it then pings only from `alarmPingAllowedAt`). A `back` naming flagged alarm servers is due once push
  * is listening again, after an offline notice or not.
  */
 export function duePushNotice(input: PushNoticeInput): PushNotice | undefined {
@@ -267,11 +277,21 @@ export function duePushNotice(input: PushNoticeInput): PushNotice | undefined {
     posted === undefined
   ) {
     // Alarm servers offline that no line has said are cut off: this outage's
-    // line names them and pings, and so is not held back by the 15-minute
-    // limit (it is the only word that no alarm alert can reach Discord).
+    // line names them, and so is not held back by the 15-minute limit (it is
+    // the only word that no alarm alert can reach Discord). It pings the
+    // admins once per 15 minutes, not on every line: each "back" clears the
+    // flags, so a flapping push connection brings this line on every cycle,
+    // and must not ping on every cycle too.
     const unflagged = input.alarms?.unflagged ?? [];
     if (unflagged.length > 0) {
-      return { kind: "offline", since: health.since, cause: health.level, alarmServers: unflagged };
+      const ping = input.alarmPingAllowedAt === undefined || input.now >= input.alarmPingAllowedAt;
+      return {
+        kind: "offline",
+        since: health.since,
+        cause: health.level,
+        alarmServers: unflagged,
+        ping,
+      };
     }
     if (input.offlineAllowedAt !== undefined && input.now < input.offlineAllowedAt) {
       return undefined;

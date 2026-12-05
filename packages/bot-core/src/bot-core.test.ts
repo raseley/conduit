@@ -6319,6 +6319,7 @@ describe("BotCore alarm watch notices with the push notices", () => {
       since: dropAt,
       cause: "unreachable",
       alarmServers: [{ serverId: "a", serverName: "Server a" }],
+      ping: true,
     };
     expect(h.core.getDuePushNotice()).toEqual(offline);
     expect(h.notices.at(-1)).toEqual(offline);
@@ -6343,6 +6344,61 @@ describe("BotCore alarm watch notices with the push notices", () => {
     h.pushDrop();
     h.graceOver();
     expect(h.core.getDuePushNotice()).toMatchObject({ alarmServers: [{ serverId: "a" }] });
+  });
+
+  it("a push connection flapping while an alarm server stays offline pings the admins at most once in 15 minutes", async () => {
+    const h = await alarmWatchCore();
+    h.pushUp();
+    await h.core.connectServer("a");
+    h.serverDrop();
+    h.serverGraceOver();
+    // Push was healthy for the server's line: no flag, so each drop names it.
+    h.core.recordAlarmWatchPosted(h.watch.at(-1)!);
+    const named = { alarmServers: [{ serverId: "a", serverName: "Server a" }] };
+
+    /** Push drops for its grace; the due line is posted and returned. */
+    const dropAndPost = async (): Promise<PushNotice> => {
+      h.pushDrop();
+      h.graceOver();
+      const due = h.core.getDuePushNotice()!;
+      expect(due).toMatchObject({ kind: "offline", ...named });
+      await h.core.recordPushNoticePosted(due, { channelId: "log" });
+      // Its flag is set: nothing more is due while push is down.
+      expect(h.core.getDuePushNotice()).toBeUndefined();
+      return due;
+    };
+    /** Push comes back; the "back" naming the server is posted, clearing the flag. */
+    const backAndPost = async (): Promise<void> => {
+      h.pushUp();
+      const back = h.core.getDuePushNotice()!;
+      expect(back).toMatchObject({ kind: "back", ...named });
+      await h.core.recordPushNoticePosted(back, { channelId: "log" });
+      expect(h.core.getDuePushNotice()).toBeUndefined();
+    };
+
+    // The first drop pings.
+    const firstPingAt = h.now() + PUSH_OFFLINE_GRACE_MS;
+    expect(await dropAndPost()).toMatchObject({ ping: true });
+    await backAndPost();
+
+    // A second drop within 15 minutes: the same line, still past the limit, silent.
+    expect(await dropAndPost()).toMatchObject({ ping: false });
+    await backAndPost();
+
+    // A silent line does not restart the window: one due a moment before the
+    // first ping's 15 minutes end is silent, and pings once they have.
+    h.advance(firstPingAt + PUSH_NOTICE_MIN_INTERVAL_MS - PUSH_OFFLINE_GRACE_MS - 1 - h.now());
+    h.pushDrop();
+    h.graceOver();
+    expect(h.core.getDuePushNotice()).toMatchObject({ kind: "offline", ...named, ping: false });
+    h.advance(1);
+    const third = h.core.getDuePushNotice()!;
+    expect(third).toMatchObject({ kind: "offline", ...named, ping: true });
+    await h.core.recordPushNoticePosted(third, { channelId: "log" });
+    await backAndPost();
+
+    // And that ping starts a new window.
+    expect(await dropAndPost()).toMatchObject({ ping: false });
   });
 
   it("push drops when every offline alarm server is already flagged: the plain silent line", async () => {

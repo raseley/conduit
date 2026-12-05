@@ -772,6 +772,14 @@ export class BotCore extends EventEmitter {
   private pendingRecovered: { rejectedSince: number } | undefined;
   /** When the last `offline` notice was posted, for the 15-minute limit. */
   private lastOfflineNoticeAt: number | undefined;
+  /**
+   * When the last `offline` notice that pinged the admins about offline alarm
+   * servers was posted: the next pings no sooner than 15 minutes later, so a
+   * flapping push connection does not ping on every cycle. In memory, as the
+   * 15-minute limit and the flags it goes with are (the persisted notice
+   * record is dropped at every "back", so it cannot carry it).
+   */
+  private lastAlarmPingAt: number | undefined;
   /** Wakes when the 15-minute limit lets a held-back `offline` notice go out. */
   private pushNoticeTimer: unknown;
   /** The notice last announced with `pushNoticeDue`, so each is announced once. */
@@ -913,6 +921,7 @@ export class BotCore extends EventEmitter {
     this.pendingRecovered = undefined;
     this.pushRejectedSince = undefined;
     this.lastOfflineNoticeAt = undefined;
+    this.lastAlarmPingAt = undefined;
     this.lastDueNoticeKey = undefined;
     this.frameRecords.clear();
     this.alarmFlags.clear();
@@ -1933,6 +1942,10 @@ export class BotCore extends EventEmitter {
         this.lastOfflineNoticeAt === undefined
           ? undefined
           : this.lastOfflineNoticeAt + PUSH_NOTICE_MIN_INTERVAL_MS,
+      alarmPingAllowedAt:
+        this.lastAlarmPingAt === undefined
+          ? undefined
+          : this.lastAlarmPingAt + PUSH_NOTICE_MIN_INTERVAL_MS,
       now: this.now(),
       steamNoticeSent: this.steamNoticeSent(),
       alarms: this.alarmNoticeInput(),
@@ -1970,13 +1983,18 @@ export class BotCore extends EventEmitter {
       // Only once saved: a notice whose record was lost stays due, since a
       // repeated line is better than a closing line that never comes.
       if (notice.kind === "offline") this.lastOfflineNoticeAt = this.now();
+      if (notice.kind === "offline" && notice.ping === true) this.lastAlarmPingAt = this.now();
       if (notice.kind === "recovered") this.pendingRecovered = undefined;
       // The alarm servers it named are now told no alarm alert can reach
       // Discord; a "back" line tells them it can again.
       if (notice.kind === "offline") this.flagAlarmServers(notice.alarmServers, notice.since);
       if (notice.kind === "back") this.alarmFlags.clear();
       this.log.info(
-        { kind: notice.kind, alarmServers: alarmServerIds(notice) },
+        {
+          kind: notice.kind,
+          alarmServers: alarmServerIds(notice),
+          ...(notice.kind === "offline" && notice.ping !== undefined ? { ping: notice.ping } : {}),
+        },
         "push notice posted",
       );
     } catch (err) {
