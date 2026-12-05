@@ -5607,15 +5607,51 @@ describe("BotCore alarm pushes: fresh, on a server watched since before it was s
     expect(h.shown).toHaveLength(1);
   });
 
-  it("Conduit stopping shows a push still held", async () => {
-    const h = await alarmCore();
-    await h.core.connectServer("a");
-    h.advance(WATCHED_LONG_MS);
-    h.push();
-    expect(h.shown).toEqual([]);
-    await h.core.stop();
-    expect(h.shown).toMatchObject([{ serverId: "a", late: false }]);
-  });
+  for (const [action, why] of [
+    ["stop", "Conduit is stopping"],
+    ["reset", "Conduit is being reset"],
+  ] as const) {
+    it(`a ${action}() drops a push still held, unresolved: no line, no Pushover, no backstop`, async () => {
+      const pushover = vi.fn(async () => {});
+      const h = await alarmCore(
+        { entities: [alarmEntity("a", 7, { pushoverSeverity: "high" })] },
+        { pushover, config: PUSHOVER_CONFIG },
+      );
+      await h.core.connectServer("a");
+      h.advance(WATCHED_LONG_MS);
+      h.push({ sentAt: WATCHED_AT });
+      expect(h.shown).toEqual([]);
+      h.advance(250);
+
+      await h.core[action]();
+      await flushMicrotasks();
+
+      expect(h.shown).toEqual([]);
+      expect(pushover).not.toHaveBeenCalled();
+      expect(
+        h.logger.logged(
+          "info",
+          "alarm push dropped unresolved: Conduit stopped or was reset while it was held",
+        ),
+      ).toEqual([
+        {
+          decision: "droppedUnresolved",
+          serverId: "a",
+          sentAt: WATCHED_AT,
+          receivedAt: WATCHED_AT,
+          lateMs: 0,
+          heldMs: 250,
+          why,
+        },
+      ]);
+      // Its backstop went with it.
+      expect([...h.timers.pending.values()].some((t) => t.ms === ALARM_PUSH_HOLD_MS)).toBe(false);
+      h.timers.fire(ALARM_PUSH_HOLD_MS);
+      await flushMicrotasks();
+      expect(h.shown).toEqual([]);
+      expect(pushover).not.toHaveBeenCalled();
+    });
+  }
 });
 
 describe("BotCore alarm pushes: a server that is not watched", () => {

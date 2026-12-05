@@ -876,9 +876,9 @@ export class BotCore extends EventEmitter {
     }
     this.connection.clear();
     this.pairedThisSession.clear();
-    // A held alarm push is shown rather than lost with the line that would
-    // have hidden it; the record and flags belong to this session's lines.
-    this.showAllHeldAlarmPushes("Conduit is stopping");
+    // A held alarm push is dropped, unresolved (see dropAllHeldAlarmPushes);
+    // the record and flags belong to this session's lines.
+    this.dropAllHeldAlarmPushes("Conduit is stopping");
     this.frameRecords.clear();
     this.alarmFlags.clear();
     // Every client is told to disconnect, and forgotten, before the first
@@ -923,6 +923,9 @@ export class BotCore extends EventEmitter {
     this.lastOfflineNoticeAt = undefined;
     this.lastAlarmPingAt = undefined;
     this.lastDueNoticeKey = undefined;
+    // The host always runs stop() first, which drops them; this is for safety,
+    // so no backstop fires after the wipe and shows a push for a server gone.
+    this.dropAllHeldAlarmPushes("Conduit is being reset");
     this.frameRecords.clear();
     this.alarmFlags.clear();
     this.log.info({}, "bot-core: state reset");
@@ -2416,14 +2419,18 @@ export class BotCore extends EventEmitter {
     }
   }
 
-  /** Show every held push (Conduit is stopping: no frame will come to hide them). */
-  private showAllHeldAlarmPushes(why: string): void {
+  /**
+   * Drop every held push, unresolved: logged, its backstop cancelled, but no
+   * `alarmPushShown` and no Pushover. A push is held only while its server is
+   * watched, so the alarm's broadcast has most likely already alerted; and
+   * Conduit is quitting (the host detaches the Discord adapter before it stops
+   * bot-core), so "showing" it would reach no Discord line and only send an
+   * unnamed Pushover while quitting.
+   */
+  private dropAllHeldAlarmPushes(why: string): void {
     for (const serverId of [...this.heldAlarmPushes.keys()]) {
       for (const held of this.takeHeldAlarmPushes(serverId)) {
-        this.logAlarmPush("shownAtStop", held.alarm, { why });
-        const server = this.store.getServer(serverId);
-        if (server) this.showFreshAlarmPush(server, held.alarm);
-        else this.showUnpairedHeldPush(held.alarm);
+        this.logAlarmPush("droppedUnresolved", held.alarm, { why });
       }
     }
   }
@@ -2512,7 +2519,7 @@ export class BotCore extends EventEmitter {
         ...(sentAt !== undefined ? { lateMs: receivedAt - sentAt } : {}),
         ...(decision.startsWith("shownAfter") ||
         decision === "hiddenAfterFrame" ||
-        decision === "shownAtStop"
+        decision === "droppedUnresolved"
           ? { heldMs: this.now() - receivedAt }
           : {}),
         ...extra,
@@ -4316,7 +4323,7 @@ type AlarmPushDecision =
   | "hiddenAfterFrame"
   | "shownAfterDrop"
   | "shownAfterBackstop"
-  | "shownAtStop";
+  | "droppedUnresolved";
 
 const ALARM_PUSH_DECISION_TEXT: Record<AlarmPushDecision, string> = {
   shownUnknownServer: "shown: it names no paired server",
@@ -4328,7 +4335,7 @@ const ALARM_PUSH_DECISION_TEXT: Record<AlarmPushDecision, string> = {
   hiddenAfterFrame: "hidden: a frame followed it on the watched line",
   shownAfterDrop: "shown: the line dropped while it was held",
   shownAfterBackstop: "shown: no frame came while it was held",
-  shownAtStop: "shown: Conduit is stopping while it was held",
+  droppedUnresolved: "dropped unresolved: Conduit stopped or was reset while it was held",
 };
 
 /** The text and timings of an alarm push, as {@link AlarmPushShown} carries them. */
