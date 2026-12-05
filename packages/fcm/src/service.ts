@@ -13,7 +13,7 @@
 
 import { EventEmitter } from "node:events";
 
-import { decodePush } from "./decode.js";
+import { decodePush, type DecodedPush } from "./decode.js";
 import { AuthError, PairingError } from "./errors.js";
 import { FACEPUNCH_LOGIN_URL, RUSTPLUS_FCM_CONFIG, RUSTPLUS_FCM_SENDER_ID } from "./constants.js";
 import {
@@ -538,30 +538,15 @@ export class FcmService extends EventEmitter {
 
     try {
       const decoded = decodePush(notification);
-      // The kind and ids only: a pairing also carries its playerToken.
-      this.log.info(
-        {
-          persistentId,
-          kind: decoded.kind,
-          ...("pairing" in decoded
-            ? { serverId: decoded.pairing.id, entityId: decoded.pairing.entityId }
-            : {}),
-        },
-        "fcm: push decoded",
-      );
-      switch (decoded.kind) {
-        case "serverPairing":
-          this.emit("serverPairing", { ...decoded.pairing, ...timing });
-          break;
-        case "entityPairing":
-          this.emit("entityPairing", { ...decoded.pairing, ...timing });
-          break;
-        case "alarm":
-          this.emit("alarm", { ...decoded.alarm, ...timing });
-          break;
-        case "death":
-          this.emit("death", { ...decoded.death, ...timing });
-          break;
+      if (decoded.kind === "ignored") {
+        // A server plugin's alert on the alarm channel: not the game's smart
+        // alarm, and not malformed either. Its field shapes, never its values.
+        this.log.info(
+          { persistentId, reason: decoded.reason, payloadShape: decoded.payloadShape },
+          "fcm: push ignored: a plugin's alert, not the game's own alarm",
+        );
+      } else {
+        this.routeDecoded(decoded, persistentId, timing);
       }
     } catch (err) {
       // A bad payload must never kill the connection. Log redacted + emit.
@@ -578,6 +563,40 @@ export class FcmService extends EventEmitter {
     // Reported after routing, decoded or not: the host persists the id so a
     // restart's startListening seeds it and the push is never processed again.
     if (persistentId) this.emit("pushHandled", persistentId);
+  }
+
+  /** Log a decoded push (its kind and ids) and emit its typed event, with its timing. */
+  private routeDecoded(
+    decoded: Exclude<DecodedPush, { kind: "ignored" }>,
+    persistentId: string | undefined,
+    timing: PushTiming,
+  ): void {
+    // The kind and ids only: a pairing also carries its playerToken.
+    this.log.info(
+      {
+        persistentId,
+        kind: decoded.kind,
+        ...("pairing" in decoded
+          ? { serverId: decoded.pairing.id, entityId: decoded.pairing.entityId }
+          : {}),
+        ...("alarm" in decoded ? { serverId: decoded.alarm.serverId } : {}),
+      },
+      "fcm: push decoded",
+    );
+    switch (decoded.kind) {
+      case "serverPairing":
+        this.emit("serverPairing", { ...decoded.pairing, ...timing });
+        break;
+      case "entityPairing":
+        this.emit("entityPairing", { ...decoded.pairing, ...timing });
+        break;
+      case "alarm":
+        this.emit("alarm", { ...decoded.alarm, ...timing });
+        break;
+      case "death":
+        this.emit("death", { ...decoded.death, ...timing });
+        break;
+    }
   }
 
   // ── Credential lifecycle ───────────────────────────────────────────────────

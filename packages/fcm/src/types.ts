@@ -93,8 +93,8 @@ export interface PairingNotification extends PushTiming {
 
 /**
  * A decoded alarm push — a smart-alarm firing relayed through the Companion
- * push channel. Derived from the same pairing-push JSON envelope (it carries a
- * `title`/`message` and a server reference instead of connection details).
+ * push channel. Its `title`/`message` are the alarm's own, read from beside the
+ * push's JSON `body`; the body names the server, never which alarm fired.
  */
 export interface AlarmNotification extends PushTiming {
   title: string;
