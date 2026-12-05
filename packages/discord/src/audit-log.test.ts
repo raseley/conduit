@@ -233,6 +233,19 @@ describe("alarm push and alarm watch formatting", () => {
     );
   });
 
+  it("breaks @everyone and @here in the server's name and the alarm's text, so they never ping", () => {
+    expect(
+      auditAlarmPush({
+        ...push,
+        serverName: "@everyone server",
+        title: "@here",
+        message: "raid @EVERYONE",
+      }),
+    ).toBe(
+      `[14:03:05] 🚨 Rust+ alarm notification while Conduit wasn't connected to _@\u200beveryone server_, sent ${ts(SENT)}: "@\u200bhere — raid @\u200bEVERYONE" (Rust+ doesn't say which alarm)`,
+    );
+  });
+
   it("a server offline with push healthy says its alarm notifications will be posted here", () => {
     expect(
       auditAlarmServerOffline({ time: t, serverName: "Rusty", since: SENT, pushDown: false }),

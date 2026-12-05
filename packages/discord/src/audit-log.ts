@@ -210,6 +210,15 @@ export interface AlarmServerName {
 }
 
 /** A server's name in italics, as the alarm lines name it (its markdown escaped). */
+/**
+ * `text` with `@everyone` and `@here` broken by a zero-width space, so a line
+ * sent with `@here` allowed cannot ping everyone through text Conduit did not
+ * write (a server's name, an alarm's title or message from the game).
+ */
+function noMassMention(text: string): string {
+  return text.replace(/@(everyone|here)/gi, "@\u200b$1");
+}
+
 function italicName(name: string): string {
   return `_${escapeMarkdown(name)}_`;
 }
@@ -289,6 +298,8 @@ export function auditPushBack(args: {
  * - `late`: Google held it while Conduit was not listening; says how late
  *   (`receivedAt - sentAt`). A fresh one says the push cannot name the alarm.
  * - `sentAt` absent: no "sent" time (nothing said when it was sent).
+ * - The line may be sent with `@here` allowed: `@everyone`/`@here` in the
+ *   server's name or the alarm's text are broken, so they never ping.
  */
 export function auditAlarmPush(args: {
   time: Date;
@@ -302,14 +313,14 @@ export function auditAlarmPush(args: {
 }): string {
   const where =
     args.serverName !== undefined
-      ? ` while Conduit wasn't connected to ${italicName(args.serverName)}`
+      ? ` while Conduit wasn't connected to ${italicName(noMassMention(args.serverName))}`
       : "";
   const sent = args.sentAt !== undefined ? `, sent ${discordTime(args.sentAt, "t")}` : "";
   const late =
     args.late && args.sentAt !== undefined
       ? `, delivered ${formatOutage(args.receivedAt - args.sentAt)} late`
       : "";
-  const words = args.message ? `${args.title} — ${args.message}` : args.title;
+  const words = noMassMention(args.message ? `${args.title} — ${args.message}` : args.title);
   const tail =
     args.serverName !== undefined
       ? args.late

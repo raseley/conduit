@@ -2172,9 +2172,17 @@ export class BotCore extends EventEmitter {
     this.updateDueNotice();
   }
 
-  /** Whether the push connection is connected right now (the raw state, not the health). */
+  /**
+   * Whether the push connection is up right now: connected (the raw state, so
+   * mid-reconnect is down), and not a login still proving itself after an
+   * outage the health shows. Such a login is still the reconnect: if it drops
+   * again within that outage, the outage's line is already posted and no new
+   * one would name a server a line had called covered by push.
+   */
   private pushConnected(): boolean {
-    return this.pushListener?.open === true && this.pushStatus?.state === "connected";
+    if (this.pushListener?.open !== true || this.pushStatus?.state !== "connected") return false;
+    const { level } = this.pushHealth;
+    return level === "listening" || level === "connecting";
   }
 
   /** Set the "already said" flag of each server, keeping an earlier push-down time. */
@@ -3767,6 +3775,9 @@ export class BotCore extends EventEmitter {
       // A deliberate disconnect emits no `disconnected`; report the gap ourselves,
       // so a reconnect that fails turns `offline` after the grace period.
       this.markDropped(serverId, "reconnecting with new credentials");
+      // The line dropped: a push held for it is shown now, not hidden by a
+      // frame on the new client's line (the broadcast it waited on died here).
+      this.onAlarmLineReset(serverId, true);
       try {
         await this.connectServer(serverId);
       } catch (err) {
@@ -3786,6 +3797,9 @@ export class BotCore extends EventEmitter {
     this.markDropped(serverId, why);
     this.clearAutoTimersForServer(serverId);
     this.log.info({ serverId }, `rust+ client replaced: ${why}`);
+    // A deliberate disconnect emits no `disconnected`: show a push held for
+    // this line now, before the next client's first frame could hide it.
+    this.onAlarmLineReset(serverId, true);
     try {
       await managed.client.disconnect();
     } catch (err) {

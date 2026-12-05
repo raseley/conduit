@@ -5406,6 +5406,21 @@ describe("adapter: alarm pushes and alarm watching", () => {
       expect(h.core.pushNoticesRecorded.map((r) => r.channelId)).toEqual(["log-chan"]);
     });
 
+    it("after a push blip, with no logging channel, the back line goes to the control channel, as the ⚠️ line did", async () => {
+      const h = await alarmHarness({ config: { loggingChannelId: undefined } });
+      h.core.setDuePushNotice({
+        kind: "back",
+        since: SENT,
+        backAt: SENT + 30_000,
+        alarmServers: servers,
+      });
+      await h.settle();
+      expect(h.chan.lines()).toEqual([
+        expect.stringContaining("🟢 Push notifications back after 1 min."),
+      ]);
+      expect(h.core.pushNoticesRecorded.map((r) => r.channelId)).toEqual(["control-chan"]);
+    });
+
     it("a server's ⚠️ line is posted and recorded before the next push notice is read", async () => {
       const h = await alarmHarness();
       // As bot-core: once the ⚠️ line saying push is down too is recorded, the

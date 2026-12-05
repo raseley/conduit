@@ -5554,6 +5554,38 @@ describe("BotCore alarm pushes: fresh, on a watched server (the hold rule)", () 
     expect(h.shown).toMatchObject([{ serverId: "b" }]);
   });
 
+  it("a re-pair that replaces the client shows a push held for the old line; the new line's first frame hides nothing", async () => {
+    const h = await alarmCore({ credentials: makeStoredCreds() });
+    await h.core.connectServer("a");
+    const old = h.clientFor("a");
+    // As the real client: a deliberate disconnect emits no `disconnected`.
+    old.disconnect.mockImplementation(async () => {});
+    h.push();
+
+    h.fcm.emit("serverPairing", makePairing({ id: "a", playerToken: "tok-new" }));
+    await flushMicrotasks();
+    expect(h.shown).toMatchObject([{ serverId: "a", late: false }]);
+
+    await h.core.connectServer("a");
+    h.clients.at(-1)!.emit("frameReceived", { at: h.now() });
+    expect(h.shown).toHaveLength(1);
+    expect(
+      h.logger.logged("info", "alarm push hidden: a frame followed it on the watched line"),
+    ).toEqual([]);
+  });
+
+  it("a reconnect for new credentials shows a push held for the old line", async () => {
+    const h = await alarmCore({ credentials: makeStoredCreds() });
+    await h.core.connectServer("a");
+    h.clientFor("a").disconnect.mockImplementation(async () => {});
+    h.push();
+
+    await h.core.refreshCredentials();
+    expect(h.shown).toMatchObject([{ serverId: "a", late: false }]);
+    h.frame();
+    expect(h.shown).toHaveLength(1);
+  });
+
   it("Conduit stopping shows a push still held", async () => {
     const h = await alarmCore();
     await h.core.connectServer("a");
@@ -6181,6 +6213,42 @@ describe("BotCore alarm watch notices with the push notices", () => {
     h.serverBack();
     h.pushUp();
     expect(h.core.getDuePushNotice()).toBeUndefined();
+  });
+
+  it("a login still proving itself after a posted push outage counts as down: the line flags the server, and a drop in the same outage leaves it named", async () => {
+    const h = await alarmWatchCore();
+    h.pushUp();
+    await h.core.connectServer("a");
+    const pushDownAt = h.now();
+    h.pushDrop();
+    h.graceOver();
+    await h.core.recordPushNoticePosted(h.core.getDuePushNotice()!, { channelId: "log" });
+
+    // The server drops; push logs in again, but the login has not held when
+    // the server's grace runs out.
+    h.serverDrop();
+    h.advance(SERVER_OFFLINE_GRACE_MS - 5_000);
+    h.login();
+    h.advance(5_000);
+    fireOne(h.timers, SERVER_OFFLINE_GRACE_MS);
+    expect(h.watch.at(-1)).toMatchObject({
+      kind: "serverOffline",
+      serverId: "a",
+      pushDown: true,
+      pushDownSince: pushDownAt,
+    });
+    h.core.recordAlarmWatchPosted(h.watch.at(-1)!);
+
+    // Push drops again within the same outage: the server's line already said
+    // no alarm alert can reach Discord, and push coming back says it can again.
+    h.pushDrop();
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+    h.pushUp();
+    expect(h.core.getDuePushNotice()).toMatchObject({
+      kind: "back",
+      channelId: "log",
+      alarmServers: [{ serverId: "a", serverName: "Server a" }],
+    });
   });
 
   it("a second alarm server going offline during a flagged outage gets its own push-down line", async () => {

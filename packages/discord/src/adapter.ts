@@ -4582,7 +4582,8 @@ export class DiscordAdapter {
    *   naming alarm servers (`alarmServers`) is the one word that no alarm
    *   alert for them can reach Discord: notifying, pinging the admin roles, in
    *   the logging channel or the control channel when there is none. A `back`
-   *   naming them stays silent.
+   *   naming them stays silent, and with no `offline` before it goes where
+   *   their ⚠️ lines did (the logging channel, else the control channel).
    * - `rejected`: notifying, pinging the admin roles, in the logging channel or
    *   the control channel when there is none, as the Steam sign-in notice is.
    *   When that notice already asked for the same sign-in and this session
@@ -4619,7 +4620,13 @@ export class DiscordAdapter {
         return posted ? channelId : undefined;
       }
       case "back":
-        channelId = notice.channelId ?? config.loggingChannelId;
+        // One naming alarm servers closes a line that fell back to the control
+        // channel (their ⚠️ line, after a blip with no offline line): so does it.
+        channelId =
+          notice.channelId ??
+          (notice.alarmServers && notice.alarmServers.length > 0
+            ? (config.loggingChannelId ?? config.controlChannelId)
+            : config.loggingChannelId);
         if (!channelId) break;
         posted = Boolean(await this.sendText(channelId, auditPushBack({ time, ...notice })));
         return posted ? channelId : undefined;
