@@ -4,6 +4,7 @@ import type { DeviceCandidate, PushStatus } from "@conduit/fcm";
 import { describe, it, expect, vi } from "vitest";
 
 import {
+  ALARM_FRAME_WINDOW_MS,
   BotCore,
   InMemoryStateStore,
   severityToPriority,
@@ -645,7 +646,7 @@ describe("@conduit/bot-core", () => {
     expect(pushover).toHaveBeenCalledWith(expect.objectContaining({ priority: 0 }));
   });
 
-  it("an alarm push for a watched server is hidden by the next frame on its line", async () => {
+  it("an alarm push for a server watched since 30 s before it was sent is hidden by the next frame on its line", async () => {
     const alarm: PairedEntity = { serverId: SERVER.id, entityId: 7, entityType: "alarm" };
     const { fcm, core, fake } = setup({ servers: [SERVER], entities: [alarm] });
     await core.start();
@@ -654,8 +655,11 @@ describe("@conduit/bot-core", () => {
     const seen: AlarmPushShown[] = [];
     core.on("alarmPushShown", (a) => seen.push(a));
 
-    fcm.emit("alarm", { title: "Alarm", message: "", serverId: SERVER.id, receivedAt: 1_000 });
-    fake.emit("frameReceived", { at: 1_001 });
+    // The core's clock is the real one: a push received (with no send time)
+    // 30 s after the server became watched.
+    const receivedAt = Date.now() + ALARM_FRAME_WINDOW_MS;
+    fcm.emit("alarm", { title: "Alarm", message: "", serverId: SERVER.id, receivedAt });
+    fake.emit("frameReceived", { at: receivedAt + 1 });
 
     expect(seen).toEqual([]);
   });

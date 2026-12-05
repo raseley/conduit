@@ -295,10 +295,12 @@ export interface BotCoreEventMap {
    * {@link AlarmPushShown}). The game server connection is the alarm alert
    * source (`entityChanged`); a push is shown only when that connection could
    * not have alerted the firing: the push names no paired server, it is late
-   * and the server's frame record does not show its line watched when it was
-   * sent, or it is fresh and the server is not watched (or its held push saw
-   * the line drop, or no frame within {@link ALARM_PUSH_HOLD_MS}). bot-core has
-   * already sent any Pushover notification for it.
+   * and the server's frame record does not show its line already watched when
+   * it was sent, or it is fresh and the server is not watched, or has been
+   * watched only since {@link ALARM_FRAME_WINDOW_MS} before it was sent or
+   * later (or its held push saw the line drop, or no frame within
+   * {@link ALARM_PUSH_HOLD_MS}). bot-core has already sent any Pushover
+   * notification for it.
    */
   alarmPushShown: [AlarmPushShown];
   /**
@@ -2124,6 +2126,28 @@ export class BotCore extends EventEmitter {
   // alerted. If the line drops or is declared dead before a frame comes, the
   // broadcast may have been lost with it, so the push is shown.
   //
+  // That holds only for a firing the line was already watched for. An alarm
+  // that fires while the line is down has its broadcast lost with the line,
+  // and its push can arrive after the line is back and re-subscribed (Google
+  // delivers a push late while it cannot reach Conduit). So both rules ask
+  // whether the server was already watched when the push was sent, by a
+  // margin of ALARM_FRAME_WINDOW_MS (30 s): a fresh push is held only if the
+  // server's current watched stretch began at or before `sent - 30 s`, and a
+  // late push is hidden only if a recorded watched interval began at or
+  // before `sentAt - 30 s` and was still alive at `sentAt`. The send time is
+  // Google's clock and the watched stretch the PC's, which is not synced
+  // (seen about 2 s behind and drifting): the margin covers that. For a fresh
+  // push, `sent` is `min(sentAt ?? receivedAt, receivedAt)`: a PC clock behind
+  // Google's makes `sentAt` read in the PC's future, and a push was not sent
+  // after it arrived, so the clamp gives a floor that needs no clock
+  // agreement (a push with no send time uses its arrival). A watched stretch
+  // starts the moment the server becomes watched (FrameRecord.watchStarted),
+  // not at its next frame, which on an idle line can be 20 s later and would
+  // widen the window in which a firing is posted twice. That is the cost: an
+  // alarm that fires within 30 s after a re-watch can be posted twice (its
+  // broadcast, and its push without the alarm's name), accepted because it
+  // fails safe where hiding it would fail silent.
+  //
   // "Down" is the live socket (`client.connected`), never the 60 s status: the
   // grace period keeps a server `reconnecting` while its socket is gone, and
   // no broadcast arrives meanwhile.
@@ -2142,7 +2166,8 @@ export class BotCore extends EventEmitter {
    * socket), the re-subscription pass since that socket opened has finished,
    * and at least one of its paired alarms was requested on that socket (the
    * server broadcasts an entity only after a `getEntityInfo`). Only then may an
-   * alarm push for it be hidden; until then the line can be busy with frames
+   * alarm push for it be hidden, and only one sent {@link ALARM_FRAME_WINDOW_MS}
+   * or more after it became so; until then the line can be busy with frames
    * while no alarm broadcast can arrive.
    */
   isAlarmWatched(serverId: string): boolean {
@@ -2249,11 +2274,12 @@ export class BotCore extends EventEmitter {
     }
     if (isLatePush(alarm)) {
       // Held by Google while Conduit was not listening: judged by when it was
-      // sent. A watched frame soon after means the line was up then, and the
-      // broadcast was alerted.
+      // sent. A line already watched then, and alive after, carried the
+      // broadcast, which was alerted. (Late by over 2 min, `sentAt` cannot be
+      // in the PC's future: no clamp.)
       const sentAt = alarm.sentAt!;
       const record = this.frameRecords.get(server.id);
-      if (record?.hasFrameIn(sentAt, sentAt + ALARM_FRAME_WINDOW_MS)) {
+      if (record?.watchedAt(sentAt)) {
         this.logAlarmPush("hiddenByRecord", alarm);
         return;
       }
@@ -2275,7 +2301,42 @@ export class BotCore extends EventEmitter {
       this.showFreshAlarmPush(server, alarm);
       return;
     }
+    // Watched now, but maybe only since the line came back after the firing,
+    // its broadcast lost while it was down: held only when the server was
+    // already watched, by the margin, when the push was sent (see above).
+    const sent = Math.min(alarm.sentAt ?? alarm.receivedAt, alarm.receivedAt);
+    const watchedSince = this.frameRecords.get(server.id)?.openSince();
+    if (watchedSince === undefined || watchedSince > sent - ALARM_FRAME_WINDOW_MS) {
+      this.logAlarmPush("shownWatchedAfterSent", alarm, {
+        ...(watchedSince !== undefined ? { watchedSince } : {}),
+      });
+      this.showFreshAlarmPush(server, alarm);
+      return;
+    }
     this.holdAlarmPush(server.id, alarm);
+  }
+
+  /**
+   * Make a change that can start a server's watched stretch (see
+   * {@link isAlarmWatched}). When it goes from not watched to watched, its
+   * frame record starts a new interval now: the moment the fresh-push hold and
+   * the late-push record measure from.
+   */
+  private changeAlarmWatch(serverId: string, change: () => void): void {
+    const wasWatched = this.isAlarmWatched(serverId);
+    change();
+    if (wasWatched || !this.isAlarmWatched(serverId)) return;
+    this.frameRecordFor(serverId).watchStarted(this.now());
+    this.log.info({ serverId }, "alarms watched");
+  }
+
+  private frameRecordFor(serverId: string): FrameRecord {
+    let record = this.frameRecords.get(serverId);
+    if (!record) {
+      record = new FrameRecord();
+      this.frameRecords.set(serverId, record);
+    }
+    return record;
   }
 
   /** Hold a fresh push for a watched server until its next frame, a drop, or the backstop. */
@@ -2320,17 +2381,8 @@ export class BotCore extends EventEmitter {
     for (const held of this.takeHeldAlarmPushes(serverId)) {
       this.logAlarmPush("hiddenAfterFrame", held.alarm);
     }
-    const watched = this.isAlarmWatched(serverId);
-    let record = this.frameRecords.get(serverId);
-    if (watched) {
-      if (!record) {
-        record = new FrameRecord();
-        this.frameRecords.set(serverId, record);
-      }
-      record.add(this.now());
-    } else {
-      record?.interrupt();
-    }
+    if (this.isAlarmWatched(serverId)) this.frameRecordFor(serverId).add(this.now());
+    else this.frameRecords.get(serverId)?.interrupt();
   }
 
   /** A server's line dropped or opened afresh: its alarms are not watched until re-subscribed. */
@@ -2832,7 +2884,7 @@ export class BotCore extends EventEmitter {
           this.log.warn({ err, serverId, entityId }, "re-subscribe getEntityInfo failed");
           continue;
         }
-        if (!overtaken()) managed.live.add(entityId);
+        if (!overtaken()) this.changeAlarmWatch(serverId, () => managed.live.add(entityId));
         // Arm-on-connect: a switch already sitting in its trigger state should
         // begin its auto-revert countdown immediately, not wait for a toggle.
         this.evaluateAutoTimer(serverId, entityId, info.value ?? false);
@@ -2846,8 +2898,10 @@ export class BotCore extends EventEmitter {
         continue;
       }
       // The pass on this socket is done: its alarms are watched from here on
-      // (see isAlarmWatched).
-      managed.resubscribedOpens = opens;
+      // (see isAlarmWatched), and their watched stretch starts now.
+      this.changeAlarmWatch(serverId, () => {
+        managed.resubscribedOpens = opens;
+      });
       this.log.info(
         { serverId, requested, refreshed: requested - failed, failed },
         "rust+ entities re-subscribed",
@@ -2870,7 +2924,8 @@ export class BotCore extends EventEmitter {
 
   /** `getEntityInfo` answered for an entity on the socket that was open when it was asked. */
   private noteLive(managed: ManagedClient, entityId: number, opens: number): void {
-    if (managed.opens === opens && managed.client.connected) managed.live.add(entityId);
+    if (managed.opens !== opens || !managed.client.connected) return;
+    this.changeAlarmWatch(managed.server.id, () => managed.live.add(entityId));
   }
 
   // ── operations (every Discord command lands here) ──────────────────────────
@@ -4238,6 +4293,7 @@ type AlarmPushDecision =
   | "shownLate"
   | "hiddenByRecord"
   | "shownNotWatched"
+  | "shownWatchedAfterSent"
   | "held"
   | "hiddenAfterFrame"
   | "shownAfterDrop"
@@ -4246,9 +4302,10 @@ type AlarmPushDecision =
 
 const ALARM_PUSH_DECISION_TEXT: Record<AlarmPushDecision, string> = {
   shownUnknownServer: "shown: it names no paired server",
-  shownLate: "shown late: no watched frame recorded soon after it was sent",
+  shownLate: "shown late: the frame record does not show the line watched when it was sent",
   hiddenByRecord: "hidden: the frame record shows the line watched when it was sent",
   shownNotWatched: "shown: the server's alarms are not watched",
+  shownWatchedAfterSent: "shown: the server's alarms were not yet watched when it was sent",
   held: "held until the server's next frame",
   hiddenAfterFrame: "hidden: a frame followed it on the watched line",
   shownAfterDrop: "shown: the line dropped while it was held",

@@ -5438,14 +5438,23 @@ async function alarmCore(
 
 const PUSHOVER_CONFIG = makeConfig({ pushover: { appToken: "app", userKey: "user" } });
 
-describe("BotCore alarm pushes: fresh, on a watched server (the hold rule)", () => {
+/**
+ * How long the hold-rule tests let a server stay watched before a push: well
+ * past the 30 s margin, so a push sent then may be held (the line was watched
+ * when it was sent).
+ */
+const WATCHED_LONG_MS = 2 * ALARM_FRAME_WINDOW_MS;
+const WATCHED_AT = CLOCK_NOW + WATCHED_LONG_MS;
+
+describe("BotCore alarm pushes: fresh, on a server watched since before it was sent (the hold rule)", () => {
   it("is held, and hidden by the next frame on the line", async () => {
     const pushover = vi.fn(async () => {});
     const h = await alarmCore({}, { pushover, config: PUSHOVER_CONFIG });
     await h.core.connectServer("a");
     expect(h.core.isAlarmWatched("a")).toBe(true);
+    h.advance(WATCHED_LONG_MS);
 
-    h.push({ sentAt: CLOCK_NOW });
+    h.push({ sentAt: WATCHED_AT });
     expect(h.shown).toEqual([]);
     h.advance(150);
     h.frame();
@@ -5460,8 +5469,8 @@ describe("BotCore alarm pushes: fresh, on a watched server (the hold rule)", () 
       {
         decision: "hiddenAfterFrame",
         serverId: "a",
-        sentAt: CLOCK_NOW,
-        receivedAt: CLOCK_NOW,
+        sentAt: WATCHED_AT,
+        receivedAt: WATCHED_AT,
         lateMs: 0,
         heldMs: 150,
       },
@@ -5477,7 +5486,9 @@ describe("BotCore alarm pushes: fresh, on a watched server (the hold rule)", () 
       { pushover, config: PUSHOVER_CONFIG },
     );
     await h.core.connectServer("a");
-    h.push({ sentAt: CLOCK_NOW - 500 });
+    h.advance(WATCHED_LONG_MS);
+    h.push({ sentAt: WATCHED_AT - 500 });
+    expect(h.shown).toEqual([]);
 
     h.drop();
     await flushMicrotasks();
@@ -5488,8 +5499,8 @@ describe("BotCore alarm pushes: fresh, on a watched server (the hold rule)", () 
         serverName: "Server a",
         title: "Alarm",
         message: "Your base is under attack!",
-        sentAt: CLOCK_NOW - 500,
-        receivedAt: CLOCK_NOW,
+        sentAt: WATCHED_AT - 500,
+        receivedAt: WATCHED_AT,
         late: false,
         level: "active",
         pushoverSeverity: "high",
@@ -5506,6 +5517,7 @@ describe("BotCore alarm pushes: fresh, on a watched server (the hold rule)", () 
   it("is shown after 60 s when neither a frame nor a drop came", async () => {
     const h = await alarmCore();
     await h.core.connectServer("a");
+    h.advance(WATCHED_LONG_MS);
     h.push();
     expect(h.timers.armedDelays).toContain(ALARM_PUSH_HOLD_MS);
 
@@ -5524,7 +5536,9 @@ describe("BotCore alarm pushes: fresh, on a watched server (the hold rule)", () 
   it("a push with no send time is fresh: held, and hidden by a frame", async () => {
     const h = await alarmCore();
     await h.core.connectServer("a");
+    h.advance(WATCHED_LONG_MS);
     h.push({ sentAt: undefined });
+    expect(h.timers.armedDelays).toContain(ALARM_PUSH_HOLD_MS);
     h.frame();
     expect(h.shown).toEqual([]);
   });
@@ -5532,9 +5546,11 @@ describe("BotCore alarm pushes: fresh, on a watched server (the hold rule)", () 
   it("a push that reads as sent in the future is fresh (the PC clock runs behind Google's)", async () => {
     const h = await alarmCore();
     await h.core.connectServer("a");
-    h.push({ sentAt: CLOCK_NOW + 1_658 });
+    h.advance(WATCHED_LONG_MS);
+    h.push({ sentAt: WATCHED_AT + 1_658 });
+    expect(h.shown).toEqual([]);
     h.drop();
-    expect(h.shown).toMatchObject([{ late: false, sentAt: CLOCK_NOW + 1_658 }]);
+    expect(h.shown).toMatchObject([{ late: false, sentAt: WATCHED_AT + 1_658 }]);
   });
 
   it("a frame hides every push held for its server, and only for its server", async () => {
@@ -5544,6 +5560,7 @@ describe("BotCore alarm pushes: fresh, on a watched server (the hold rule)", () 
     });
     await h.core.connectServer("a");
     await h.core.connectServer("b");
+    h.advance(WATCHED_LONG_MS);
     h.push();
     h.push();
     h.push({ serverId: "b" });
@@ -5557,10 +5574,12 @@ describe("BotCore alarm pushes: fresh, on a watched server (the hold rule)", () 
   it("a re-pair that replaces the client shows a push held for the old line; the new line's first frame hides nothing", async () => {
     const h = await alarmCore({ credentials: makeStoredCreds() });
     await h.core.connectServer("a");
+    h.advance(WATCHED_LONG_MS);
     const old = h.clientFor("a");
     // As the real client: a deliberate disconnect emits no `disconnected`.
     old.disconnect.mockImplementation(async () => {});
     h.push();
+    expect(h.shown).toEqual([]);
 
     h.fcm.emit("serverPairing", makePairing({ id: "a", playerToken: "tok-new" }));
     await flushMicrotasks();
@@ -5577,8 +5596,10 @@ describe("BotCore alarm pushes: fresh, on a watched server (the hold rule)", () 
   it("a reconnect for new credentials shows a push held for the old line", async () => {
     const h = await alarmCore({ credentials: makeStoredCreds() });
     await h.core.connectServer("a");
+    h.advance(WATCHED_LONG_MS);
     h.clientFor("a").disconnect.mockImplementation(async () => {});
     h.push();
+    expect(h.shown).toEqual([]);
 
     await h.core.refreshCredentials();
     expect(h.shown).toMatchObject([{ serverId: "a", late: false }]);
@@ -5589,7 +5610,9 @@ describe("BotCore alarm pushes: fresh, on a watched server (the hold rule)", () 
   it("Conduit stopping shows a push still held", async () => {
     const h = await alarmCore();
     await h.core.connectServer("a");
+    h.advance(WATCHED_LONG_MS);
     h.push();
+    expect(h.shown).toEqual([]);
     await h.core.stop();
     expect(h.shown).toMatchObject([{ serverId: "a", late: false }]);
   });
@@ -5679,9 +5702,12 @@ describe("BotCore alarm pushes: a server that is not watched", () => {
 describe("BotCore alarm pushes: late (held by Google), judged by the frame record", () => {
   const LATE = 10 * 60_000;
 
-  it("hidden when a watched frame came within 30 s after it was sent", async () => {
+  it("hidden when the line was watched from 30 s before it was sent and a watched frame came within 30 s after", async () => {
     const h = await alarmCore();
     await h.core.connectServer("a");
+    h.advance(20_000);
+    h.frame();
+    h.advance(10_000);
     const sentAt = h.now();
     h.advance(20_000);
     h.frame();
@@ -5738,15 +5764,27 @@ describe("BotCore alarm pushes: late (held by Google), judged by the frame recor
 
   it("shown late when there is no record (Conduit was closed or restarted)", async () => {
     const h = await alarmCore();
+    h.push({ sentAt: h.now() - LATE });
+    expect(h.shown).toMatchObject([{ late: true, level: "silent" }]);
+    expect(
+      h.logger.logged(
+        "info",
+        "alarm push shown late: the frame record does not show the line watched when it was sent",
+      ),
+    ).toEqual([expect.objectContaining({ decision: "shownLate", recorded: false })]);
+  });
+
+  it("shown late when the record begins after it was sent (Conduit restarted, then connected)", async () => {
+    const h = await alarmCore();
     await h.core.connectServer("a");
     h.push({ sentAt: h.now() - LATE });
     expect(h.shown).toMatchObject([{ late: true, level: "silent" }]);
     expect(
       h.logger.logged(
         "info",
-        "alarm push shown late: no watched frame recorded soon after it was sent",
+        "alarm push shown late: the frame record does not show the line watched when it was sent",
       ),
-    ).toEqual([expect.objectContaining({ decision: "shownLate", recorded: false })]);
+    ).toEqual([expect.objectContaining({ decision: "shownLate", recorded: true })]);
   });
 
   it("the record starts only once the server is watched: frames during the re-subscription pass do not count", async () => {
@@ -5790,6 +5828,183 @@ describe("BotCore alarm pushes: late (held by Google), judged by the frame recor
     h.advance(LATE);
     h.push({ sentAt });
     expect(h.shown).toMatchObject([{ late: true }]);
+  });
+});
+
+describe("BotCore alarm pushes: hidden only if the server was already watched when it was sent", () => {
+  const LATE = 10 * 60_000;
+  const FRESH_SHOWN = "alarm push shown: the server's alarms were not yet watched when it was sent";
+
+  /** Server "a"'s dropped line opens again, and its re-subscription pass completes. */
+  async function reconnect(h: Awaited<ReturnType<typeof alarmCore>>): Promise<void> {
+    const client = h.clientFor("a");
+    client.connected = true;
+    client.emit("connected");
+    await flushMicrotasks();
+    expect(h.core.isAlarmWatched("a")).toBe(true);
+  }
+
+  it("fresh: an alarm that fired while the line was down, its push arriving once the line is back and re-subscribed, is shown at once", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    h.advance(WATCHED_LONG_MS);
+    h.frame();
+    h.drop();
+    // It fires now: its broadcast is lost with the line.
+    const sentAt = h.now();
+    h.advance(50);
+    await reconnect(h);
+
+    h.push({ sentAt });
+    h.frame();
+
+    expect(h.shown).toMatchObject([{ serverId: "a", late: false, sentAt }]);
+    expect(h.logger.logged("info", FRESH_SHOWN)).toEqual([
+      expect.objectContaining({
+        decision: "shownWatchedAfterSent",
+        sentAt,
+        watchedSince: sentAt + 50,
+      }),
+    ]);
+  });
+
+  it("late: an alarm that fired while the line was down is shown, though the line was watched again within 30 s after it was sent", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    h.advance(WATCHED_LONG_MS);
+    h.frame();
+    h.drop();
+    const sentAt = h.now();
+    h.advance(100);
+    await reconnect(h);
+    h.frame();
+    h.advance(20_000);
+    h.frame();
+
+    h.advance(LATE);
+    h.push({ sentAt });
+    expect(h.shown).toMatchObject([{ serverId: "a", late: true, level: "silent", sentAt }]);
+  });
+
+  it("fresh: held when the watched stretch began exactly 30 s before it was sent, shown at once 1 ms short of that", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    h.advance(ALARM_FRAME_WINDOW_MS);
+
+    h.push({ sentAt: h.now() - 1 });
+    expect(h.shown).toMatchObject([{ sentAt: h.now() - 1 }]);
+
+    h.push({ sentAt: h.now() });
+    expect(h.timers.armedDelays).toContain(ALARM_PUSH_HOLD_MS);
+    h.frame();
+    expect(h.shown).toHaveLength(1);
+  });
+
+  it("late: hidden when the watched interval began exactly 30 s before it was sent, shown 1 ms short of that", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    for (let n = 0; n < 3; n++) {
+      h.advance(20_000);
+      h.frame();
+    }
+    h.drop();
+    h.advance(LATE);
+
+    h.push({ sentAt: CLOCK_NOW + ALARM_FRAME_WINDOW_MS });
+    expect(h.shown).toEqual([]);
+    h.push({ sentAt: CLOCK_NOW + ALARM_FRAME_WINDOW_MS - 1 });
+    expect(h.shown).toMatchObject([{ late: true, sentAt: CLOCK_NOW + ALARM_FRAME_WINDOW_MS - 1 }]);
+  });
+
+  it("a send time in the PC's future (its clock behind Google's) is clamped to the arrival", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    h.advance(ALARM_FRAME_WINDOW_MS - 1_000);
+    // Unclamped, the push would read as sent 31.658 s after the watch began.
+    const sentAt = h.now() + 1_658;
+
+    h.push({ sentAt });
+
+    expect(h.shown).toMatchObject([{ late: false, sentAt, receivedAt: h.now() }]);
+    expect(h.logger.logged("info", FRESH_SHOWN)).toEqual([
+      expect.objectContaining({ decision: "shownWatchedAfterSent", watchedSince: CLOCK_NOW }),
+    ]);
+  });
+
+  it("a push with no send time is judged by its arrival", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    h.advance(ALARM_FRAME_WINDOW_MS - 1);
+    h.push({ sentAt: undefined });
+    expect(h.shown).toHaveLength(1);
+
+    h.advance(1);
+    h.push({ sentAt: undefined });
+    h.frame();
+    expect(h.shown).toHaveLength(1);
+  });
+
+  it("the watched stretch starts when the re-subscription pass completes, not at the connect or at the next frame", async () => {
+    const h = await alarmCore();
+    const pending = deferred<EntityInfo>();
+    h.clientFactory.mockImplementationOnce((options: ClientOptions) => {
+      const client = new FakeClient(options);
+      h.clients.push(client);
+      client.getEntityInfo.mockImplementationOnce(() => pending.promise);
+      return client as never;
+    });
+    const connecting = h.core.connectServer("a");
+    await flushMicrotasks();
+    h.advance(10_000);
+    h.frame();
+    pending.resolve({ entityId: 7, type: "alarm", value: false, items: [] });
+    await connecting;
+    const watchedFrom = h.now();
+    expect(h.logger.logged("info", "alarms watched")).toEqual([{ serverId: "a" }]);
+
+    // No frame since the pass completed.
+    h.advance(ALARM_FRAME_WINDOW_MS);
+    // Sent 1 ms under 30 s after it: shown, though over 30 s after the connect.
+    h.push({ sentAt: h.now() - 1 });
+    expect(h.shown).toHaveLength(1);
+    expect(h.logger.logged("info", FRESH_SHOWN)).toEqual([
+      expect.objectContaining({ watchedSince: watchedFrom }),
+    ]);
+    // Sent 30 s after it: held, with no frame having come since.
+    h.push({ sentAt: h.now() });
+    h.frame();
+    expect(h.shown).toHaveLength(1);
+
+    // The late rule measures from the same moment.
+    h.drop();
+    h.advance(LATE);
+    h.push({ sentAt: watchedFrom + ALARM_FRAME_WINDOW_MS });
+    h.push({ sentAt: watchedFrom + ALARM_FRAME_WINDOW_MS - 1 });
+    expect(h.shown).toMatchObject([
+      { late: false },
+      { late: true, sentAt: watchedFrom + ALARM_FRAME_WINDOW_MS - 1 },
+    ]);
+  });
+
+  it("a server that becomes watched when an alarm is first requested on its line starts its stretch then", async () => {
+    const h = await alarmCore({ entities: [makeEntity("a", 3)] });
+    await h.core.connectServer("a");
+    expect(h.core.isAlarmWatched("a")).toBe(false);
+    h.advance(WATCHED_LONG_MS);
+    await h.store.upsertEntity(alarmEntity("a", 7));
+    await h.core.getEntity("a", 7);
+    expect(h.core.isAlarmWatched("a")).toBe(true);
+    const watchedFrom = h.now();
+
+    h.advance(ALARM_FRAME_WINDOW_MS);
+    h.push({ sentAt: h.now() - 1 });
+    expect(h.shown).toHaveLength(1);
+    h.push({ sentAt: h.now() });
+    h.frame();
+    expect(h.shown).toHaveLength(1);
+    expect(h.logger.logged("info", FRESH_SHOWN)).toEqual([
+      expect.objectContaining({ watchedSince: watchedFrom }),
+    ]);
   });
 });
 

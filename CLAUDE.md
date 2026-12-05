@@ -150,12 +150,19 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   means its client's socket is connected (the live socket, never the 60 s status), the
   re-subscription pass since that socket opened has finished, and at least one of its paired
   alarms answered `getEntityInfo` on it (the server broadcasts only after one). A push for
-  no paired server is shown at Normal level; a late push (sent over 2 min before it
-  arrived) is shown, silent, unless the server's in-memory frame record has a watched frame
-  within 30 s after it was sent; a fresh push for an unwatched server is shown at once, at
-  the loudest level among the server's alarms, and one for a watched server is held until
-  the next frame (hidden: on its one ordered stream the server broadcasts before it
-  pushes, so no matching is needed), a drop (shown) or 60 s (shown). bot-core sends the
+  no paired server is shown at Normal level. A push is hidden only if its server was
+  already watched when it was sent, by a 30 s margin (`ALARM_FRAME_WINDOW_MS`: the PC clock
+  is not synced with Google's), since an alarm that fired while the line was down lost its
+  broadcast, and its push can arrive after the line is back. A late push (sent over 2 min
+  before it arrived) is shown, silent, unless a watched interval of the server's in-memory
+  frame record began 30 s or more before it was sent and has a frame within 30 s after; a
+  fresh push is shown at once, at the loudest level among the server's alarms, unless the
+  server is watched and its current watched stretch began 30 s or more before
+  `min(sentAt ?? receivedAt, receivedAt)`; then it is held until the next frame (hidden:
+  on its one ordered stream the server broadcasts before it pushes, so no matching is
+  needed), a drop (shown) or 60 s (shown). A watched stretch (a frame-record interval)
+  starts when the re-subscription pass completes with an alarm live; an alarm within 30 s
+  after a re-watch can be posted twice, accepted as fail safe. bot-core sends the
   Pushover for a shown fresh push. **Alarm watch notices** (`alarmWatch`): an **alarm
   server** (one with a paired alarm) going `offline`, start-up included, or coming back,
   and a wake while one exists, each emit one notice (its `serverStatusChanged` carries

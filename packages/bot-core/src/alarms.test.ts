@@ -101,18 +101,54 @@ describe("FrameRecord", () => {
     ]);
   });
 
-  it("answers whether a frame fell in a window", () => {
+  it("a watch start opens a new interval at once, even within 30 s of the last frame", () => {
     const record = new FrameRecord();
     record.add(T);
+    record.watchStarted(T + 5_000);
+    expect(record.snapshot()).toEqual([
+      { start: T, end: T },
+      { start: T + 5_000, end: T + 5_000 },
+    ]);
+    expect(record.openSince()).toBe(T + 5_000);
+    // Frames while it stays watched grow it; its start stays.
     record.add(T + 25_000);
-    // Inside the interval: a frame within 30 s of any moment in it.
-    expect(record.hasFrameIn(T + 10_000, T + 10_000 + ALARM_FRAME_WINDOW_MS)).toBe(true);
-    // Just before it starts.
-    expect(record.hasFrameIn(T - ALARM_FRAME_WINDOW_MS, T)).toBe(true);
-    // Before and after it.
-    expect(record.hasFrameIn(T - 60_000, T - 1)).toBe(false);
-    expect(record.hasFrameIn(T + 25_001, T + 60_000)).toBe(false);
-    expect(new FrameRecord().hasFrameIn(T, T + ALARM_FRAME_WINDOW_MS)).toBe(false);
+    expect(record.openSince()).toBe(T + 5_000);
+  });
+
+  it("has no open stretch when empty or interrupted", () => {
+    const record = new FrameRecord();
+    expect(record.openSince()).toBeUndefined();
+    record.watchStarted(T);
+    record.interrupt();
+    expect(record.openSince()).toBeUndefined();
+  });
+
+  it("a send time counts as watched only if an interval began 30 s or more before it and was alive at or after it", () => {
+    const record = new FrameRecord();
+    record.watchStarted(T);
+    record.add(T + 25_000);
+    record.add(T + 50_000);
+    // Began exactly 30 s before, alive after: watched.
+    expect(record.watchedAt(T + ALARM_FRAME_WINDOW_MS)).toBe(true);
+    // Began 1 ms less than 30 s before: not.
+    expect(record.watchedAt(T + ALARM_FRAME_WINDOW_MS - 1)).toBe(false);
+    // Sent while it was watched, its last frame at the send time: watched.
+    expect(record.watchedAt(T + 50_000)).toBe(true);
+    // Sent after its last frame: not (the line may have dropped).
+    expect(record.watchedAt(T + 50_001)).toBe(false);
+    expect(new FrameRecord().watchedAt(T)).toBe(false);
+  });
+
+  it("a send time is judged by one interval: an earlier one does not vouch for a later start", () => {
+    const record = new FrameRecord();
+    record.watchStarted(T);
+    record.add(T + 20_000);
+    record.interrupt();
+    record.watchStarted(T + 40_000);
+    record.add(T + 60_000);
+    // The first interval began long enough before but ended before the send;
+    // the second was alive after it but began too late.
+    expect(record.watchedAt(T + 50_000)).toBe(false);
   });
 
   it("keeps 24 hours", () => {

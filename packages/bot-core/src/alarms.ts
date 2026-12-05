@@ -10,8 +10,9 @@
  * also sends a push for every alarm firing, to every device registered for the
  * Steam account, Conduit's included. That push names the server but never the
  * alarm, so it is a backup, shown only when the connection could not have
- * alerted the firing: when the server is not _watched_ (see
- * `BotCore.isAlarmWatched`).
+ * alerted the firing: when the server was not already _watched_ (see
+ * `BotCore.isAlarmWatched`) when the push was sent, give or take
+ * {@link ALARM_FRAME_WINDOW_MS}.
  */
 
 import type { AlarmNotificationLevel, PairedEntity, PushoverSeverity } from "./types.js";
@@ -36,12 +37,18 @@ export const ALARM_PUSH_LATE_MS = 2 * 60_000;
 export const ALARM_PUSH_HOLD_MS = 60_000;
 
 /**
- * A late push is hidden when its server's frame record holds a frame within
- * this long after the push was sent: the watched line was alive then, and on it
- * the game server's broadcast for the same firing came before the push. Also
- * the most a watched line can go without a frame (the heartbeat's 20 s idle
+ * The most a watched line can go without a frame (the heartbeat's 20 s idle
  * probe plus its 10 s answer timeout), so frames this close together are one
- * stretch of liveness.
+ * stretch of liveness in the {@link FrameRecord}; a late push is hidden only
+ * when a watched interval holds a frame within this long after it was sent.
+ *
+ * Also the margin by which a server must have been watched before a push was
+ * sent for the push to be hidden (fresh or late; see `BotCore.onAlarmPush`).
+ * The push's send time is Google's clock and the watched stretch is the PC's,
+ * which is not synced (seen about 2 s behind and drifting), so a small margin
+ * could misjudge a push sent just before the line came back. The cost: an
+ * alarm that fires within this long after a server becomes watched again may
+ * be alerted twice (its broadcast, and its push), which fails safe.
  */
 export const ALARM_FRAME_WINDOW_MS = 30_000;
 
@@ -204,15 +211,21 @@ export function isLatePush(push: { sentAt?: number; receivedAt: number }): boole
 
 /**
  * One server's frame record, in memory: when its line was watched and alive.
- * Liveness intervals `[start, lastFrame]` of frames received while the server
- * was watched, two frames no more than {@link ALARM_FRAME_WINDOW_MS} apart
- * falling in one interval. An interval never spans a moment the server was not
- * watched ({@link interrupt}): the next watched frame starts a new one. Kept for
+ * Liveness intervals `[start, lastFrame]`. An interval starts when the server
+ * becomes watched ({@link watchStarted}: its re-subscription pass completes
+ * with an alarm live), not at the next frame, and grows with each frame
+ * received while it stays watched, two frames no more than
+ * {@link ALARM_FRAME_WINDOW_MS} apart falling in one interval (after a longer
+ * gap the next watched frame starts a new one). An interval never spans a
+ * moment the server was not watched ({@link interrupt}). Kept for
  * {@link FRAME_RECORD_KEEP_MS}, at most {@link FRAME_RECORD_MAX_INTERVALS}.
  *
- * It answers one question for a late push: was there a watched frame within
- * {@link ALARM_FRAME_WINDOW_MS} after it was sent? A record is lost when
- * Conduit closes, so a push from before has no record and is shown.
+ * It answers two questions: since when has the server been watched without a
+ * break ({@link openSince}, for a fresh push), and was it already watched when
+ * a late push was sent ({@link watchedAt})? Every way an interval can start
+ * late (a gap, a watch start the record did not see) only shows more pushes.
+ * A record is lost when Conduit closes, so a push from before has no record
+ * and is shown.
  */
 export class FrameRecord {
   private readonly intervals: { start: number; end: number }[] = [];
@@ -231,14 +244,36 @@ export class FrameRecord {
     this.prune(at);
   }
 
+  /** The server became watched at `at` (ms epoch): a new interval starts there. */
+  watchStarted(at: number): void {
+    this.open = false;
+    this.add(at);
+  }
+
   /** The server stopped being watched: the next watched frame starts a new interval. */
   interrupt(): void {
     this.open = false;
   }
 
-  /** Whether a watched frame arrived in `[from, to]` (both ms epoch), as far as the record goes. */
-  hasFrameIn(from: number, to: number): boolean {
-    return this.intervals.some((i) => i.start <= to && i.end >= from);
+  /**
+   * When the open interval began: the start of the server's current watched
+   * stretch, or `undefined` when no interval is open (the server is not
+   * watched, or the record has not seen it become so).
+   */
+  openSince(): number | undefined {
+    return this.open ? this.intervals.at(-1)?.start : undefined;
+  }
+
+  /**
+   * Whether the server was already watched when a push was sent at `sentAt`
+   * (ms epoch, Google's clock): an interval began at or before
+   * `sentAt - ALARM_FRAME_WINDOW_MS` and holds a frame in
+   * `[sentAt, sentAt + ALARM_FRAME_WINDOW_MS]` (given that start, a frame at or
+   * after `sentAt`). A line watched only from after that margin may have come
+   * back after the firing, its broadcast lost while it was down.
+   */
+  watchedAt(sentAt: number): boolean {
+    return this.intervals.some((i) => i.start <= sentAt - ALARM_FRAME_WINDOW_MS && i.end >= sentAt);
   }
 
   /** The intervals held, oldest first (a copy). */
