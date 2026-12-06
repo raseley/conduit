@@ -217,6 +217,24 @@ jobs:
         with:
           subject-path: out/*.exe
 
+      - name: Stage the provenance bundle
+        # The attest step writes the same Sigstore bundle GitHub stores: in-toto
+        # SLSA build provenance covering both exes, as JSON lines. Scorecards and
+        # users look for provenance attached to the Release itself, and with the
+        # file a user can check the exes with `gh attestation verify --bundle`
+        # without asking GitHub's attestation service. Skipped whenever the attest
+        # step did not run (a private repo), as there is no bundle to attach.
+        if: steps.attest.outcome == 'success'
+        env:
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          if [ ! -f "$BUNDLE_PATH" ]; then
+            echo "::error::The attest step reported no bundle file at '$BUNDLE_PATH'."
+            exit 1
+          fi
+          # The tag is v<version>; the package job checked it equals the app's version.
+          cp -- "$BUNDLE_PATH" "out/Conduit-${GITHUB_REF_NAME#v}.intoto.jsonl"
+
       - name: Check for a VirusTotal API key
         id: vt-key
         env:
@@ -285,7 +303,13 @@ jobs:
           cat notes.md
           prerelease=()
           case "$tag" in *-*) prerelease=(--prerelease) ;; esac
-          gh release create "$tag" out/*.exe out/SHA256SUMS.txt \
+          files=(out/*.exe out/SHA256SUMS.txt)
+          # Named rather than globbed, so a missing bundle fails the Release
+          # instead of shipping it without its provenance.
+          if [ "$ATTESTED" = "true" ]; then
+            files+=("out/Conduit-${tag#v}.intoto.jsonl")
+          fi
+          gh release create "$tag" "${files[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --title "Conduit $tag" \
             --notes-file notes.md \
