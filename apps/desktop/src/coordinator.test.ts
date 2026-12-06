@@ -1365,9 +1365,11 @@ describe("Coordinator", () => {
     const snap = coordinator.snapshot();
     // push + discord are "down" since we never brought the runtime online.
     expect(snap.overall).toBe("down");
-    expect(snap.rows.some((r) => r.label === "Push notifications (pairing & death notices)")).toBe(
-      true,
-    );
+    expect(
+      snap.rows.some(
+        (r) => r.label === "Push notifications (pairings, death notices & alarm backup)",
+      ),
+    ).toBe(true);
     expect(snap.rows.some((r) => r.label === "Discord gateway")).toBe(true);
   });
 
@@ -1665,7 +1667,7 @@ describe("tray rows and captions", () => {
     expect(pushStatusRow(health)).toEqual({
       id: "fcm",
       level,
-      label: "Push notifications (pairing & death notices)",
+      label: "Push notifications (pairings, death notices & alarm backup)",
       shortLabel: "Push notifications",
       caption,
     });

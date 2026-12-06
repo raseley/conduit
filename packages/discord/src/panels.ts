@@ -900,10 +900,13 @@ export function pushStatusText(health: PushHealth): string {
 }
 
 /**
- * The Server message's push line, or none: push notifications (pairings and
- * death notices) are red. "Lost" while Conduit retries by itself, with what is
- * unaffected when the server itself is connected; "stopped" when Google
- * rejects the registration and an admin must act. Nothing while listening,
+ * The Server message's push line, or none: push notifications are red. They
+ * carry new pairings and death notices, and back up alarms (a Rust+ alarm
+ * notification is posted when the server's own connection could not alert
+ * it), so the line says those are paused. "Lost" while Conduit retries by
+ * itself; "stopped" when Google rejects the registration and an admin must
+ * act. Either adds that switches and alarms still work when the server itself
+ * is connected (its connection alerts alarms). Nothing while listening,
  * connecting (under the grace period) or recovering by itself, nor while
  * stopped, which has no time to show (setup unfinished, or a reset).
  */
@@ -913,15 +916,16 @@ export function pushPanelLine(
 ): string | undefined {
   const { level, since } = health;
   if (since === undefined) return undefined;
+  const stillWork = " · switches and alarms still work";
   if (level === "unreachable" || level === "googleErrors") {
-    const lost = `-# ⚠️ Push notifications lost ${relativeTime(since)} · new pairings and death notices won't arrive`;
-    return status === "connected" ? `${lost} · switches and alarms are unaffected` : lost;
+    const lost = `-# ⚠️ Push notifications lost ${relativeTime(since)} · new pairings, death notices and the alarm backup are paused`;
+    return status === "connected" ? `${lost}${stillWork}` : lost;
   }
   if (level === "rejected") {
-    const stopped = `-# ⚠️ Push notifications stopped: rejected by Google ${relativeTime(since)} · new pairings and death notices won't arrive until an admin fixes it on the PC running Conduit`;
+    const stopped = `-# ⚠️ Push notifications stopped: rejected by Google ${relativeTime(since)} · new pairings, death notices and the alarm backup are paused until an admin fixes it on the PC running Conduit`;
     // Said only while the server is connected, as for the "lost" line: that is
     // when switches and alarms really do still work.
-    return status === "connected" ? `${stopped} · switches and alarms still work` : stopped;
+    return status === "connected" ? `${stopped}${stillWork}` : stopped;
   }
   return undefined;
 }

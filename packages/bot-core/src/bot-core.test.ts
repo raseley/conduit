@@ -25,6 +25,8 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  ALARM_FRAME_WINDOW_MS,
+  ALARM_PUSH_HOLD_MS,
   AUTH_RENEWAL_MILESTONES_MS,
   authRenewalMilestone,
   BotCore,
@@ -51,6 +53,9 @@ import {
   SWITCH_AUTO_DELAY_MIN,
   SWITCH_GROUP_MAX_MEMBERS,
   ValidationError,
+  type AlarmNotification,
+  type AlarmPushShown,
+  type AlarmWatchNotice,
   type AppConfig,
   type BotCoreEventMap,
   type ClientFactory,
@@ -5361,5 +5366,1224 @@ describe("BotCore pairing result", () => {
 
     await expect(h.core.beginPairing()).rejects.toThrow("bad device ids");
     expect(h.fcm.listenerCount("serverPairing")).toBe(baseline);
+  });
+});
+
+// ── alarm pushes ─────────────────────────────────────────────────────────────
+
+/** A paired smart alarm on a server. */
+function alarmEntity(
+  serverId: string,
+  entityId: number,
+  overrides: Partial<PairedEntity> = {},
+): PairedEntity {
+  return makeEntity(serverId, entityId, { entityType: "alarm", ...overrides });
+}
+
+/** An alarm push as fcm emits it for server "a". */
+function alarmPush(overrides: Partial<AlarmNotification> = {}): AlarmNotification {
+  return {
+    title: "Alarm",
+    message: "Your base is under attack!",
+    serverId: "a",
+    receivedAt: CLOCK_NOW,
+    ...overrides,
+  };
+}
+
+/** Fire the first pending timer armed with `ms` (the oldest), leaving the rest. */
+function fireOne(timers: RecordingTimers, ms: number): void {
+  const entry = [...timers.pending].find(([, timer]) => timer.ms === ms);
+  if (!entry) throw new Error(`no pending ${ms} ms timer`);
+  timers.pending.delete(entry[0]);
+  entry[1].cb();
+}
+
+/**
+ * A started core with server "a" and one paired alarm, a movable clock, and
+ * the alarm events recorded. `push` emits an alarm push received now.
+ */
+async function alarmCore(
+  seed: Seed = {},
+  opts: { pushover?: PushoverNotifier; config?: AppConfig } = {},
+) {
+  let clock = CLOCK_NOW;
+  const h = setup(
+    {
+      servers: [makeServer("a")],
+      entities: [alarmEntity("a", 7)],
+      ...(opts.config ? { config: opts.config } : {}),
+      ...seed,
+    },
+    { now: () => clock, pushover: opts.pushover },
+  );
+  const shown: AlarmPushShown[] = [];
+  h.core.on("alarmPushShown", (e) => shown.push(e));
+  await h.core.start();
+  return {
+    ...h,
+    shown,
+    now: () => clock,
+    advance: (ms: number) => {
+      clock += ms;
+    },
+    push: (overrides: Partial<AlarmNotification> = {}) =>
+      h.fcm.emit("alarm", alarmPush({ receivedAt: clock, ...overrides })),
+    /** A frame on server "a"'s current line. */
+    frame: () => h.clientFor("a").emit("frameReceived", { at: clock }),
+    /** Server "a"'s line drops. */
+    drop: () => h.clientFor("a").emit("disconnected", { code: 1006, reason: "gone" }),
+  };
+}
+
+const PUSHOVER_CONFIG = makeConfig({ pushover: { appToken: "app", userKey: "user" } });
+
+/**
+ * How long the hold-rule tests let a server stay watched before a push: well
+ * past the 30 s margin, so a push sent then may be held (the line was watched
+ * when it was sent).
+ */
+const WATCHED_LONG_MS = 2 * ALARM_FRAME_WINDOW_MS;
+const WATCHED_AT = CLOCK_NOW + WATCHED_LONG_MS;
+
+describe("BotCore alarm pushes: fresh, on a server watched since before it was sent (the hold rule)", () => {
+  it("is held, and hidden by the next frame on the line", async () => {
+    const pushover = vi.fn(async () => {});
+    const h = await alarmCore({}, { pushover, config: PUSHOVER_CONFIG });
+    await h.core.connectServer("a");
+    expect(h.core.isAlarmWatched("a")).toBe(true);
+    h.advance(WATCHED_LONG_MS);
+
+    h.push({ sentAt: WATCHED_AT });
+    expect(h.shown).toEqual([]);
+    h.advance(150);
+    h.frame();
+    h.timers.fire(ALARM_PUSH_HOLD_MS);
+    await flushMicrotasks();
+
+    expect(h.shown).toEqual([]);
+    expect(pushover).not.toHaveBeenCalled();
+    expect(
+      h.logger.logged("info", "alarm push hidden: a frame followed it on the watched line"),
+    ).toEqual([
+      {
+        decision: "hiddenAfterFrame",
+        serverId: "a",
+        sentAt: WATCHED_AT,
+        receivedAt: WATCHED_AT,
+        lateMs: 0,
+        heldMs: 150,
+      },
+    ]);
+  });
+
+  it("is shown, fresh and at its level, when the line drops before a frame", async () => {
+    const pushover = vi.fn(async () => {});
+    const h = await alarmCore(
+      {
+        entities: [alarmEntity("a", 7, { notificationLevel: "active", pushoverSeverity: "high" })],
+      },
+      { pushover, config: PUSHOVER_CONFIG },
+    );
+    await h.core.connectServer("a");
+    h.advance(WATCHED_LONG_MS);
+    h.push({ sentAt: WATCHED_AT - 500 });
+    expect(h.shown).toEqual([]);
+
+    h.drop();
+    await flushMicrotasks();
+
+    expect(h.shown).toEqual([
+      {
+        serverId: "a",
+        serverName: "Server a",
+        title: "Alarm",
+        message: "Your base is under attack!",
+        sentAt: WATCHED_AT - 500,
+        receivedAt: WATCHED_AT,
+        late: false,
+        level: "active",
+        pushoverSeverity: "high",
+      },
+    ]);
+    expect(pushover).toHaveBeenCalledWith(
+      expect.objectContaining({ appToken: "app", userKey: "user", priority: 1 }),
+    );
+    // Its backstop went with it: nothing is shown twice.
+    h.timers.fire(ALARM_PUSH_HOLD_MS);
+    expect(h.shown).toHaveLength(1);
+  });
+
+  it("is shown after 60 s when neither a frame nor a drop came", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    h.advance(WATCHED_LONG_MS);
+    h.push();
+    expect(h.timers.armedDelays).toContain(ALARM_PUSH_HOLD_MS);
+
+    h.advance(ALARM_PUSH_HOLD_MS);
+    h.timers.fire(ALARM_PUSH_HOLD_MS);
+
+    expect(h.shown).toMatchObject([{ serverId: "a", late: false, level: undefined }]);
+    expect(h.logger.logged("info", "alarm push shown: no frame came while it was held")).toEqual([
+      expect.objectContaining({ decision: "shownAfterBackstop", heldMs: ALARM_PUSH_HOLD_MS }),
+    ]);
+    // A frame later hides nothing more.
+    h.frame();
+    expect(h.shown).toHaveLength(1);
+  });
+
+  it("a push with no send time is fresh: held, and hidden by a frame", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    h.advance(WATCHED_LONG_MS);
+    h.push({ sentAt: undefined });
+    expect(h.timers.armedDelays).toContain(ALARM_PUSH_HOLD_MS);
+    h.frame();
+    expect(h.shown).toEqual([]);
+  });
+
+  it("a push that reads as sent in the future is fresh (the PC clock runs behind Google's)", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    h.advance(WATCHED_LONG_MS);
+    h.push({ sentAt: WATCHED_AT + 1_658 });
+    expect(h.shown).toEqual([]);
+    h.drop();
+    expect(h.shown).toMatchObject([{ late: false, sentAt: WATCHED_AT + 1_658 }]);
+  });
+
+  it("a frame hides every push held for its server, and only for its server", async () => {
+    const h = await alarmCore({
+      servers: [makeServer("a"), makeServer("b")],
+      entities: [alarmEntity("a", 7), alarmEntity("b", 8)],
+    });
+    await h.core.connectServer("a");
+    await h.core.connectServer("b");
+    h.advance(WATCHED_LONG_MS);
+    h.push();
+    h.push();
+    h.push({ serverId: "b" });
+
+    h.frame();
+    h.clientFor("b").emit("disconnected", { code: 1006, reason: "gone" });
+
+    expect(h.shown).toMatchObject([{ serverId: "b" }]);
+  });
+
+  it("a re-pair that replaces the client shows a push held for the old line; the new line's first frame hides nothing", async () => {
+    const h = await alarmCore({ credentials: makeStoredCreds() });
+    await h.core.connectServer("a");
+    h.advance(WATCHED_LONG_MS);
+    const old = h.clientFor("a");
+    // As the real client: a deliberate disconnect emits no `disconnected`.
+    old.disconnect.mockImplementation(async () => {});
+    h.push();
+    expect(h.shown).toEqual([]);
+
+    h.fcm.emit("serverPairing", makePairing({ id: "a", playerToken: "tok-new" }));
+    await flushMicrotasks();
+    expect(h.shown).toMatchObject([{ serverId: "a", late: false }]);
+
+    await h.core.connectServer("a");
+    h.clients.at(-1)!.emit("frameReceived", { at: h.now() });
+    expect(h.shown).toHaveLength(1);
+    expect(
+      h.logger.logged("info", "alarm push hidden: a frame followed it on the watched line"),
+    ).toEqual([]);
+  });
+
+  it("a reconnect for new credentials shows a push held for the old line", async () => {
+    const h = await alarmCore({ credentials: makeStoredCreds() });
+    await h.core.connectServer("a");
+    h.advance(WATCHED_LONG_MS);
+    h.clientFor("a").disconnect.mockImplementation(async () => {});
+    h.push();
+    expect(h.shown).toEqual([]);
+
+    await h.core.refreshCredentials();
+    expect(h.shown).toMatchObject([{ serverId: "a", late: false }]);
+    h.frame();
+    expect(h.shown).toHaveLength(1);
+  });
+
+  for (const [action, why] of [
+    ["stop", "Conduit is stopping"],
+    ["reset", "Conduit is being reset"],
+  ] as const) {
+    it(`a ${action}() drops a push still held, unresolved: no line, no Pushover, no backstop`, async () => {
+      const pushover = vi.fn(async () => {});
+      const h = await alarmCore(
+        { entities: [alarmEntity("a", 7, { pushoverSeverity: "high" })] },
+        { pushover, config: PUSHOVER_CONFIG },
+      );
+      await h.core.connectServer("a");
+      h.advance(WATCHED_LONG_MS);
+      h.push({ sentAt: WATCHED_AT });
+      expect(h.shown).toEqual([]);
+      h.advance(250);
+
+      await h.core[action]();
+      await flushMicrotasks();
+
+      expect(h.shown).toEqual([]);
+      expect(pushover).not.toHaveBeenCalled();
+      expect(
+        h.logger.logged(
+          "info",
+          "alarm push dropped unresolved: Conduit stopped or was reset while it was held",
+        ),
+      ).toEqual([
+        {
+          decision: "droppedUnresolved",
+          serverId: "a",
+          sentAt: WATCHED_AT,
+          receivedAt: WATCHED_AT,
+          lateMs: 0,
+          heldMs: 250,
+          why,
+        },
+      ]);
+      // Its backstop went with it.
+      expect([...h.timers.pending.values()].some((t) => t.ms === ALARM_PUSH_HOLD_MS)).toBe(false);
+      h.timers.fire(ALARM_PUSH_HOLD_MS);
+      await flushMicrotasks();
+      expect(h.shown).toEqual([]);
+      expect(pushover).not.toHaveBeenCalled();
+    });
+  }
+});
+
+describe("BotCore alarm pushes: a server that is not watched", () => {
+  it("not connected: shown at once", async () => {
+    const h = await alarmCore();
+    h.push();
+    expect(h.shown).toMatchObject([{ serverId: "a", serverName: "Server a", late: false }]);
+    expect(
+      h.logger.logged("info", "alarm push shown: the server's alarms are not watched"),
+    ).toEqual([
+      expect.objectContaining({ decision: "shownNotWatched", serverId: "a", connected: false }),
+    ]);
+  });
+
+  it("dropped and reconnecting (the 60 s status still reads reconnecting): shown at once", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    h.drop();
+    expect(h.core.getServerStatus("a").status).toBe("reconnecting");
+    h.push();
+    expect(h.shown).toHaveLength(1);
+  });
+
+  it("connected while its re-subscription pass is still running: shown at once", async () => {
+    const h = await alarmCore();
+    const pending = deferred<EntityInfo>();
+    h.clientFactory.mockImplementationOnce((options: ClientOptions) => {
+      const client = new FakeClient(options);
+      h.clients.push(client);
+      client.getEntityInfo.mockImplementationOnce(() => pending.promise);
+      return client as never;
+    });
+    const connecting = h.core.connectServer("a");
+    await flushMicrotasks();
+    expect(h.core.isServerConnected("a")).toBe(true);
+    expect(h.core.isAlarmWatched("a")).toBe(false);
+
+    h.push();
+    expect(h.shown).toHaveLength(1);
+
+    pending.resolve({ entityId: 7, type: "alarm", value: false, items: [] });
+    await connecting;
+    expect(h.core.isAlarmWatched("a")).toBe(true);
+  });
+
+  it("connected with no alarm on the line (switches only): shown at once", async () => {
+    const h = await alarmCore({ entities: [makeEntity("a", 3)] });
+    await h.core.connectServer("a");
+    h.push();
+    expect(h.shown).toMatchObject([{ serverId: "a", level: undefined }]);
+  });
+
+  it("connected, but the server says its alarm cannot be reached: shown at once", async () => {
+    const h = await alarmCore();
+    h.clientFactory.mockImplementationOnce((options: ClientOptions) => {
+      const client = new FakeClient(options);
+      h.clients.push(client);
+      client.getEntityInfo.mockRejectedValueOnce(new EntityNotFoundError("entity 7 not_found"));
+      return client as never;
+    });
+    await h.core.connectServer("a");
+    h.push();
+    expect(h.shown).toHaveLength(1);
+  });
+
+  it("watched again only once a new socket's re-subscription pass is done", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    const client = h.clientFor("a");
+    const pending = deferred<EntityInfo>();
+    client.getEntityInfo.mockImplementationOnce(() => pending.promise);
+
+    client.emit("disconnected", { code: 1006, reason: "" });
+    client.connected = true;
+    client.emit("connected");
+    expect(h.core.isAlarmWatched("a")).toBe(false);
+
+    pending.resolve({ entityId: 7, type: "alarm", value: false, items: [] });
+    await flushMicrotasks();
+    expect(h.core.isAlarmWatched("a")).toBe(true);
+  });
+});
+
+describe("BotCore alarm pushes: late (held by Google), judged by the frame record", () => {
+  const LATE = 10 * 60_000;
+
+  it("hidden when the line was watched from 30 s before it was sent and a watched frame came within 30 s after", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    h.advance(20_000);
+    h.frame();
+    h.advance(10_000);
+    const sentAt = h.now();
+    h.advance(20_000);
+    h.frame();
+    h.drop();
+
+    h.advance(LATE);
+    h.push({ sentAt });
+
+    expect(h.shown).toEqual([]);
+    expect(
+      h.logger.logged(
+        "info",
+        "alarm push hidden: the frame record shows the line watched when it was sent",
+      ),
+    ).toEqual([
+      expect.objectContaining({ decision: "hiddenByRecord", sentAt, lateMs: LATE + 20_000 }),
+    ]);
+  });
+
+  it("shown late, silent and without Pushover, when no frame came within 30 s after it was sent", async () => {
+    const pushover = vi.fn(async () => {});
+    const h = await alarmCore(
+      {
+        entities: [
+          alarmEntity("a", 7, { notificationLevel: "everyone", pushoverSeverity: "high" }),
+        ],
+      },
+      { pushover, config: PUSHOVER_CONFIG },
+    );
+    await h.core.connectServer("a");
+    h.frame();
+    h.drop();
+    h.advance(ALARM_FRAME_WINDOW_MS + 1);
+    const sentAt = h.now();
+
+    h.advance(LATE);
+    h.push({ sentAt });
+    await flushMicrotasks();
+
+    expect(h.shown).toEqual([
+      {
+        serverId: "a",
+        serverName: "Server a",
+        title: "Alarm",
+        message: "Your base is under attack!",
+        sentAt,
+        receivedAt: sentAt + LATE,
+        late: true,
+        level: "silent",
+      },
+    ]);
+    expect(pushover).not.toHaveBeenCalled();
+  });
+
+  it("shown late when there is no record (Conduit was closed or restarted)", async () => {
+    const h = await alarmCore();
+    h.push({ sentAt: h.now() - LATE });
+    expect(h.shown).toMatchObject([{ late: true, level: "silent" }]);
+    expect(
+      h.logger.logged(
+        "info",
+        "alarm push shown late: the frame record does not show the line watched when it was sent",
+      ),
+    ).toEqual([expect.objectContaining({ decision: "shownLate", recorded: false })]);
+  });
+
+  it("shown late when the record begins after it was sent (Conduit restarted, then connected)", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    h.push({ sentAt: h.now() - LATE });
+    expect(h.shown).toMatchObject([{ late: true, level: "silent" }]);
+    expect(
+      h.logger.logged(
+        "info",
+        "alarm push shown late: the frame record does not show the line watched when it was sent",
+      ),
+    ).toEqual([expect.objectContaining({ decision: "shownLate", recorded: true })]);
+  });
+
+  it("the record starts only once the server is watched: frames during the re-subscription pass do not count", async () => {
+    const h = await alarmCore();
+    const pending = deferred<EntityInfo>();
+    h.clientFactory.mockImplementationOnce((options: ClientOptions) => {
+      const client = new FakeClient(options);
+      h.clients.push(client);
+      client.getEntityInfo.mockImplementationOnce(() => pending.promise);
+      return client as never;
+    });
+    const connecting = h.core.connectServer("a");
+    await flushMicrotasks();
+    const sentAt = h.now();
+    h.frame();
+
+    h.advance(ALARM_FRAME_WINDOW_MS + 1);
+    pending.resolve({ entityId: 7, type: "alarm", value: false, items: [] });
+    await connecting;
+    h.frame();
+
+    h.advance(LATE);
+    h.push({ sentAt });
+    expect(h.shown).toMatchObject([{ late: true }]);
+  });
+
+  it("the record does not span a drop: a frame after the reconnect does not hide a push sent while it was down", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    h.frame();
+    h.drop();
+    h.advance(10_000);
+    const sentAt = h.now();
+    const client = h.clientFor("a");
+    client.connected = true;
+    client.emit("connected");
+    await flushMicrotasks();
+    h.advance(ALARM_FRAME_WINDOW_MS + 1);
+    h.frame();
+
+    h.advance(LATE);
+    h.push({ sentAt });
+    expect(h.shown).toMatchObject([{ late: true }]);
+  });
+});
+
+describe("BotCore alarm pushes: hidden only if the server was already watched when it was sent", () => {
+  const LATE = 10 * 60_000;
+  const FRESH_SHOWN = "alarm push shown: the server's alarms were not yet watched when it was sent";
+
+  /** Server "a"'s dropped line opens again, and its re-subscription pass completes. */
+  async function reconnect(h: Awaited<ReturnType<typeof alarmCore>>): Promise<void> {
+    const client = h.clientFor("a");
+    client.connected = true;
+    client.emit("connected");
+    await flushMicrotasks();
+    expect(h.core.isAlarmWatched("a")).toBe(true);
+  }
+
+  it("fresh: an alarm that fired while the line was down, its push arriving once the line is back and re-subscribed, is shown at once", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    h.advance(WATCHED_LONG_MS);
+    h.frame();
+    h.drop();
+    // It fires now: its broadcast is lost with the line.
+    const sentAt = h.now();
+    h.advance(50);
+    await reconnect(h);
+
+    h.push({ sentAt });
+    h.frame();
+
+    expect(h.shown).toMatchObject([{ serverId: "a", late: false, sentAt }]);
+    expect(h.logger.logged("info", FRESH_SHOWN)).toEqual([
+      expect.objectContaining({
+        decision: "shownWatchedAfterSent",
+        sentAt,
+        watchedSince: sentAt + 50,
+      }),
+    ]);
+  });
+
+  it("late: an alarm that fired while the line was down is shown, though the line was watched again within 30 s after it was sent", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    h.advance(WATCHED_LONG_MS);
+    h.frame();
+    h.drop();
+    const sentAt = h.now();
+    h.advance(100);
+    await reconnect(h);
+    h.frame();
+    h.advance(20_000);
+    h.frame();
+
+    h.advance(LATE);
+    h.push({ sentAt });
+    expect(h.shown).toMatchObject([{ serverId: "a", late: true, level: "silent", sentAt }]);
+  });
+
+  it("fresh: held when the watched stretch began exactly 30 s before it was sent, shown at once 1 ms short of that", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    h.advance(ALARM_FRAME_WINDOW_MS);
+
+    h.push({ sentAt: h.now() - 1 });
+    expect(h.shown).toMatchObject([{ sentAt: h.now() - 1 }]);
+
+    h.push({ sentAt: h.now() });
+    expect(h.timers.armedDelays).toContain(ALARM_PUSH_HOLD_MS);
+    h.frame();
+    expect(h.shown).toHaveLength(1);
+  });
+
+  it("late: hidden when the watched interval began exactly 30 s before it was sent, shown 1 ms short of that", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    for (let n = 0; n < 3; n++) {
+      h.advance(20_000);
+      h.frame();
+    }
+    h.drop();
+    h.advance(LATE);
+
+    h.push({ sentAt: CLOCK_NOW + ALARM_FRAME_WINDOW_MS });
+    expect(h.shown).toEqual([]);
+    h.push({ sentAt: CLOCK_NOW + ALARM_FRAME_WINDOW_MS - 1 });
+    expect(h.shown).toMatchObject([{ late: true, sentAt: CLOCK_NOW + ALARM_FRAME_WINDOW_MS - 1 }]);
+  });
+
+  it("a send time in the PC's future (its clock behind Google's) is clamped to the arrival", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    h.advance(ALARM_FRAME_WINDOW_MS - 1_000);
+    // Unclamped, the push would read as sent 31.658 s after the watch began.
+    const sentAt = h.now() + 1_658;
+
+    h.push({ sentAt });
+
+    expect(h.shown).toMatchObject([{ late: false, sentAt, receivedAt: h.now() }]);
+    expect(h.logger.logged("info", FRESH_SHOWN)).toEqual([
+      expect.objectContaining({ decision: "shownWatchedAfterSent", watchedSince: CLOCK_NOW }),
+    ]);
+  });
+
+  it("a push with no send time is judged by its arrival", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    h.advance(ALARM_FRAME_WINDOW_MS - 1);
+    h.push({ sentAt: undefined });
+    expect(h.shown).toHaveLength(1);
+
+    h.advance(1);
+    h.push({ sentAt: undefined });
+    h.frame();
+    expect(h.shown).toHaveLength(1);
+  });
+
+  it("the watched stretch starts when the re-subscription pass completes, not at the connect or at the next frame", async () => {
+    const h = await alarmCore();
+    const pending = deferred<EntityInfo>();
+    h.clientFactory.mockImplementationOnce((options: ClientOptions) => {
+      const client = new FakeClient(options);
+      h.clients.push(client);
+      client.getEntityInfo.mockImplementationOnce(() => pending.promise);
+      return client as never;
+    });
+    const connecting = h.core.connectServer("a");
+    await flushMicrotasks();
+    h.advance(10_000);
+    h.frame();
+    pending.resolve({ entityId: 7, type: "alarm", value: false, items: [] });
+    await connecting;
+    const watchedFrom = h.now();
+    expect(h.logger.logged("info", "alarms watched")).toEqual([{ serverId: "a" }]);
+
+    // No frame since the pass completed.
+    h.advance(ALARM_FRAME_WINDOW_MS);
+    // Sent 1 ms under 30 s after it: shown, though over 30 s after the connect.
+    h.push({ sentAt: h.now() - 1 });
+    expect(h.shown).toHaveLength(1);
+    expect(h.logger.logged("info", FRESH_SHOWN)).toEqual([
+      expect.objectContaining({ watchedSince: watchedFrom }),
+    ]);
+    // Sent 30 s after it: held, with no frame having come since.
+    h.push({ sentAt: h.now() });
+    h.frame();
+    expect(h.shown).toHaveLength(1);
+
+    // The late rule measures from the same moment.
+    h.drop();
+    h.advance(LATE);
+    h.push({ sentAt: watchedFrom + ALARM_FRAME_WINDOW_MS });
+    h.push({ sentAt: watchedFrom + ALARM_FRAME_WINDOW_MS - 1 });
+    expect(h.shown).toMatchObject([
+      { late: false },
+      { late: true, sentAt: watchedFrom + ALARM_FRAME_WINDOW_MS - 1 },
+    ]);
+  });
+
+  it("a server that becomes watched when an alarm is first requested on its line starts its stretch then", async () => {
+    const h = await alarmCore({ entities: [makeEntity("a", 3)] });
+    await h.core.connectServer("a");
+    expect(h.core.isAlarmWatched("a")).toBe(false);
+    h.advance(WATCHED_LONG_MS);
+    await h.store.upsertEntity(alarmEntity("a", 7));
+    await h.core.getEntity("a", 7);
+    expect(h.core.isAlarmWatched("a")).toBe(true);
+    const watchedFrom = h.now();
+
+    h.advance(ALARM_FRAME_WINDOW_MS);
+    h.push({ sentAt: h.now() - 1 });
+    expect(h.shown).toHaveLength(1);
+    h.push({ sentAt: h.now() });
+    h.frame();
+    expect(h.shown).toHaveLength(1);
+    expect(h.logger.logged("info", FRESH_SHOWN)).toEqual([
+      expect.objectContaining({ watchedSince: watchedFrom }),
+    ]);
+  });
+});
+
+describe("BotCore alarm pushes: a push for no paired server", () => {
+  it.each([
+    ["names a server Conduit has not paired", { serverId: "elsewhere" }],
+    ["names no server", { serverId: undefined }],
+  ])("%s: shown at once, Normal, no Pushover", async (_label, overrides) => {
+    const pushover = vi.fn(async () => {});
+    const h = await alarmCore(
+      {
+        entities: [
+          alarmEntity("a", 7, { notificationLevel: "everyone", pushoverSeverity: "high" }),
+        ],
+      },
+      { pushover, config: PUSHOVER_CONFIG },
+    );
+    await h.core.connectServer("a");
+    // Treated as fresh, even when sent long ago.
+    h.push({ ...overrides, sentAt: CLOCK_NOW - 60 * 60_000 });
+    await flushMicrotasks();
+
+    expect(h.shown).toEqual([
+      {
+        ...(overrides.serverId !== undefined ? { serverId: overrides.serverId } : {}),
+        title: "Alarm",
+        message: "Your base is under attack!",
+        sentAt: CLOCK_NOW - 60 * 60_000,
+        receivedAt: CLOCK_NOW,
+        late: false,
+        level: undefined,
+      },
+    ]);
+    expect(pushover).not.toHaveBeenCalled();
+    expect(h.logger.logged("info", "alarm push shown: it names no paired server")).toHaveLength(1);
+  });
+});
+
+describe("BotCore alarm pushes: level and Pushover of a fresh push", () => {
+  it("takes the loudest level and the strongest severity among the server's alarms", async () => {
+    const pushover = vi.fn(async () => {});
+    const h = await alarmCore(
+      {
+        entities: [
+          alarmEntity("a", 7, { notificationLevel: "silent", pushoverSeverity: "low" }),
+          alarmEntity("a", 8, { pushoverSeverity: "medium" }),
+          makeEntity("a", 9, { notificationLevel: "everyone" } as Partial<PairedEntity>),
+        ],
+      },
+      { pushover, config: PUSHOVER_CONFIG },
+    );
+    h.push();
+    await flushMicrotasks();
+    // The switch's stray level does not count; Normal beats silent.
+    expect(h.shown).toMatchObject([{ level: undefined, pushoverSeverity: "medium" }]);
+    expect(pushover).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "🚨 Server a",
+        message:
+          'Rust+ alarm notification: "Alarm — Your base is under attack!" (Rust+ doesn\'t say which alarm).',
+        priority: 0,
+      }),
+    );
+  });
+
+  it("no severity set: no Pushover; one set without credentials: skipped with a warning", async () => {
+    const pushover = vi.fn(async () => {});
+    const h = await alarmCore({}, { pushover, config: PUSHOVER_CONFIG });
+    h.push();
+    await flushMicrotasks();
+    expect(h.shown[0]).not.toHaveProperty("pushoverSeverity");
+    expect(pushover).not.toHaveBeenCalled();
+
+    const g = await alarmCore(
+      { entities: [alarmEntity("a", 7, { pushoverSeverity: "high" })] },
+      { pushover },
+    );
+    g.push();
+    await flushMicrotasks();
+    expect(pushover).not.toHaveBeenCalled();
+    expect(g.logger.warned("no Pushover credentials")).toBe(true);
+  });
+});
+
+// ── alarms not being watched ─────────────────────────────────────────────────
+
+/**
+ * {@link pushCore} with server "a" holding one alarm (plus any seed), recording
+ * the alarm watch notices and the server status changes.
+ */
+async function alarmWatchCore(seed: Seed = {}) {
+  const h = await pushCore({
+    servers: [makeServer("a")],
+    entities: [alarmEntity("a", 7)],
+    ...seed,
+  });
+  const watch: AlarmWatchNotice[] = [];
+  const statuses: BotCoreEventMap["serverStatusChanged"][0][] = [];
+  h.core.on("alarmWatch", (e) => watch.push(e));
+  h.core.on("serverStatusChanged", (e) => statuses.push(e));
+  return {
+    ...h,
+    watch,
+    statuses,
+    /** Push connects and holds: listening. */
+    pushUp: () => {
+      h.login();
+      h.hold();
+    },
+    /** Push's connection drops (a fresh drop, detected now). */
+    pushDrop: () => h.emit({ state: "connecting", consecutiveFailures: 1, lastFailure: "network" }),
+    /** Server `id`'s line drops; its grace period starts now. */
+    serverDrop: (id = "a") => h.clientFor(id).emit("disconnected", { code: 1006, reason: "gone" }),
+    /** The oldest pending server grace runs out. */
+    serverGraceOver: () => {
+      h.advance(SERVER_OFFLINE_GRACE_MS);
+      fireOne(h.timers, SERVER_OFFLINE_GRACE_MS);
+    },
+    /** Server `id` connects again. */
+    serverBack: (id = "a") => {
+      const client = h.clientFor(id);
+      client.connected = true;
+      client.emit("connected");
+    },
+  };
+}
+
+describe("BotCore alarm watch notices", () => {
+  it("an alarm server offline while push is healthy: its alarms are not watched, pushes will be posted (admins pinged)", async () => {
+    const h = await alarmWatchCore();
+    h.pushUp();
+    await h.core.connectServer("a");
+    const dropAt = h.now();
+    h.serverDrop();
+    h.serverGraceOver();
+
+    expect(h.watch).toEqual([
+      {
+        kind: "serverOffline",
+        serverId: "a",
+        serverName: "Server a",
+        since: dropAt,
+        pushDown: false,
+        ping: true,
+      },
+    ]);
+    // Its line is the notice: the adapter writes no plain offline line.
+    expect(h.statuses.at(-1)).toEqual({
+      serverId: "a",
+      status: "offline",
+      previous: "reconnecting",
+      lastSeenAt: dropAt,
+      alarmServer: true,
+    });
+    // Nothing more said: a healthy-push line sets no flag.
+    h.core.recordAlarmWatchPosted(h.watch[0]!);
+    h.pushDrop();
+    h.graceOver();
+    expect(h.core.getDuePushNotice()).toMatchObject({ alarmServers: [{ serverId: "a" }] });
+  });
+
+  it("an alarm server offline while push is down (mid-reconnect counts): no alarm alert can arrive", async () => {
+    const h = await alarmWatchCore();
+    h.pushUp();
+    await h.core.connectServer("a");
+    h.serverDrop();
+    h.advance(5_000);
+    const pushDownAt = h.now();
+    h.pushDrop();
+    h.serverGraceOver();
+
+    expect(h.watch).toEqual([
+      {
+        kind: "serverOffline",
+        serverId: "a",
+        serverName: "Server a",
+        since: CLOCK_NOW + PUSH_HELD_MS,
+        pushDown: true,
+        pushDownSince: pushDownAt,
+        ping: true,
+      },
+    ]);
+  });
+
+  it("a server without alarms keeps today's plain lines: no notice, no alarmServer mark", async () => {
+    const h = await alarmWatchCore({ entities: [makeEntity("a", 3)] });
+    h.pushUp();
+    await h.core.connectServer("a");
+    h.serverDrop();
+    h.serverGraceOver();
+    h.serverBack();
+
+    expect(h.watch).toEqual([]);
+    expect(h.statuses.map((s) => s.status)).toEqual([
+      "reconnecting",
+      "connected",
+      "reconnecting",
+      "offline",
+      "connected",
+    ]);
+    expect(h.statuses.some((s) => "alarmServer" in s)).toBe(false);
+  });
+
+  it("an alarm server back: its alarms were not watched from the drop until now (silent)", async () => {
+    const h = await alarmWatchCore();
+    h.pushUp();
+    await h.core.connectServer("a");
+    const dropAt = h.now();
+    h.serverDrop();
+    h.serverGraceOver();
+    h.advance(5 * 60_000);
+    h.serverBack();
+
+    expect(h.watch.at(-1)).toEqual({
+      kind: "serverBack",
+      serverId: "a",
+      serverName: "Server a",
+      since: dropAt,
+      backAt: h.now(),
+      ping: false,
+    });
+    expect(h.statuses.at(-1)).toEqual({
+      serverId: "a",
+      status: "connected",
+      previous: "offline",
+      alarmServer: true,
+    });
+  });
+
+  it("a blip within the grace period says nothing", async () => {
+    const h = await alarmWatchCore();
+    h.pushUp();
+    await h.core.connectServer("a");
+    h.serverDrop();
+    h.serverBack();
+    expect(h.watch).toEqual([]);
+  });
+
+  it("an alarm server still down 60 s after start-up: already down at start-up", async () => {
+    const h = await alarmWatchCore();
+    h.pushUp();
+    const startedAt = h.now();
+    h.clientFactory.mockImplementationOnce((options: ClientOptions) => {
+      const client = new FakeClient(options);
+      h.clients.push(client);
+      client.connect.mockRejectedValue(new ConnectionError("unreachable"));
+      return client as never;
+    });
+    await expect(h.core.connectServer("a")).rejects.toThrow("unreachable");
+    h.serverGraceOver();
+
+    expect(h.watch).toEqual([
+      {
+        kind: "serverOffline",
+        serverId: "a",
+        serverName: "Server a",
+        since: startedAt,
+        firstConnect: "startUp",
+        pushDown: false,
+        ping: true,
+      },
+    ]);
+
+    h.serverBack();
+    expect(h.watch.at(-1)).toMatchObject({
+      kind: "serverBack",
+      since: startedAt,
+      firstConnect: "startUp",
+    });
+  });
+
+  it("💤 after a sleep, only when an alarm server exists", async () => {
+    const h = await alarmWatchCore();
+    h.core.resumeFromSleep({ suspendedAt: CLOCK_NOW - 6 * 60 * 60_000 });
+    h.core.resumeFromSleep({});
+    expect(h.watch).toEqual([
+      {
+        kind: "asleep",
+        suspendedAt: CLOCK_NOW - 6 * 60 * 60_000,
+        resumedAt: CLOCK_NOW,
+        ping: false,
+      },
+      { kind: "asleep", resumedAt: CLOCK_NOW, ping: false },
+    ]);
+
+    const none = await alarmWatchCore({ entities: [makeEntity("a", 3)] });
+    none.core.resumeFromSleep({ suspendedAt: CLOCK_NOW - 60_000 });
+    expect(none.watch).toEqual([]);
+  });
+});
+
+describe("BotCore alarm watch notices with the push notices", () => {
+  it("push drops while an alarm server is offline: the offline notice names it, pings, and skips the 15-minute limit", async () => {
+    const h = await alarmWatchCore();
+    h.pushUp();
+    // An earlier push outage's pair was posted: a plain offline would now wait.
+    h.pushDrop();
+    h.graceOver();
+    await h.core.recordPushNoticePosted(h.core.getDuePushNotice()!, { channelId: "log" });
+    h.pushUp();
+    await h.core.recordPushNoticePosted(h.core.getDuePushNotice()!, { channelId: "log" });
+
+    await h.core.connectServer("a");
+    h.serverDrop();
+    h.serverGraceOver();
+    const dropAt = h.now();
+    h.pushDrop();
+    h.graceOver();
+
+    const offline: PushNotice = {
+      kind: "offline",
+      since: dropAt,
+      cause: "unreachable",
+      alarmServers: [{ serverId: "a", serverName: "Server a" }],
+      ping: true,
+    };
+    expect(h.core.getDuePushNotice()).toEqual(offline);
+    expect(h.notices.at(-1)).toEqual(offline);
+
+    // Posted: the server's flag is set, and the push coming back says so.
+    await h.core.recordPushNoticePosted(offline, { channelId: "log" });
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+    h.pushUp();
+    const back: PushNotice = {
+      kind: "back",
+      since: dropAt,
+      backAt: h.now(),
+      channelId: "log",
+      alarmServers: [{ serverId: "a", serverName: "Server a" }],
+    };
+    expect(h.core.getDuePushNotice()).toEqual(back);
+
+    // Posted: flags cleared, so the next push outage names the server again.
+    await h.core.recordPushNoticePosted(back, { channelId: "log" });
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+    h.advance(PUSH_NOTICE_MIN_INTERVAL_MS);
+    h.pushDrop();
+    h.graceOver();
+    expect(h.core.getDuePushNotice()).toMatchObject({ alarmServers: [{ serverId: "a" }] });
+  });
+
+  it("a push connection flapping while an alarm server stays offline pings the admins at most once in 15 minutes", async () => {
+    const h = await alarmWatchCore();
+    h.pushUp();
+    await h.core.connectServer("a");
+    h.serverDrop();
+    h.serverGraceOver();
+    // Push was healthy for the server's line: no flag, so each drop names it.
+    h.core.recordAlarmWatchPosted(h.watch.at(-1)!);
+    const named = { alarmServers: [{ serverId: "a", serverName: "Server a" }] };
+
+    /** Push drops for its grace; the due line is posted and returned. */
+    const dropAndPost = async (): Promise<PushNotice> => {
+      h.pushDrop();
+      h.graceOver();
+      const due = h.core.getDuePushNotice()!;
+      expect(due).toMatchObject({ kind: "offline", ...named });
+      await h.core.recordPushNoticePosted(due, { channelId: "log" });
+      // Its flag is set: nothing more is due while push is down.
+      expect(h.core.getDuePushNotice()).toBeUndefined();
+      return due;
+    };
+    /** Push comes back; the "back" naming the server is posted, clearing the flag. */
+    const backAndPost = async (): Promise<void> => {
+      h.pushUp();
+      const back = h.core.getDuePushNotice()!;
+      expect(back).toMatchObject({ kind: "back", ...named });
+      await h.core.recordPushNoticePosted(back, { channelId: "log" });
+      expect(h.core.getDuePushNotice()).toBeUndefined();
+    };
+
+    // The first drop pings.
+    const firstPingAt = h.now() + PUSH_OFFLINE_GRACE_MS;
+    expect(await dropAndPost()).toMatchObject({ ping: true });
+    await backAndPost();
+
+    // A second drop within 15 minutes: the same line, still past the limit, silent.
+    expect(await dropAndPost()).toMatchObject({ ping: false });
+    await backAndPost();
+
+    // A silent line does not restart the window: one due a moment before the
+    // first ping's 15 minutes end is silent, and pings once they have.
+    h.advance(firstPingAt + PUSH_NOTICE_MIN_INTERVAL_MS - PUSH_OFFLINE_GRACE_MS - 1 - h.now());
+    h.pushDrop();
+    h.graceOver();
+    expect(h.core.getDuePushNotice()).toMatchObject({ kind: "offline", ...named, ping: false });
+    h.advance(1);
+    const third = h.core.getDuePushNotice()!;
+    expect(third).toMatchObject({ kind: "offline", ...named, ping: true });
+    await h.core.recordPushNoticePosted(third, { channelId: "log" });
+    await backAndPost();
+
+    // And that ping starts a new window.
+    expect(await dropAndPost()).toMatchObject({ ping: false });
+  });
+
+  it("push drops when every offline alarm server is already flagged: the plain silent line", async () => {
+    const h = await alarmWatchCore();
+    h.pushUp();
+    await h.core.connectServer("a");
+    h.serverDrop();
+    h.pushDrop();
+    h.serverGraceOver();
+    const serverOffline = h.watch[0]!;
+    expect(serverOffline).toMatchObject({ kind: "serverOffline", pushDown: true });
+    h.core.recordAlarmWatchPosted(serverOffline);
+
+    // The push's grace, armed at its drop, runs out as the server's did.
+    fireOne(h.timers, PUSH_OFFLINE_GRACE_MS);
+    expect(h.core.getDuePushNotice()).toEqual({
+      kind: "offline",
+      since: CLOCK_NOW + PUSH_HELD_MS,
+      cause: "unreachable",
+    });
+  });
+
+  it("push back after a blip too short for its offline line, when a flag was set: says alarm pushes will be posted again", async () => {
+    const h = await alarmWatchCore();
+    h.pushUp();
+    await h.core.connectServer("a");
+    h.serverDrop();
+    h.advance(1_000);
+    const pushDownAt = h.now();
+    h.pushDrop();
+    h.serverGraceOver();
+    h.core.recordAlarmWatchPosted(h.watch[0]!);
+    // Push is back well within its own grace: no offline notice was due.
+    h.pushUp();
+
+    const back: PushNotice = {
+      kind: "back",
+      since: pushDownAt,
+      backAt: h.now(),
+      alarmServers: [{ serverId: "a", serverName: "Server a" }],
+    };
+    expect(h.notices.at(-1)).toEqual(back);
+    await h.core.recordPushNoticePosted(back, { channelId: "log" });
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+    // Never persisted: the flags are in memory only.
+    expect(h.store.getConfig().pushRecovery).toBeUndefined();
+  });
+
+  it("a blip with no flag set posts nothing", async () => {
+    const h = await alarmWatchCore();
+    h.pushUp();
+    await h.core.connectServer("a");
+    h.serverDrop();
+    h.serverGraceOver();
+    h.pushDrop();
+    h.pushUp();
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+  });
+
+  it("a flag is set only for a line that said push was down, and only while the server is offline", async () => {
+    const h = await alarmWatchCore();
+    h.pushUp();
+    await h.core.connectServer("a");
+    h.serverDrop();
+    h.pushDrop();
+    h.serverGraceOver();
+    const notice = h.watch[0]!;
+    // Back before the adapter's post was recorded: no flag.
+    h.serverBack();
+    h.core.recordAlarmWatchPosted(notice);
+    h.pushUp();
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+  });
+
+  it("the server coming back clears its flag", async () => {
+    const h = await alarmWatchCore();
+    h.pushUp();
+    await h.core.connectServer("a");
+    h.serverDrop();
+    h.pushDrop();
+    h.serverGraceOver();
+    h.core.recordAlarmWatchPosted(h.watch[0]!);
+    h.serverBack();
+    h.pushUp();
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+  });
+
+  it("a login still proving itself after a posted push outage counts as down: the line flags the server, and a drop in the same outage leaves it named", async () => {
+    const h = await alarmWatchCore();
+    h.pushUp();
+    await h.core.connectServer("a");
+    const pushDownAt = h.now();
+    h.pushDrop();
+    h.graceOver();
+    await h.core.recordPushNoticePosted(h.core.getDuePushNotice()!, { channelId: "log" });
+
+    // The server drops; push logs in again, but the login has not held when
+    // the server's grace runs out.
+    h.serverDrop();
+    h.advance(SERVER_OFFLINE_GRACE_MS - 5_000);
+    h.login();
+    h.advance(5_000);
+    fireOne(h.timers, SERVER_OFFLINE_GRACE_MS);
+    expect(h.watch.at(-1)).toMatchObject({
+      kind: "serverOffline",
+      serverId: "a",
+      pushDown: true,
+      pushDownSince: pushDownAt,
+    });
+    h.core.recordAlarmWatchPosted(h.watch.at(-1)!);
+
+    // Push drops again within the same outage: the server's line already said
+    // no alarm alert can reach Discord, and push coming back says it can again.
+    h.pushDrop();
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+    h.pushUp();
+    expect(h.core.getDuePushNotice()).toMatchObject({
+      kind: "back",
+      channelId: "log",
+      alarmServers: [{ serverId: "a", serverName: "Server a" }],
+    });
+  });
+
+  it("a second alarm server going offline during a flagged outage gets its own push-down line", async () => {
+    const h = await alarmWatchCore({
+      servers: [makeServer("a"), makeServer("b")],
+      entities: [alarmEntity("a", 7), alarmEntity("b", 8)],
+    });
+    h.pushUp();
+    await h.core.connectServer("a");
+    await h.core.connectServer("b");
+    h.serverDrop("a");
+    h.serverGraceOver();
+    h.pushDrop();
+    h.graceOver();
+    await h.core.recordPushNoticePosted(h.core.getDuePushNotice()!, { channelId: "log" });
+
+    h.serverDrop("b");
+    h.serverGraceOver();
+    expect(h.watch.at(-1)).toMatchObject({ kind: "serverOffline", serverId: "b", pushDown: true });
+    h.core.recordAlarmWatchPosted(h.watch.at(-1)!);
+
+    h.pushUp();
+    expect(h.core.getDuePushNotice()).toMatchObject({
+      kind: "back",
+      alarmServers: [
+        { serverId: "a", serverName: "Server a" },
+        { serverId: "b", serverName: "Server b" },
+      ],
+    });
   });
 });

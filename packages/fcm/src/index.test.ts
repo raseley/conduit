@@ -81,6 +81,96 @@ function entityPairingBody() {
   });
 }
 
+// ── sanitised live captures ──────────────────────────────────────────────────
+//
+// Each is a real push's `notification.data` (the stanza's app_data folded into
+// one object) from the live check, with every identifying value (server id,
+// name and description, playerId, playerToken, entityId, persistent ids)
+// replaced by a fake of the same type and shape. The sender id, experienceId,
+// scopeKey and projectId are the Rust+ app's own public constants and are real.
+// Every value is a string, and `body` is compact JSON in a string. No death or
+// team-login push was ever captured (the game sent no death push for a
+// self-inflicted or animal death, and no teammate was online), so the death
+// tests below keep their synthetic payloads.
+
+/** A persistent id as Google sends it: `0:`, 16 digits, `%`, 16 hex digits. */
+const LIVE_PERSISTENT_ID = "0:1700000000000001%0000000000000001";
+
+/** The server id every capture names (fake, the shape of a real one). */
+const LIVE_SERVER_ID = "00000000-0000-4000-8000-000000000001";
+
+/** A server pairing: `body` carries no ip or port. */
+const LIVE_SERVER_PAIRING: Record<string, string> = {
+  "google.c.sender.id": "976529667804",
+  "gcm.notification.title": "Test Server",
+  title: "Test Server",
+  body: '{"id":"00000000-0000-4000-8000-000000000001","name":"Test Server","desc":"A test server","img":"","logo":"","url":"","playerId":"76561198000000001","playerToken":"1234567890","type":"server"}',
+  message: "Tap to pair with this server.",
+  "gcm.notification.android_channel_id": "pairing",
+  experienceId: "@facepunch/RustCompanion",
+  "google.c.a.e": "1",
+  scopeKey: "@facepunch/RustCompanion",
+  "gcm.notification.e": "1",
+  projectId: "49451aca-a822-41e6-ad59-955718d0ff9c",
+  channelId: "pairing",
+  "gcm.notification.body": "Tap to pair with this server.",
+};
+
+/** An entity pairing (a Smart Alarm): entityId and entityType are strings; the title is the device kind. */
+const LIVE_ENTITY_PAIRING: Record<string, string> = {
+  "google.c.sender.id": "976529667804",
+  "gcm.notification.title": "Smart Alarm",
+  title: "Smart Alarm",
+  message: "Tap to pair with this device.",
+  body: '{"id":"00000000-0000-4000-8000-000000000001","name":"Test Server","desc":"A test server","img":"","logo":"","url":"","playerId":"76561198000000001","playerToken":"1234567890","entityId":"1234567","entityType":"2","entityName":"Smart Alarm","type":"entity"}',
+  "gcm.notification.android_channel_id": "pairing",
+  experienceId: "@facepunch/RustCompanion",
+  "google.c.a.e": "1",
+  scopeKey: "@facepunch/RustCompanion",
+  "gcm.notification.e": "1",
+  projectId: "49451aca-a822-41e6-ad59-955718d0ff9c",
+  channelId: "pairing",
+  "gcm.notification.body": "Tap to pair with this device.",
+};
+
+/**
+ * A smart alarm: `title` and `message` are the alarm's own (here the game's
+ * defaults) and sit beside `body`; `body` names the server only, never the
+ * alarm, and carries no player fields.
+ */
+const LIVE_ALARM: Record<string, string> = {
+  "google.c.sender.id": "976529667804",
+  "gcm.notification.title": "Alarm",
+  body: '{"id":"00000000-0000-4000-8000-000000000001","name":"Test Server","desc":"A test server","img":"","logo":"","url":"","type":"alarm"}',
+  title: "Alarm",
+  message: "Your base is under attack!",
+  "gcm.notification.android_channel_id": "alarm",
+  experienceId: "@facepunch/RustCompanion",
+  scopeKey: "@facepunch/RustCompanion",
+  "gcm.notification.e": "1",
+  "google.c.a.e": "1",
+  projectId: "49451aca-a822-41e6-ad59-955718d0ff9c",
+  channelId: "alarm",
+  "gcm.notification.body": "Your base is under attack!",
+};
+
+/**
+ * Real send and receive times (ms epoch) of alarm pushes. A fresh push reads as
+ * sent up to 1.7 s in the future (the PC clock runs behind Google's); a held
+ * one arrives at the next login with its original send time.
+ */
+const LIVE_TIMES = {
+  fresh: { sentAt: 1796237579093, receivedAt: 1796237577934 },
+  freshToo: { sentAt: 1796271256867, receivedAt: 1796271255209 },
+  heldMinutes: { sentAt: 1796236741231, receivedAt: 1796237383424 },
+  heldSeconds: { sentAt: 1796272316814, receivedAt: 1796272354022 },
+} as const;
+
+/** `data` with its keys in another order (the order varies from push to push). */
+function reordered(data: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(data).reverse());
+}
+
 const baseCreds: FcmCredentials = {
   fcm: { fcm: { token: "device-token-abc" } },
   gcm: { androidId: "111", securityToken: "222" },
@@ -340,7 +430,7 @@ describe("FcmService.startListening — decoding & routing", () => {
     expect(n.entityType).toBe(1);
   });
 
-  it("routes an alarm payload → alarm event", async () => {
+  it("routes a live alarm push → alarm event, its title and message read from beside body", async () => {
     const { driver, emit } = makeFakeDriver();
     const svc = new FcmService({ driver });
     const handler = vi.fn();
@@ -348,28 +438,109 @@ describe("FcmService.startListening — decoding & routing", () => {
 
     await svc.startListening(baseCreds);
     emit({
-      persistentId: "p3",
-      notification: {
-        data: {
-          body: JSON.stringify({
-            type: "alarm",
-            title: "Raid!",
-            message: "Your base is under attack",
-            id: "srv-uuid",
-          }),
-        },
-      },
+      persistentId: LIVE_PERSISTENT_ID,
+      notification: { data: LIVE_ALARM },
+      ...LIVE_TIMES.fresh,
     });
 
     expect(handler).toHaveBeenCalledWith({
-      title: "Raid!",
-      message: "Your base is under attack",
-      serverId: "srv-uuid",
+      title: "Alarm",
+      message: "Your base is under attack!",
+      serverId: LIVE_SERVER_ID,
       playerId: undefined,
-      receivedAt: RECEIVED_AT,
+      ...LIVE_TIMES.fresh,
     });
   });
 
+  it("routes live server and entity pairings, whatever the order of their keys", async () => {
+    const { driver, emit } = makeFakeDriver();
+    const svc = new FcmService({ driver });
+    const servers = vi.fn();
+    const entities = vi.fn();
+    svc.on("serverPairing", servers);
+    svc.on("entityPairing", entities);
+
+    await svc.startListening(baseCreds);
+    emit({ persistentId: "s1", notification: { data: LIVE_SERVER_PAIRING } });
+    emit({ persistentId: "s2", notification: { data: reordered(LIVE_SERVER_PAIRING) } });
+    emit({ persistentId: "e1", notification: { data: LIVE_ENTITY_PAIRING } });
+    emit({ persistentId: "e2", notification: { data: reordered(LIVE_ENTITY_PAIRING) } });
+
+    const server = {
+      type: "server",
+      ip: undefined,
+      port: undefined,
+      name: "Test Server",
+      desc: "A test server",
+      id: LIVE_SERVER_ID,
+      playerId: "76561198000000001",
+      playerToken: "1234567890",
+      receivedAt: RECEIVED_AT,
+    };
+    expect(servers.mock.calls.map((c) => c[0])).toEqual([server, server]);
+    const entity = { ...server, type: "entity", entityId: 1234567, entityType: 2 };
+    expect(entities.mock.calls.map((c) => c[0])).toEqual([entity, entity]);
+  });
+
+  // A server plugin can send its own alerts on the game's alarm channel. They
+  // are not the game's smart alarm, nor malformed: logged with their payload's
+  // field shapes (never values) and dropped.
+  it.each([
+    ["a body of another type", { type: "raidAlert" }],
+    ["a body with no type", { name: "Test Server", title: "Raid at B4" }],
+  ])("ignores a plugin's alert on the alarm channel: %s", async (_label, body) => {
+    const { driver, emit } = makeFakeDriver();
+    const lines: { obj: unknown; msg?: string }[] = [];
+    const logger = {
+      debug: () => {},
+      info: (obj: unknown, msg?: string) => lines.push({ obj, msg }),
+      warn: (obj: unknown, msg?: string) => lines.push({ obj, msg }),
+      error: () => {},
+    };
+    const svc = new FcmService({ driver, logger });
+    const alarms = vi.fn();
+    const errors = vi.fn();
+    const handled = vi.fn();
+    svc.on("alarm", alarms);
+    svc.on("error", errors);
+    svc.on("pushHandled", handled);
+
+    await svc.startListening(baseCreds);
+    emit({
+      persistentId: "plugin",
+      notification: { data: { ...LIVE_ALARM, body: JSON.stringify(body), title: "SECRET-TITLE" } },
+    });
+
+    expect(alarms).not.toHaveBeenCalled();
+    expect(errors).not.toHaveBeenCalled();
+    // Handled all the same, so a restart does not process it again.
+    expect(handled).toHaveBeenCalledWith("plugin");
+    const line = lines.find((l) => l.msg?.startsWith("fcm: push ignored"));
+    expect(line?.obj).toMatchObject({
+      persistentId: "plugin",
+      reason: "pluginAlert",
+      payloadShape: Object.fromEntries(Object.keys(body).map((k) => [k, "string"])),
+    });
+    expect(JSON.stringify(lines)).not.toContain("SECRET-TITLE");
+    expect(JSON.stringify(lines)).not.toContain("Raid at B4");
+  });
+
+  it("ignores a push on the alarm channel whose body is not JSON, rather than reporting it malformed", async () => {
+    const { driver, emit } = makeFakeDriver();
+    const svc = new FcmService({ driver });
+    const errors = vi.fn();
+    const alarms = vi.fn();
+    svc.on("error", errors);
+    svc.on("alarm", alarms);
+
+    await svc.startListening(baseCreds);
+    emit({ persistentId: "odd", notification: { data: { ...LIVE_ALARM, body: "not-json{{{" } } });
+
+    expect(alarms).not.toHaveBeenCalled();
+    expect(errors).not.toHaveBeenCalled();
+  });
+
+  // Synthetic: no death push was ever captured live (see the captures above).
   it("routes a death payload → death event", async () => {
     const { driver, emit } = makeFakeDriver();
     const svc = new FcmService({ driver });
@@ -419,7 +590,7 @@ describe("FcmService.startListening — decoding & routing", () => {
     });
     emit({
       persistentId: "untimed",
-      notification: { data: { body: JSON.stringify({ type: "alarm", title: "Raid!" }) } },
+      notification: { data: LIVE_ALARM },
       receivedAt: 6_000,
     });
 
@@ -704,6 +875,83 @@ describe("typed errors", () => {
 });
 
 describe("decodePush (direct)", () => {
+  it("decodes the live alarm the same whatever the order of its keys", () => {
+    const expected = {
+      kind: "alarm",
+      alarm: {
+        title: "Alarm",
+        message: "Your base is under attack!",
+        serverId: LIVE_SERVER_ID,
+        playerId: undefined,
+      },
+    };
+    expect(decodePush({ data: LIVE_ALARM })).toEqual(expected);
+    expect(decodePush({ data: reordered(LIVE_ALARM) })).toEqual(expected);
+    // Moved as the live pushes moved them: body after title and message.
+    const { body, ...rest } = LIVE_ALARM;
+    expect(decodePush({ data: { ...rest, body } })).toEqual(expected);
+  });
+
+  it("reads an alarm's renamed title and message from beside body, never from inside it", () => {
+    const body = JSON.stringify({
+      ...JSON.parse(LIVE_ALARM.body!),
+      title: "body title",
+      message: "body message",
+    });
+    const out = decodePush({
+      data: { ...LIVE_ALARM, body, title: "Front door", message: "Someone is at the door" },
+    });
+    expect(out).toMatchObject({
+      kind: "alarm",
+      alarm: { title: "Front door", message: "Someone is at the door" },
+    });
+  });
+
+  it("falls back to the game's default title when an alarm's is missing", () => {
+    const { title: _title, message: _message, ...rest } = LIVE_ALARM;
+    expect(decodePush({ data: rest })).toMatchObject({
+      kind: "alarm",
+      alarm: { title: "Alarm", message: "" },
+    });
+  });
+
+  it("returns a plugin's alert as ignored, with its body's field shapes only", () => {
+    const out = decodePush({
+      data: { ...LIVE_ALARM, body: JSON.stringify({ id: "x", name: "y", note: "" }) },
+    });
+    expect(out).toEqual({
+      kind: "ignored",
+      reason: "pluginAlert",
+      payloadShape: { id: "string", name: "string", note: "empty string" },
+    });
+  });
+
+  it.each(Object.entries(LIVE_TIMES))(
+    "the service carries the live timing pair %s unchanged",
+    async (_label, times) => {
+      const { driver, emit } = makeFakeDriver();
+      const svc = new FcmService({ driver });
+      const alarms = vi.fn();
+      svc.on("alarm", alarms);
+      await svc.startListening(baseCreds);
+
+      emit({ persistentId: LIVE_PERSISTENT_ID, notification: { data: LIVE_ALARM }, ...times });
+
+      expect(alarms.mock.calls[0]?.[0]).toMatchObject(times);
+    },
+  );
+
+  it("decodes the live server and entity pairings", () => {
+    expect(decodePush({ data: LIVE_SERVER_PAIRING })).toMatchObject({
+      kind: "serverPairing",
+      pairing: { id: LIVE_SERVER_ID, name: "Test Server", playerToken: "1234567890" },
+    });
+    expect(decodePush({ data: reordered(LIVE_ENTITY_PAIRING) })).toMatchObject({
+      kind: "entityPairing",
+      pairing: { id: LIVE_SERVER_ID, entityId: 1234567, entityType: 2 },
+    });
+  });
+
   it("parses a server pairing with numeric coercion", () => {
     const out = decodePush({ data: { body: serverPairingBody() } });
     expect(out.kind).toBe("serverPairing");

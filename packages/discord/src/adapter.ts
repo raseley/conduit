@@ -41,6 +41,8 @@ import {
   SWITCH_GROUP_NAME_MAX,
 } from "@conduit/bot-core";
 import type {
+  AlarmPushShown,
+  AlarmWatchNotice,
   AppConfig,
   BotCore,
   BotCoreEventMap,
@@ -120,7 +122,10 @@ import {
 } from "./panels.js";
 import {
   alarmMentionPrefix,
-  auditAlarm,
+  auditAlarmPush,
+  auditAlarmServerBack,
+  auditAlarmServerOffline,
+  auditAsleep,
   auditAuthRenewal,
   auditFailure,
   auditGroupToggle,
@@ -669,6 +674,17 @@ const PANEL_ALLOWED_MENTIONS = { parse: [] as string[] };
 export const CAMERA_COOLDOWN_MS = 30_000;
 
 /**
+ * How long a 💤 line waits for Discord to be connected again after a wake,
+ * at most, when the gateway still reads as connected. A wake usually finds
+ * the gateway's socket dead: discord.js notices within its heartbeat (about
+ * 41 s) and reconnects, and the line posts at that ready. A short sleep can
+ * leave the socket alive, and then no ready comes: past this, a gateway that
+ * still reads as connected really is, so the line (and the alarm lines held
+ * behind it) posts.
+ */
+export const ASLEEP_LINE_WAIT_MS = 60_000;
+
+/**
  * The Discord adapter. Construct with `{ core, token, logger }`, then
  * `start()`/`stop()` — the exact surface the desktop app calls.
  */
@@ -699,8 +715,29 @@ export class DiscordAdapter {
    * next ready (it stays due in bot-core until recorded).
    */
   private gatewayReady = false;
-  /** Push notice posts run one at a time, in order (an opener before its closer). */
-  private pushNoticeChain: Promise<void> = Promise.resolve();
+  /**
+   * Notice posts run one at a time, in order: push notices (an opener before
+   * its closer), and the alarm watch lines, so a server's ⚠️ line and its
+   * record with bot-core land before the next push notice is read (that
+   * record decides whether a push "offline" line names the server again).
+   */
+  private noticeChain: Promise<void> = Promise.resolve();
+  /**
+   * 💤 lines (bot-core's `alarmWatch` `asleep`) waiting for Discord to be
+   * connected again after the wake: posted at the next gateway ready, or after
+   * {@link ASLEEP_LINE_WAIT_MS} when the gateway still reads as connected.
+   */
+  private asleepLines: { notice: AlarmWatchNotice & { kind: "asleep" }; at: Date }[] = [];
+  /** {@link ASLEEP_LINE_WAIT_MS}'s timer, while a 💤 line waits. */
+  private asleepWait?: unknown;
+  /** Whether 💤 lines are being posted (alarm lines arriving meanwhile wait their turn). */
+  private asleepPosting = false;
+  /**
+   * Late alarm push lines that arrived while a 💤 line waited: the pushes
+   * Google held through the sleep. Posted after it, in arrival order, with
+   * their arrival time.
+   */
+  private heldAlarmPushes: { alarm: AlarmPushShown; at: Date }[] = [];
   /**
    * The Steam sign-in notice (rejected or expired) this session posted, so a
    * rejected push notice that needs the same sign-in folds into it (an edit)
@@ -951,9 +988,12 @@ export class DiscordAdapter {
     // "Discord became ready" for the push notices: the first ready and every
     // reconnect (a resumed session, or a fresh one after it could not resume).
     // A notice that fell due while the gateway was down is posted then.
+    // A 💤 line waiting since a wake posts first, then the alarm lines held
+    // behind it.
     const onGatewayReady = (event: string) => () => {
       this.gatewayReady = true;
       this.log.info({ event }, "discord gateway ready; posting any due push notice");
+      this.releaseAsleepLines(event);
       void this.flushPushNotices();
     };
     client.on(Events.ShardReady, onGatewayReady("shardReady"));
@@ -1020,6 +1060,7 @@ export class DiscordAdapter {
     this.panelIds.clear();
     this.gatewayReady = false;
     this.steamNotice = undefined;
+    this.clearAsleepLines();
     if (this.client) {
       await this.client.destroy();
       this.client = undefined;
@@ -4227,8 +4268,11 @@ export class DiscordAdapter {
     listen("serverStatusChanged", (change) => {
       void this.onServerStatusChanged(change);
     });
-    listen("alarmTriggered", (alarm) => {
-      void this.onAlarmTriggered(alarm);
+    listen("alarmPushShown", (alarm) => {
+      this.onAlarmPushShown(alarm);
+    });
+    listen("alarmWatch", (notice) => {
+      this.onAlarmWatch(notice);
     });
     listen("playerDeath", (death) => {
       void this.onPlayerDeath(death);
@@ -4404,7 +4448,8 @@ export class DiscordAdapter {
    * `reconnecting` for its grace period, so a blip is reconnecting → connected:
    * the panel shows 🟡 and disables its actions meanwhile, but nothing goes to
    * the logging channel. Only going `offline`, and coming back from it, write a
-   * line.
+   * line; for an alarm server (`alarmServer`) that line is the `alarmWatch`
+   * notice bot-core emits right after, so no plain line is written here.
    */
   private async onServerStatusChanged(change: {
     serverId: string;
@@ -4412,11 +4457,13 @@ export class DiscordAdapter {
     previous: ServerConnectionStatus;
     connectingSince?: number;
     connectingAfterPairing?: boolean;
+    alarmServer?: true;
   }): Promise<void> {
     const { serverId, status, previous, connectingSince, connectingAfterPairing } = change;
     const server = this.core.listServers().find((s) => s.id === serverId);
-    const line =
-      status === "offline"
+    const line = change.alarmServer
+      ? undefined
+      : status === "offline"
         ? ("offline" as const)
         : status === "connected" && previous === "offline"
           ? ("online" as const)
@@ -4496,11 +4543,16 @@ export class DiscordAdapter {
    * the gateway becomes ready. Does nothing while the gateway is not connected.
    */
   private flushPushNotices(): Promise<void> {
-    const run = this.pushNoticeChain.then(() => this.postDuePushNotices());
-    this.pushNoticeChain = run.catch((err) => {
-      this.log.warn({ err }, "posting a push notice failed");
+    return this.enqueueNotice("posting a push notice failed", () => this.postDuePushNotices());
+  }
+
+  /** Run `task` on {@link noticeChain}, after every notice post queued before it. */
+  private enqueueNotice(failure: string, task: () => Promise<void>): Promise<void> {
+    const run = this.noticeChain.then(task);
+    this.noticeChain = run.catch((err) => {
+      this.log.warn({ err }, failure);
     });
-    return this.pushNoticeChain;
+    return this.noticeChain;
   }
 
   private async postDuePushNotices(): Promise<void> {
@@ -4526,7 +4578,13 @@ export class DiscordAdapter {
    * it was not posted (no channel to post to, or the send failed).
    *
    * - `offline` / `back`: silent lines in the logging channel (`back` where its
-   *   `offline` went), in the style of a server's 🔴/🟢 lines.
+   *   `offline` went), in the style of a server's 🔴/🟢 lines. An `offline`
+   *   naming alarm servers (`alarmServers`) is the one word that no alarm
+   *   alert for them can reach Discord: in the logging channel or the control
+   *   channel when there is none, notifying and pinging the admin roles when
+   *   bot-core says so (`ping`, at most once in 15 minutes), else silent. A `back`
+   *   naming them stays silent, and with no `offline` before it goes where
+   *   their ⚠️ lines did (the logging channel, else the control channel).
    * - `rejected`: notifying, pinging the admin roles, in the logging channel or
    *   the control channel when there is none, as the Steam sign-in notice is.
    *   When that notice already asked for the same sign-in and this session
@@ -4543,13 +4601,40 @@ export class DiscordAdapter {
     let channelId: string | undefined;
     let posted: boolean;
     switch (notice.kind) {
-      case "offline":
+      case "offline": {
+        if (notice.alarmServers && notice.alarmServers.length > 0) {
+          channelId = config.loggingChannelId ?? config.controlChannelId;
+          if (!channelId) break;
+          const line = auditPushOffline({ time, ...notice });
+          // bot-core decides the ping: "admins, this once", at most once in 15
+          // minutes, so a flapping push connection does not ping every cycle.
+          // Otherwise the same line, silent.
+          if (notice.ping !== true) {
+            posted = Boolean(await this.sendText(channelId, line));
+            return posted ? channelId : undefined;
+          }
+          const roles = [...new Set(config.roleCapabilities.admin)];
+          posted = Boolean(
+            await this.sendText(channelId, `${roleMentionPrefix(roles)}${line}`, {
+              notify: true,
+              mentions: { roles },
+            }),
+          );
+          return posted ? channelId : undefined;
+        }
         channelId = config.loggingChannelId;
         if (!channelId) break;
         posted = Boolean(await this.sendText(channelId, auditPushOffline({ time, ...notice })));
         return posted ? channelId : undefined;
+      }
       case "back":
-        channelId = notice.channelId ?? config.loggingChannelId;
+        // One naming alarm servers closes a line that fell back to the control
+        // channel (their ⚠️ line, after a blip with no offline line): so does it.
+        channelId =
+          notice.channelId ??
+          (notice.alarmServers && notice.alarmServers.length > 0
+            ? (config.loggingChannelId ?? config.controlChannelId)
+            : config.loggingChannelId);
         if (!channelId) break;
         posted = Boolean(await this.sendText(channelId, auditPushBack({ time, ...notice })));
         return posted ? channelId : undefined;
@@ -4610,17 +4695,174 @@ export class DiscordAdapter {
     return sent ? steam.channelId : undefined;
   }
 
-  // Alarm + death are audit-log events: they post a plain line to the logging
-  // channel (no control-channel panel). No-op when no logging channel is set.
-  // The FCM alarm push names no paired alarm entity, so it has no level of its
-  // own: it notifies as Normal (no mention).
-  private async onAlarmTriggered(alarm: { title: string; message: string }): Promise<void> {
-    await this.writeAudit(
-      auditAlarm({ time: this.now(), title: alarm.title, message: alarm.message }),
-      { notify: true },
+  // ── alarm pushes and alarm watching (bot-core's alarmPushShown / alarmWatch) ──
+
+  /**
+   * bot-core decided to show a Rust+ alarm push: the server's own connection
+   * could not have alerted that firing. One line at the level bot-core chose
+   * (the loudest among the server's alarms, silent when late), with its
+   * mention; bot-core has already sent any Pushover. It goes to the logging
+   * channel, or the control channel when there is none, where the server's ⚠️
+   * line said such notifications will be posted. A late one (from the sleep)
+   * that arrives while a 💤 line waits for Discord after a wake waits behind
+   * it; a fresh one is a firing now and never waits.
+   */
+  private onAlarmPushShown(alarm: AlarmPushShown): void {
+    const at = this.now();
+    if (alarm.late && (this.asleepLines.length > 0 || this.asleepPosting)) {
+      this.heldAlarmPushes.push({ alarm, at });
+      this.log.info(
+        { serverId: alarm.serverId, late: alarm.late },
+        "alarm push line held behind the asleep line",
+      );
+      return;
+    }
+    void this.postAlarmPush(alarm, at);
+  }
+
+  private async postAlarmPush(alarm: AlarmPushShown, at: Date): Promise<void> {
+    const config = this.core.getConfig();
+    const channelId = config.loggingChannelId ?? config.controlChannelId;
+    if (!channelId) {
+      this.log.info({ serverId: alarm.serverId }, "alarm push line not posted: no channel");
+      return;
+    }
+    const { text, delivery } = alarmMentionPrefix(alarm.level);
+    const sent = await this.sendText(
+      channelId,
+      `${text}${auditAlarmPush({ time: at, ...alarm })}`,
+      delivery,
+    );
+    this.log.info(
+      {
+        serverId: alarm.serverId,
+        late: alarm.late,
+        alarmLevel: alarm.level ?? "normal",
+        posted: !!sent,
+      },
+      "alarm push line",
     );
   }
 
+  /**
+   * An alarm watch notice: format and post it. Each line is posted once and
+   * never edited; a failed post is dropped, not retried.
+   *
+   * - `serverOffline` (⚠️): notifying, pinging the admin roles, in the logging
+   *   channel or the control channel when there is none (as the Steam sign-in
+   *   notice). Once posted, bot-core is told (`recordAlarmWatchPosted`): a line
+   *   that said push is down too sets the server's "already said" flag.
+   * - `serverBack` (✅): a silent line in the logging channel.
+   * - `asleep` (💤): waits until Discord is connected again after the wake
+   *   (the next gateway ready), then a silent line; the alarm lines the wake
+   *   brings follow it.
+   *
+   * The ⚠️ and ✅ lines run on the notice chain, so a push notice read after
+   * them sees what they recorded.
+   */
+  private onAlarmWatch(notice: AlarmWatchNotice): void {
+    const at = this.now();
+    switch (notice.kind) {
+      case "serverOffline":
+        void this.enqueueNotice("posting an alarm watch line failed", () =>
+          this.postAlarmServerOffline(notice, at),
+        );
+        return;
+      case "serverBack":
+        void this.enqueueNotice("posting an alarm watch line failed", () =>
+          this.writeAudit(auditAlarmServerBack({ time: at, ...notice })),
+        );
+        return;
+      case "asleep":
+        this.asleepLines.push({ notice, at });
+        this.log.info({}, "asleep line waits for discord after the wake");
+        if (this.asleepWait === undefined) {
+          this.asleepWait = this.timers.setTimer(() => {
+            this.asleepWait = undefined;
+            // Not connected: discord.js is reconnecting, and its ready posts the line.
+            if (this.gatewayReady) this.releaseAsleepLines("waitElapsed");
+          }, ASLEEP_LINE_WAIT_MS);
+        }
+        return;
+    }
+  }
+
+  private async postAlarmServerOffline(
+    notice: AlarmWatchNotice & { kind: "serverOffline" },
+    at: Date,
+  ): Promise<void> {
+    const config = this.core.getConfig();
+    const channelId = config.loggingChannelId ?? config.controlChannelId;
+    if (!channelId) {
+      this.log.info({ serverId: notice.serverId }, "alarm watch line not posted: no channel");
+      return;
+    }
+    const roles = notice.ping ? [...new Set(config.roleCapabilities.admin)] : [];
+    const line = auditAlarmServerOffline({ time: at, ...notice });
+    const sent = await this.sendText(
+      channelId,
+      `${roleMentionPrefix(roles)}${line}`,
+      notice.ping ? { notify: true, mentions: { roles } } : {},
+    );
+    this.log.info(
+      { serverId: notice.serverId, pushDown: notice.pushDown, posted: !!sent },
+      "alarm server offline line",
+    );
+    if (sent) this.core.recordAlarmWatchPosted(notice);
+  }
+
+  /**
+   * Discord is connected again (or the wait ran out with it connected): post
+   * the waiting 💤 lines, then the alarm lines held behind them. Alarm lines
+   * that arrive while these post wait their turn.
+   */
+  private releaseAsleepLines(trigger: string): void {
+    if (this.asleepLines.length === 0) return;
+    if (this.asleepWait !== undefined) {
+      this.timers.clearTimer(this.asleepWait);
+      this.asleepWait = undefined;
+    }
+    const lines = this.asleepLines;
+    this.asleepLines = [];
+    this.asleepPosting = true;
+    this.log.info(
+      { trigger, lines: lines.length, held: this.heldAlarmPushes.length },
+      "posting the asleep line",
+    );
+    void this.enqueueNotice("posting the asleep line failed", async () => {
+      try {
+        for (const { notice, at } of lines) {
+          await this.writeAudit(auditAsleep({ time: at, ...notice }));
+        }
+        // Stop at a new 💤 line (another sleep): the rest waits behind it.
+        while (this.asleepLines.length === 0) {
+          const next = this.heldAlarmPushes.shift();
+          if (!next) break;
+          await this.postAlarmPush(next.alarm, next.at);
+        }
+      } finally {
+        this.asleepPosting = false;
+      }
+    });
+  }
+
+  /** Drop the waiting 💤 lines and the alarm lines held behind them (on stop). */
+  private clearAsleepLines(): void {
+    if (this.asleepWait !== undefined) this.timers.clearTimer(this.asleepWait);
+    this.asleepWait = undefined;
+    if (this.asleepLines.length > 0 || this.heldAlarmPushes.length > 0) {
+      this.log.info(
+        { lines: this.asleepLines.length, held: this.heldAlarmPushes.length },
+        "asleep and held alarm lines dropped: adapter stopped",
+      );
+    }
+    this.asleepLines = [];
+    this.heldAlarmPushes = [];
+    this.asleepPosting = false;
+  }
+
+  // Death is an audit-log event: it posts a plain line to the logging channel
+  // (no control-channel panel). No-op when no logging channel is set.
   private async onPlayerDeath(death: { name: string; message?: string }): Promise<void> {
     await this.writeAudit(
       auditDeath({ time: this.now(), name: death.name, message: death.message }),

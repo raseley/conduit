@@ -15,7 +15,7 @@ function baseInput(overrides: Partial<DiagnosticsInput> = {}): DiagnosticsInput 
         {
           id: "fcm",
           level: "online",
-          label: "Push notifications (pairing & death notices)",
+          label: "Push notifications (pairings, death notices & alarm backup)",
           caption: "listening",
         },
         { id: "discord", level: "idle", label: "Discord gateway", caption: "reconnecting…" },
@@ -43,7 +43,7 @@ describe("assembleDiagnostics", () => {
     expect(out).toContain("app:       2026.11.0");
     expect(out).toContain("electron 33.4.11");
     expect(out).toContain("overall: idle");
-    expect(out).toContain("Push notifications (pairing & death notices)");
+    expect(out).toContain("Push notifications (pairings, death notices & alarm backup)");
     expect(out).toContain("servers:        1");
     expect(out).toContain("credentials:    present");
   });

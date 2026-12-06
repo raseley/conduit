@@ -38,6 +38,17 @@ import {
 } from "@conduit/fcm";
 
 import {
+  ALARM_FRAME_WINDOW_MS,
+  ALARM_PUSH_HOLD_MS,
+  alarmPushLevel,
+  FrameRecord,
+  isLatePush,
+  strongestPushoverSeverity,
+  type AlarmPushShown,
+  type AlarmServerRef,
+  type AlarmWatchNotice,
+} from "./alarms.js";
+import {
   PushRecoveryError,
   PushRecoveryStoppedError,
   StateError,
@@ -56,6 +67,7 @@ import {
   PUSH_RECOVERY_WRITE_RETRY_MAX_MS,
   PUSH_REJECTIONS_FOR_RECOVERY,
   samePushHealth,
+  type AlarmNoticeInput,
   type PushActionCause,
   type PushHealth,
   type PushHealthLevel,
@@ -183,7 +195,8 @@ export interface BotCoreOptions {
   /** Structural logger; defaults to a no-op. */
   logger?: Logger;
   /**
-   * Delivers Pushover notifications when a configured smart alarm fires.
+   * Delivers Pushover notifications when a configured smart alarm fires, and
+   * for a fresh alarm push shown for a server whose alarms have a severity.
    * Defaults to a no-op; the desktop composition root injects the concrete
    * `fetch`-based sender.
    */
@@ -277,8 +290,26 @@ export interface BotCoreEventMap {
    * already gone from `listEntities` by the time this fires.
    */
   entityRemoved: [{ serverId: string; entityId: number }];
-  /** A smart alarm fired (fcm `alarm`). */
-  alarmTriggered: [AlarmNotification];
+  /**
+   * A Rust+ alarm push is to be shown in `#conduit-log` (see
+   * {@link AlarmPushShown}). The game server connection is the alarm alert
+   * source (`entityChanged`); a push is shown only when that connection could
+   * not have alerted the firing: the push names no paired server, it is late
+   * and the server's frame record does not show its line already watched when
+   * it was sent, or it is fresh and the server is not watched, or has been
+   * watched only since {@link ALARM_FRAME_WINDOW_MS} before it was sent or
+   * later (or its held push saw the line drop, or no frame within
+   * {@link ALARM_PUSH_HOLD_MS}). bot-core has already sent any Pushover
+   * notification for it.
+   */
+  alarmPushShown: [AlarmPushShown];
+  /**
+   * A `#conduit-log` line about an alarm server's alarms not being watched (see
+   * {@link AlarmWatchNotice}): an alarm server went offline or came back, or
+   * the PC woke from sleep while an alarm server exists. Posted as it comes,
+   * never edited, dropped (not retried) when the post fails.
+   */
+  alarmWatch: [AlarmWatchNotice];
   /** The operator's player died (fcm `death`). */
   playerDeath: [DeathNotification];
   /** A tier-3 entity-state broadcast (closes a switch state-lock). */
@@ -307,6 +338,14 @@ export interface BotCoreEventMap {
       serverId: string;
       previous: ServerConnectionStatus;
       reason?: string;
+      /**
+       * Set on a change to `offline`, and on `offline` → `connected`, for a
+       * server with at least one paired alarm: the `alarmWatch` notice emitted
+       * right after it is that server's `#conduit-log` line, so the adapter
+       * writes no plain offline/online line for it. Servers without alarms keep
+       * the plain lines.
+       */
+      alarmServer?: true;
     },
   ];
   /**
@@ -491,6 +530,26 @@ interface ManagedClient {
    * sees it change was overtaken by a new socket and starts over.
    */
   opens: number;
+  /**
+   * The value of {@link opens} when a re-subscription pass last finished on
+   * that socket: equal to `opens` once the pass since the latest connect is
+   * done. Until then the server broadcasts only the entities already
+   * re-requested, so its alarms are not watched yet.
+   */
+  resubscribedOpens: number;
+  /**
+   * Entity ids requested (`getEntityInfo` answered) on the current socket: the
+   * ones the server broadcasts on it. Cleared when a socket opens or drops.
+   */
+  live: Set<number>;
+}
+
+/** A fresh alarm push held until its server's next frame (see `BotCore.holdAlarmPush`). */
+interface HeldAlarmPush {
+  alarm: AlarmNotification;
+  serverId: string;
+  /** The {@link ALARM_PUSH_HOLD_MS} backstop. */
+  timer: unknown;
 }
 
 const defaultClientFactory: ClientFactory = (opts) => new RustPlusClient(opts);
@@ -713,10 +772,32 @@ export class BotCore extends EventEmitter {
   private pendingRecovered: { rejectedSince: number } | undefined;
   /** When the last `offline` notice was posted, for the 15-minute limit. */
   private lastOfflineNoticeAt: number | undefined;
+  /**
+   * When the last `offline` notice that pinged the admins about offline alarm
+   * servers was posted: the next pings no sooner than 15 minutes later, so a
+   * flapping push connection does not ping on every cycle. In memory, as the
+   * 15-minute limit and the flags it goes with are (the persisted notice
+   * record is dropped at every "back", so it cannot carry it).
+   */
+  private lastAlarmPingAt: number | undefined;
   /** Wakes when the 15-minute limit lets a held-back `offline` notice go out. */
   private pushNoticeTimer: unknown;
   /** The notice last announced with `pushNoticeDue`, so each is announced once. */
   private lastDueNoticeKey: string | undefined;
+
+  // Alarm pushes and alarm watching (see alarms.ts).
+
+  /** Each server's frame record: when its line was watched and alive. */
+  private readonly frameRecords = new Map<string, FrameRecord>();
+  /** Fresh alarm pushes held until their server's next frame, by server id. */
+  private readonly heldAlarmPushes = new Map<string, HeldAlarmPush[]>();
+  /**
+   * Offline alarm servers a posted line said no alarm alert can reach Discord
+   * for (push down too), with when push went down: the "already said" flag. In
+   * memory only. Set when such a line is recorded posted, cleared by the push
+   * "back" line and when the server is back.
+   */
+  private readonly alarmFlags = new Map<string, { pushDownSince: number }>();
 
   /**
    * Tail of the credential queue. bot-core is the only writer of the stored
@@ -795,6 +876,11 @@ export class BotCore extends EventEmitter {
     }
     this.connection.clear();
     this.pairedThisSession.clear();
+    // A held alarm push is dropped, unresolved (see dropAllHeldAlarmPushes);
+    // the record and flags belong to this session's lines.
+    this.dropAllHeldAlarmPushes("Conduit is stopping");
+    this.frameRecords.clear();
+    this.alarmFlags.clear();
     // Every client is told to disconnect, and forgotten, before the first
     // close is waited for (a client stops for good the moment `disconnect()`
     // is called). Closed one after another, a client still waiting its turn
@@ -835,7 +921,13 @@ export class BotCore extends EventEmitter {
     this.pendingRecovered = undefined;
     this.pushRejectedSince = undefined;
     this.lastOfflineNoticeAt = undefined;
+    this.lastAlarmPingAt = undefined;
     this.lastDueNoticeKey = undefined;
+    // The host always runs stop() first, which drops them; this is for safety,
+    // so no backstop fires after the wipe and shows a push for a server gone.
+    this.dropAllHeldAlarmPushes("Conduit is being reset");
+    this.frameRecords.clear();
+    this.alarmFlags.clear();
     this.log.info({}, "bot-core: state reset");
   }
 
@@ -1853,8 +1945,13 @@ export class BotCore extends EventEmitter {
         this.lastOfflineNoticeAt === undefined
           ? undefined
           : this.lastOfflineNoticeAt + PUSH_NOTICE_MIN_INTERVAL_MS,
+      alarmPingAllowedAt:
+        this.lastAlarmPingAt === undefined
+          ? undefined
+          : this.lastAlarmPingAt + PUSH_NOTICE_MIN_INTERVAL_MS,
       now: this.now(),
       steamNoticeSent: this.steamNoticeSent(),
+      alarms: this.alarmNoticeInput(),
     });
   }
 
@@ -1889,8 +1986,20 @@ export class BotCore extends EventEmitter {
       // Only once saved: a notice whose record was lost stays due, since a
       // repeated line is better than a closing line that never comes.
       if (notice.kind === "offline") this.lastOfflineNoticeAt = this.now();
+      if (notice.kind === "offline" && notice.ping === true) this.lastAlarmPingAt = this.now();
       if (notice.kind === "recovered") this.pendingRecovered = undefined;
-      this.log.info({ kind: notice.kind }, "push notice posted");
+      // The alarm servers it named are now told no alarm alert can reach
+      // Discord; a "back" line tells them it can again.
+      if (notice.kind === "offline") this.flagAlarmServers(notice.alarmServers, notice.since);
+      if (notice.kind === "back") this.alarmFlags.clear();
+      this.log.info(
+        {
+          kind: notice.kind,
+          alarmServers: alarmServerIds(notice),
+          ...(notice.kind === "offline" && notice.ping !== undefined ? { ping: notice.ping } : {}),
+        },
+        "push notice posted",
+      );
     } catch (err) {
       this.log.warn({ err, kind: notice.kind }, "saving a posted push notice failed");
     }
@@ -2010,6 +2119,413 @@ export class BotCore extends EventEmitter {
       ...(info.suspendedAt !== undefined ? { suspendedAt: info.suspendedAt } : {}),
       resumedAt,
     });
+    // No alarm was watched while the PC slept. Said only where there are
+    // alarms to watch; the adapter posts it once Discord is back after the wake.
+    if (this.store.listServers().some((server) => this.isAlarmServer(server.id))) {
+      this.emitAlarmWatch({
+        kind: "asleep",
+        ...(info.suspendedAt !== undefined ? { suspendedAt: info.suspendedAt } : {}),
+        resumedAt,
+        ping: false,
+      });
+    }
+  }
+
+  // ── alarm pushes and alarm watching ─────────────────────────────────────────
+  //
+  // The game server connection is the alarm alert source: each broadcast of a
+  // paired alarm is alerted, named and at its own level. The game server also
+  // pushes every alarm firing to every device of the Steam account, Conduit
+  // included; that push names the server, never the alarm. So a push is a
+  // backup, shown only when the connection could not have alerted the firing,
+  // and never matched to an alarm (overlapping alarms make no difference).
+  //
+  // The hold rule needs no matching either: the game server sends the
+  // broadcast on its one ordered stream before it sends the push (seen live
+  // 110 to 290 ms apart), so once a push has arrived, the next frame on a
+  // watched line comes after that broadcast, which was therefore already
+  // alerted. If the line drops or is declared dead before a frame comes, the
+  // broadcast may have been lost with it, so the push is shown.
+  //
+  // That holds only for a firing the line was already watched for. An alarm
+  // that fires while the line is down has its broadcast lost with the line,
+  // and its push can arrive after the line is back and re-subscribed (Google
+  // delivers a push late while it cannot reach Conduit). So both rules ask
+  // whether the server was already watched when the push was sent, by a
+  // margin of ALARM_FRAME_WINDOW_MS (30 s): a fresh push is held only if the
+  // server's current watched stretch began at or before `sent - 30 s`, and a
+  // late push is hidden only if a recorded watched interval began at or
+  // before `sentAt - 30 s` and was still alive at `sentAt`. The send time is
+  // Google's clock and the watched stretch the PC's, which is not synced
+  // (seen about 2 s behind and drifting): the margin covers that. For a fresh
+  // push, `sent` is `min(sentAt ?? receivedAt, receivedAt)`: a PC clock behind
+  // Google's makes `sentAt` read in the PC's future, and a push was not sent
+  // after it arrived, so the clamp gives a floor that needs no clock
+  // agreement (a push with no send time uses its arrival). A watched stretch
+  // starts the moment the server becomes watched (FrameRecord.watchStarted),
+  // not at its next frame, which on an idle line can be 20 s later and would
+  // widen the window in which a firing is posted twice. That is the cost: an
+  // alarm that fires within 30 s after a re-watch can be posted twice (its
+  // broadcast, and its push without the alarm's name), accepted because it
+  // fails safe where hiding it would fail silent.
+  //
+  // "Down" is the live socket (`client.connected`), never the 60 s status: the
+  // grace period keeps a server `reconnecting` while its socket is gone, and
+  // no broadcast arrives meanwhile.
+  //
+  // Known limit: an alarm paired only on the phone (never in Conduit), on a
+  // server that has other watched alarms, is still hidden, since a push does
+  // not say which alarm fired.
+
+  /** Whether a paired server has at least one paired alarm: an alarm server. */
+  isAlarmServer(serverId: string): boolean {
+    return this.store.listEntities(serverId).some((e) => e.entityType === "alarm");
+  }
+
+  /**
+   * Whether a server's alarms are watched: its client is connected (the live
+   * socket), the re-subscription pass since that socket opened has finished,
+   * and at least one of its paired alarms was requested on that socket (the
+   * server broadcasts an entity only after a `getEntityInfo`). Only then may an
+   * alarm push for it be hidden, and only one sent {@link ALARM_FRAME_WINDOW_MS}
+   * or more after it became so; until then the line can be busy with frames
+   * while no alarm broadcast can arrive.
+   */
+  isAlarmWatched(serverId: string): boolean {
+    const managed = this.clients.get(serverId);
+    if (!managed?.client.connected || managed.resubscribedOpens !== managed.opens) return false;
+    for (const entityId of managed.live) {
+      if (!managed.interest.has(entityId)) continue;
+      if (this.store.getEntity(serverId, entityId)?.entityType === "alarm") return true;
+    }
+    return false;
+  }
+
+  /**
+   * The adapter posted an `alarmWatch` notice: call only after a successful
+   * post. For a `serverOffline` line that said push is down too, the server's
+   * "already said no alarm alert can arrive" flag is set (while it is still
+   * offline), so a push "drops" line will not name it again and the push
+   * "back" line will. Any other notice changes nothing.
+   */
+  recordAlarmWatchPosted(notice: AlarmWatchNotice): void {
+    if (notice.kind !== "serverOffline" || !notice.pushDown) return;
+    if (this.connection.get(notice.serverId)?.status !== "offline") return;
+    this.flagAlarmServers(
+      [{ serverId: notice.serverId, serverName: notice.serverName }],
+      notice.pushDownSince ?? notice.since,
+    );
+    this.updateDueNotice();
+  }
+
+  /**
+   * Whether the push connection is up right now: connected (the raw state, so
+   * mid-reconnect is down), and not a login still proving itself after an
+   * outage the health shows. Such a login is still the reconnect: if it drops
+   * again within that outage, the outage's line is already posted and no new
+   * one would name a server a line had called covered by push.
+   */
+  private pushConnected(): boolean {
+    if (this.pushListener?.open !== true || this.pushStatus?.state !== "connected") return false;
+    const { level } = this.pushHealth;
+    return level === "listening" || level === "connecting";
+  }
+
+  /** Set the "already said" flag of each server, keeping an earlier push-down time. */
+  private flagAlarmServers(servers: AlarmServerRef[] | undefined, pushDownSince: number): void {
+    for (const { serverId } of servers ?? []) {
+      if (this.alarmFlags.has(serverId)) continue;
+      this.alarmFlags.set(serverId, { pushDownSince });
+      this.log.info({ serverId, pushDownSince }, "alarm server flagged: no alarm alert can arrive");
+    }
+  }
+
+  /** The offline alarm servers, flagged or not, for the push notices. */
+  private alarmNoticeInput(): AlarmNoticeInput {
+    const input: AlarmNoticeInput = { unflagged: [], flagged: [] };
+    for (const server of this.store.listServers()) {
+      if (this.connection.get(server.id)?.status !== "offline") continue;
+      if (!this.isAlarmServer(server.id)) continue;
+      const ref = { serverId: server.id, serverName: server.name };
+      const flag = this.alarmFlags.get(server.id);
+      if (!flag) {
+        input.unflagged.push(ref);
+        continue;
+      }
+      input.flagged.push(ref);
+      input.flaggedSince = Math.min(input.flaggedSince ?? flag.pushDownSince, flag.pushDownSince);
+    }
+    return input;
+  }
+
+  private emitAlarmWatch(notice: AlarmWatchNotice): void {
+    this.log.info(
+      {
+        kind: notice.kind,
+        ...(notice.kind === "asleep"
+          ? { suspendedAt: notice.suspendedAt, resumedAt: notice.resumedAt }
+          : { serverId: notice.serverId, since: notice.since }),
+        ...(notice.kind === "serverOffline" ? { pushDown: notice.pushDown } : {}),
+        ...(notice.kind !== "asleep" && notice.firstConnect
+          ? { firstConnect: notice.firstConnect }
+          : {}),
+      },
+      "alarm watch notice",
+    );
+    try {
+      this.emitEvent("alarmWatch", notice);
+    } catch (err) {
+      this.log.warn({ err }, "an alarmWatch listener threw");
+    }
+  }
+
+  /** An alarm push arrived (fcm `alarm`): show it, hide it, or hold it. */
+  private onAlarmPush(alarm: AlarmNotification): void {
+    const server = alarm.serverId === undefined ? undefined : this.store.getServer(alarm.serverId);
+    if (!server) {
+      // Nothing to judge it by: shown as fresh, at Normal level, no Pushover.
+      this.logAlarmPush("shownUnknownServer", alarm);
+      this.emitAlarmPushShown({
+        ...(alarm.serverId !== undefined ? { serverId: alarm.serverId } : {}),
+        ...pushText(alarm),
+        late: false,
+        level: undefined,
+      });
+      return;
+    }
+    if (isLatePush(alarm)) {
+      // Held by Google while Conduit was not listening: judged by when it was
+      // sent. A line already watched then, and alive after, carried the
+      // broadcast, which was alerted. (Late by over 2 min, `sentAt` cannot be
+      // in the PC's future: no clamp.)
+      const sentAt = alarm.sentAt!;
+      const record = this.frameRecords.get(server.id);
+      if (record?.watchedAt(sentAt)) {
+        this.logAlarmPush("hiddenByRecord", alarm);
+        return;
+      }
+      // Late: no ping, no Pushover; the line says when it was sent.
+      this.logAlarmPush("shownLate", alarm, { recorded: record !== undefined });
+      this.emitAlarmPushShown({
+        serverId: server.id,
+        serverName: server.name,
+        ...pushText(alarm),
+        late: true,
+        level: "silent",
+      });
+      return;
+    }
+    if (!this.isAlarmWatched(server.id)) {
+      this.logAlarmPush("shownNotWatched", alarm, {
+        connected: this.isServerConnected(server.id),
+      });
+      this.showFreshAlarmPush(server, alarm);
+      return;
+    }
+    // Watched now, but maybe only since the line came back after the firing,
+    // its broadcast lost while it was down: held only when the server was
+    // already watched, by the margin, when the push was sent (see above).
+    const sent = Math.min(alarm.sentAt ?? alarm.receivedAt, alarm.receivedAt);
+    const watchedSince = this.frameRecords.get(server.id)?.openSince();
+    if (watchedSince === undefined || watchedSince > sent - ALARM_FRAME_WINDOW_MS) {
+      this.logAlarmPush("shownWatchedAfterSent", alarm, {
+        ...(watchedSince !== undefined ? { watchedSince } : {}),
+      });
+      this.showFreshAlarmPush(server, alarm);
+      return;
+    }
+    this.holdAlarmPush(server.id, alarm);
+  }
+
+  /**
+   * Make a change that can start a server's watched stretch (see
+   * {@link isAlarmWatched}). When it goes from not watched to watched, its
+   * frame record starts a new interval now: the moment the fresh-push hold and
+   * the late-push record measure from.
+   */
+  private changeAlarmWatch(serverId: string, change: () => void): void {
+    const wasWatched = this.isAlarmWatched(serverId);
+    change();
+    if (wasWatched || !this.isAlarmWatched(serverId)) return;
+    this.frameRecordFor(serverId).watchStarted(this.now());
+    this.log.info({ serverId }, "alarms watched");
+  }
+
+  private frameRecordFor(serverId: string): FrameRecord {
+    let record = this.frameRecords.get(serverId);
+    if (!record) {
+      record = new FrameRecord();
+      this.frameRecords.set(serverId, record);
+    }
+    return record;
+  }
+
+  /** Hold a fresh push for a watched server until its next frame, a drop, or the backstop. */
+  private holdAlarmPush(serverId: string, alarm: AlarmNotification): void {
+    const held: HeldAlarmPush = {
+      alarm,
+      serverId,
+      timer: this.timers.setTimer(() => {
+        if (!this.releaseHeldAlarmPush(held)) return;
+        this.logAlarmPush("shownAfterBackstop", alarm);
+        const server = this.store.getServer(serverId);
+        if (server) this.showFreshAlarmPush(server, alarm);
+        else this.showUnpairedHeldPush(alarm);
+      }, ALARM_PUSH_HOLD_MS),
+    };
+    const list = this.heldAlarmPushes.get(serverId) ?? [];
+    list.push(held);
+    this.heldAlarmPushes.set(serverId, list);
+    this.logAlarmPush("held", alarm, { holdMs: ALARM_PUSH_HOLD_MS });
+  }
+
+  /** Take a held push off its server's list; false when it was no longer held. */
+  private releaseHeldAlarmPush(held: HeldAlarmPush): boolean {
+    const list = this.heldAlarmPushes.get(held.serverId);
+    const index = list?.indexOf(held) ?? -1;
+    if (!list || index < 0) return false;
+    list.splice(index, 1);
+    if (list.length === 0) this.heldAlarmPushes.delete(held.serverId);
+    return true;
+  }
+
+  /** Every push held for a server, released (their backstops cancelled). */
+  private takeHeldAlarmPushes(serverId: string): HeldAlarmPush[] {
+    const list = this.heldAlarmPushes.get(serverId) ?? [];
+    this.heldAlarmPushes.delete(serverId);
+    for (const held of list) this.timers.clearTimer(held.timer);
+    return list;
+  }
+
+  /** A frame on a server's current line: hide its held pushes, and extend its frame record. */
+  private onAlarmLineFrame(serverId: string): void {
+    for (const held of this.takeHeldAlarmPushes(serverId)) {
+      this.logAlarmPush("hiddenAfterFrame", held.alarm);
+    }
+    if (this.isAlarmWatched(serverId)) this.frameRecordFor(serverId).add(this.now());
+    else this.frameRecords.get(serverId)?.interrupt();
+  }
+
+  /** A server's line dropped or opened afresh: its alarms are not watched until re-subscribed. */
+  private onAlarmLineReset(serverId: string, dropped: boolean): void {
+    this.frameRecords.get(serverId)?.interrupt();
+    if (!dropped) return;
+    // The broadcast a held push waited on may have been lost with the line.
+    for (const held of this.takeHeldAlarmPushes(serverId)) {
+      this.logAlarmPush("shownAfterDrop", held.alarm);
+      const server = this.store.getServer(serverId);
+      if (server) this.showFreshAlarmPush(server, held.alarm);
+      else this.showUnpairedHeldPush(held.alarm);
+    }
+  }
+
+  /**
+   * Drop every held push, unresolved: logged, its backstop cancelled, but no
+   * `alarmPushShown` and no Pushover. A push is held only while its server is
+   * watched, so the alarm's broadcast has most likely already alerted; and
+   * Conduit is quitting (the host detaches the Discord adapter before it stops
+   * bot-core), so "showing" it would reach no Discord line and only send an
+   * unnamed Pushover while quitting.
+   */
+  private dropAllHeldAlarmPushes(why: string): void {
+    for (const serverId of [...this.heldAlarmPushes.keys()]) {
+      for (const held of this.takeHeldAlarmPushes(serverId)) {
+        this.logAlarmPush("droppedUnresolved", held.alarm, { why });
+      }
+    }
+  }
+
+  /** A held push whose server was unpaired meanwhile: shown as for no paired server. */
+  private showUnpairedHeldPush(alarm: AlarmNotification): void {
+    this.emitAlarmPushShown({
+      ...(alarm.serverId !== undefined ? { serverId: alarm.serverId } : {}),
+      ...pushText(alarm),
+      late: false,
+      level: undefined,
+    });
+  }
+
+  /**
+   * Show a fresh push for a paired server: at the loudest level among its
+   * alarms, with a Pushover notification at the strongest severity among them.
+   */
+  private showFreshAlarmPush(server: PairedServer, alarm: AlarmNotification): void {
+    const alarms = this.store
+      .listEntities(server.id)
+      .filter((entity) => entity.entityType === "alarm");
+    const pushoverSeverity = strongestPushoverSeverity(alarms);
+    this.emitAlarmPushShown({
+      serverId: server.id,
+      serverName: server.name,
+      ...pushText(alarm),
+      late: false,
+      level: alarmPushLevel(alarms),
+      ...(pushoverSeverity !== undefined ? { pushoverSeverity } : {}),
+    });
+    if (pushoverSeverity !== undefined) {
+      void this.sendAlarmPushPushover(server, alarm, pushoverSeverity);
+    }
+  }
+
+  private emitAlarmPushShown(shown: AlarmPushShown): void {
+    try {
+      this.emitEvent("alarmPushShown", shown);
+    } catch (err) {
+      this.log.warn({ err }, "an alarmPushShown listener threw");
+    }
+  }
+
+  /** Pushover for a shown fresh push; never throws (as for a broadcast's). */
+  private async sendAlarmPushPushover(
+    server: PairedServer,
+    alarm: AlarmNotification,
+    severity: PushoverSeverity,
+  ): Promise<void> {
+    const creds = this.store.getConfig().pushover;
+    if (!creds?.appToken || !creds?.userKey) {
+      this.log.warn(
+        { serverId: server.id, severity },
+        "alarm push: an alarm has a Pushover severity but no Pushover credentials are configured; skipping",
+      );
+      return;
+    }
+    const text = alarm.message ? `${alarm.title} — ${alarm.message}` : alarm.title;
+    try {
+      await this.pushover({
+        appToken: creds.appToken,
+        userKey: creds.userKey,
+        title: `🚨 ${server.name}`,
+        message: `Rust+ alarm notification: "${text}" (Rust+ doesn't say which alarm).`,
+        priority: severityToPriority(severity),
+      });
+    } catch (err) {
+      this.log.warn({ err, serverId: server.id }, "pushover: send failed");
+    }
+  }
+
+  /** Log what was decided for an alarm push, with its server and timings. */
+  private logAlarmPush(
+    decision: AlarmPushDecision,
+    alarm: AlarmNotification,
+    extra: Record<string, unknown> = {},
+  ): void {
+    const { sentAt, receivedAt } = alarm;
+    this.log.info(
+      {
+        decision,
+        serverId: alarm.serverId,
+        sentAt,
+        receivedAt,
+        ...(sentAt !== undefined ? { lateMs: receivedAt - sentAt } : {}),
+        ...(decision.startsWith("shownAfter") ||
+        decision === "hiddenAfterFrame" ||
+        decision === "droppedUnresolved"
+          ? { heldMs: this.now() - receivedAt }
+          : {}),
+        ...extra,
+      },
+      `alarm push ${ALARM_PUSH_DECISION_TEXT[decision]}`,
+    );
   }
 
   // ── server & entity management ─────────────────────────────────────────────
@@ -2094,11 +2610,35 @@ export class BotCore extends EventEmitter {
           ? "server connected"
           : "server back within the grace period",
     );
+    // Back from offline, an alarm server's line says how long its alarms were
+    // not watched, instead of the plain "online" line.
+    const unwatchedSince = entry.lastSeenAt ?? entry.connectingSince;
+    const server = this.store.getServer(serverId);
+    const alarmBack =
+      entry.status === "offline" &&
+      unwatchedSince !== undefined &&
+      server !== undefined &&
+      this.isAlarmServer(serverId);
+    this.alarmFlags.delete(serverId);
     this.emitEvent("serverStatusChanged", {
       serverId,
       status: "connected",
       previous: entry.status,
+      ...(alarmBack ? { alarmServer: true as const } : {}),
     });
+    if (alarmBack) {
+      this.emitAlarmWatch({
+        kind: "serverBack",
+        serverId,
+        serverName: server.name,
+        since: unwatchedSince,
+        backAt: this.now(),
+        ...firstConnectOf(entry),
+        ping: false,
+      });
+    }
+    // The offline alarm servers a push notice would name have changed.
+    this.updateDueNotice();
   }
 
   /**
@@ -2174,6 +2714,10 @@ export class BotCore extends EventEmitter {
       { serverId, graceMs: this.offlineGraceMs, ...firstConnect },
       "server offline: not back in time",
     );
+    const server = this.store.getServer(serverId);
+    const unwatchedSince = lastSeenAt ?? connectingSince;
+    const alarmOffline =
+      server !== undefined && unwatchedSince !== undefined && this.isAlarmServer(serverId);
     this.emitEvent("serverStatusChanged", {
       serverId,
       status: "offline",
@@ -2181,7 +2725,26 @@ export class BotCore extends EventEmitter {
       ...(lastSeenAt !== undefined ? { lastSeenAt } : {}),
       ...(connectingSince !== undefined ? { connectingSince } : {}),
       ...pairing,
+      ...(alarmOffline ? { alarmServer: true as const } : {}),
     });
+    if (alarmOffline) {
+      // Worded from the push connection as it is now: down (not connected,
+      // mid-reconnect included) means no alarm alert for this server can
+      // reach Discord at all.
+      const pushDown = !this.pushConnected();
+      this.emitAlarmWatch({
+        kind: "serverOffline",
+        serverId,
+        serverName: server.name,
+        since: unwatchedSince,
+        ...firstConnectOf({ connectingSince, connectingAfterPairing }),
+        pushDown,
+        ...(pushDown ? { pushDownSince: this.pushDropAt ?? this.now() } : {}),
+        ping: true,
+      });
+    }
+    // A push notice due now may have to name this server.
+    this.updateDueNotice();
   }
 
   /** How long a server has been down, for the log; undefined if never seen. */
@@ -2259,6 +2822,8 @@ export class BotCore extends EventEmitter {
         awaitingFrame: false,
         resync: null,
         opens: 0,
+        resubscribedOpens: -1,
+        live: new Set<number>(),
       };
       this.clients.set(serverId, managed);
       this.wireClient(managed);
@@ -2344,6 +2909,7 @@ export class BotCore extends EventEmitter {
           this.log.warn({ err, serverId, entityId }, "re-subscribe getEntityInfo failed");
           continue;
         }
+        if (!overtaken()) this.changeAlarmWatch(serverId, () => managed.live.add(entityId));
         // Arm-on-connect: a switch already sitting in its trigger state should
         // begin its auto-revert countdown immediately, not wait for a toggle.
         this.evaluateAutoTimer(serverId, entityId, info.value ?? false);
@@ -2356,6 +2922,11 @@ export class BotCore extends EventEmitter {
         );
         continue;
       }
+      // The pass on this socket is done: its alarms are watched from here on
+      // (see isAlarmWatched), and their watched stretch starts now.
+      this.changeAlarmWatch(serverId, () => {
+        managed.resubscribedOpens = opens;
+      });
       this.log.info(
         { serverId, requested, refreshed: requested - failed, failed },
         "rust+ entities re-subscribed",
@@ -2370,7 +2941,16 @@ export class BotCore extends EventEmitter {
    * stopped tracking it.)
    */
   private dropInterestIfGone(managed: ManagedClient, entityId: number, err: unknown): void {
-    if (err instanceof EntityNotFoundError) managed.interest.delete(entityId);
+    if (err instanceof EntityNotFoundError) {
+      managed.interest.delete(entityId);
+      managed.live.delete(entityId);
+    }
+  }
+
+  /** `getEntityInfo` answered for an entity on the socket that was open when it was asked. */
+  private noteLive(managed: ManagedClient, entityId: number, opens: number): void {
+    if (managed.opens !== opens || !managed.client.connected) return;
+    this.changeAlarmWatch(managed.server.id, () => managed.live.add(entityId));
   }
 
   // ── operations (every Discord command lands here) ──────────────────────────
@@ -2383,9 +2963,12 @@ export class BotCore extends EventEmitter {
   async toggleEntity(serverId: string, entityId: number, on: boolean): Promise<EntityInfo> {
     const managed = this.requireClient(serverId);
     this.registerInterest(managed, entityId);
+    const opens = managed.opens;
     try {
       await managed.client.setEntityValue(entityId, on);
-      return await managed.client.getEntityInfo(entityId);
+      const info = await managed.client.getEntityInfo(entityId);
+      this.noteLive(managed, entityId, opens);
+      return info;
     } catch (err) {
       this.dropInterestIfGone(managed, entityId, err);
       throw err;
@@ -2400,8 +2983,11 @@ export class BotCore extends EventEmitter {
   async getEntity(serverId: string, entityId: number): Promise<EntityInfo> {
     const managed = this.requireClient(serverId);
     this.registerInterest(managed, entityId);
+    const opens = managed.opens;
     try {
-      return await managed.client.getEntityInfo(entityId);
+      const info = await managed.client.getEntityInfo(entityId);
+      this.noteLive(managed, entityId, opens);
+      return info;
     } catch (err) {
       this.dropInterestIfGone(managed, entityId, err);
       throw err;
@@ -2423,6 +3009,7 @@ export class BotCore extends EventEmitter {
     const managed = this.clients.get(serverId);
     if (managed) {
       managed.interest.delete(entityId);
+      managed.live.delete(entityId);
       // The client keeps its own tracked set (filled by every getEntityInfo) and
       // re-issues those requests on each automatic reconnect. Dropping only our
       // interest would leave it re-requesting — and spending rate-limit tokens
@@ -2440,6 +3027,8 @@ export class BotCore extends EventEmitter {
     await this.store.removeEntity(serverId, entityId);
     await this.dropFromSwitchGroups(serverId, entityId);
     this.emitEvent("entityRemoved", { serverId, entityId });
+    // Its last alarm gone, an offline server is no longer an alarm server.
+    if (entity.entityType === "alarm") this.updateDueNotice();
   }
 
   /**
@@ -3266,6 +3855,9 @@ export class BotCore extends EventEmitter {
       // A deliberate disconnect emits no `disconnected`; report the gap ourselves,
       // so a reconnect that fails turns `offline` after the grace period.
       this.markDropped(serverId, "reconnecting with new credentials");
+      // The line dropped: a push held for it is shown now, not hidden by a
+      // frame on the new client's line (the broadcast it waited on died here).
+      this.onAlarmLineReset(serverId, true);
       try {
         await this.connectServer(serverId);
       } catch (err) {
@@ -3285,6 +3877,9 @@ export class BotCore extends EventEmitter {
     this.markDropped(serverId, why);
     this.clearAutoTimersForServer(serverId);
     this.log.info({ serverId }, `rust+ client replaced: ${why}`);
+    // A deliberate disconnect emits no `disconnected`: show a push held for
+    // this line now, before the next client's first frame could hide it.
+    this.onAlarmLineReset(serverId, true);
     try {
       await managed.client.disconnect();
     } catch (err) {
@@ -3432,7 +4027,7 @@ export class BotCore extends EventEmitter {
       void this.onEntityPairing(n);
     });
     this.fcm.on("alarm", (a) => {
-      this.emitEvent("alarmTriggered", a);
+      this.onAlarmPush(a);
     });
     this.fcm.on("death", (d) => {
       this.emitEvent("playerDeath", d);
@@ -3530,6 +4125,8 @@ export class BotCore extends EventEmitter {
       "device paired",
     );
     this.emitEvent("entityPaired", entity);
+    // A first alarm makes an offline server an alarm server.
+    if (entity.entityType === "alarm") this.updateDueNotice();
   }
 
   /**
@@ -3613,6 +4210,9 @@ export class BotCore extends EventEmitter {
       // Before any pass is started or joined below: one still running from the
       // socket before this one must start over.
       managed.opens += 1;
+      // A new socket broadcasts nothing until its entities are requested on it.
+      managed.live.clear();
+      this.onAlarmLineReset(server.id, false);
       if (!awaitingFrame) this.markConnected(server.id);
       // Back after a drop (the client's automatic reconnect, or connectServer):
       // re-request every entity, which re-arms the auto-revert timers the
@@ -3633,6 +4233,8 @@ export class BotCore extends EventEmitter {
       }
     });
     client.on("frameReceived", () => {
+      // Only the server's current client: one replaced (re-paired) is gone.
+      if (this.clients.get(server.id) === managed) this.onAlarmLineFrame(server.id);
       if (!managed.awaitingFrame) return;
       managed.awaitingFrame = false;
       this.log.info({ serverId: server.id }, "rust+ server answered after a silent drop");
@@ -3657,6 +4259,8 @@ export class BotCore extends EventEmitter {
       this.clearAutoTimersForServer(server.id);
       managed.needsResync = true;
       managed.awaitingFrame = false;
+      managed.live.clear();
+      this.onAlarmLineReset(server.id, true);
       this.markDropped(server.id, info?.reason);
     });
     client.on("error", (err: Error) => {
@@ -3706,6 +4310,58 @@ function requireGroup(server: PairedServer, groupId: string): SwitchGroup {
   const group = server.switchGroups?.find((g) => g.id === groupId);
   if (!group) throw new StateError(`Unknown switch group ${groupId} on server ${server.id}`);
   return group;
+}
+
+/** What bot-core decided for an alarm push, as logged. */
+type AlarmPushDecision =
+  | "shownUnknownServer"
+  | "shownLate"
+  | "hiddenByRecord"
+  | "shownNotWatched"
+  | "shownWatchedAfterSent"
+  | "held"
+  | "hiddenAfterFrame"
+  | "shownAfterDrop"
+  | "shownAfterBackstop"
+  | "droppedUnresolved";
+
+const ALARM_PUSH_DECISION_TEXT: Record<AlarmPushDecision, string> = {
+  shownUnknownServer: "shown: it names no paired server",
+  shownLate: "shown late: the frame record does not show the line watched when it was sent",
+  hiddenByRecord: "hidden: the frame record shows the line watched when it was sent",
+  shownNotWatched: "shown: the server's alarms are not watched",
+  shownWatchedAfterSent: "shown: the server's alarms were not yet watched when it was sent",
+  held: "held until the server's next frame",
+  hiddenAfterFrame: "hidden: a frame followed it on the watched line",
+  shownAfterDrop: "shown: the line dropped while it was held",
+  shownAfterBackstop: "shown: no frame came while it was held",
+  droppedUnresolved: "dropped unresolved: Conduit stopped or was reset while it was held",
+};
+
+/** The text and timings of an alarm push, as {@link AlarmPushShown} carries them. */
+function pushText(
+  alarm: AlarmNotification,
+): Pick<AlarmPushShown, "title" | "message" | "sentAt" | "receivedAt"> {
+  return {
+    title: alarm.title,
+    message: alarm.message,
+    ...(alarm.sentAt !== undefined ? { sentAt: alarm.sentAt } : {}),
+    receivedAt: alarm.receivedAt,
+  };
+}
+
+/** How a server not connected since Conduit began connecting it reads its since, if so. */
+function firstConnectOf(entry: { connectingSince?: number; connectingAfterPairing?: boolean }): {
+  firstConnect?: "startUp" | "pairing";
+} {
+  if (entry.connectingSince === undefined) return {};
+  return { firstConnect: entry.connectingAfterPairing ? "pairing" : "startUp" };
+}
+
+/** The ids of the alarm servers a push notice names, for the log. */
+function alarmServerIds(notice: PushNotice): string[] | undefined {
+  if (notice.kind !== "offline" && notice.kind !== "back") return undefined;
+  return notice.alarmServers?.map((s) => s.serverId);
 }
 
 /** A copy of a push health, so callers cannot change bot-core's. */

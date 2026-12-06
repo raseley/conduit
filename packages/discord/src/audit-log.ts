@@ -9,8 +9,11 @@
  *
  * Each builder is a **pure function** — given a `time` plus the already-resolved
  * facts (label, user id, …), it returns a single line. All state lookups happen
- * in the adapter; nothing here touches bot-core or discord.js.
+ * in the adapter; nothing here touches bot-core or discord.js (beyond its
+ * pure `escapeMarkdown`).
  */
+
+import { escapeMarkdown } from "discord.js";
 
 /** Zero-pad to two digits. */
 function pad2(n: number): string {
@@ -69,11 +72,6 @@ export function auditSlash(args: AuditActor & { command: string }): string {
 /** A modal submission (team-chat send, device label, …). */
 export function auditModal(args: AuditActor & { summary: string }): string {
   return `${formatTimestamp(args.time)} 📝 ${actor(args.userId, args.userName)} ${args.summary}`;
-}
-
-/** A smart alarm fired (in-game). */
-export function auditAlarm(args: { time: Date; title: string; message: string }): string {
-  return `${formatTimestamp(args.time)} 🚨 Alarm "${args.title}": ${args.message}`;
 }
 
 /**
@@ -206,29 +204,195 @@ export function formatOutage(ms: number): string {
   return restHours > 0 ? `${days} ${dayWord} ${restHours} h` : `${days} ${dayWord}`;
 }
 
+/** A paired server named in an alarm line. */
+export interface AlarmServerName {
+  serverName: string;
+}
+
+/** A server's name in italics, as the alarm lines name it (its markdown escaped). */
+/**
+ * `text` with `@everyone` and `@here` broken by a zero-width space, so a line
+ * sent with `@here` allowed cannot ping everyone through text Conduit did not
+ * write (a server's name, an alarm's title or message from the game).
+ */
+function noMassMention(text: string): string {
+  return text.replace(/@(everyone|here)/gi, "@\u200b$1");
+}
+
+function italicName(name: string): string {
+  return `_${escapeMarkdown(name)}_`;
+}
+
+/** "_A_", "_A_ and _B_", "_A_, _B_ and _C_". */
+function nameList(servers: readonly AlarmServerName[]): string {
+  const names = servers.map((s) => italicName(s.serverName));
+  if (names.length <= 1) return names.join("");
+  return `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+}
+
 /**
  * Push notifications have been down for the grace period (bot-core's
- * `offline` push notice). Silent: Conduit keeps retrying by itself, so it
- * pings nobody. `since` is when the drop was detected.
+ * `offline` push notice). `since` is when the drop was detected.
+ *
+ * - Without `alarmServers`: silent, since Conduit keeps retrying by itself
+ *   and pings nobody.
+ * - With `alarmServers` (never empty): those alarm servers are offline too and
+ *   no line has yet said so, so no alarm alert for them can reach Discord at
+ *   all, neither from the game server connection nor as a Rust+ alarm
+ *   notification. The caller pings the admin roles with it when bot-core's
+ *   notice says so (at most once in 15 minutes), else posts it silently.
  */
 export function auditPushOffline(args: {
   time: Date;
   since: number;
   cause: "unreachable" | "googleErrors";
+  alarmServers?: readonly AlarmServerName[];
 }): string {
   const what = args.cause === "googleErrors" ? "Google not responding" : "can't reach Google";
+  const head = `${formatTimestamp(args.time)} 🔴 Push notifications offline since ${discordTime(args.since, "t")}: ${what}. `;
+  const servers = args.alarmServers ?? [];
+  if (servers.length > 0) {
+    const one = servers.length === 1;
+    return (
+      head +
+      `${nameList(servers)} ${one ? "is" : "are"} also offline, so no alarm alert for ${one ? "it" : "them"} can reach Discord until one is back. ` +
+      "Conduit keeps retrying."
+    );
+  }
   return (
-    `${formatTimestamp(args.time)} 🔴 Push notifications offline since ${discordTime(args.since, "t")}: ${what}. ` +
-    "New pairings and death notices won't arrive until it reconnects; Conduit keeps retrying."
+    head +
+    "New pairings and death notices won't arrive, and alarms have no backup, until it reconnects; Conduit keeps retrying."
   );
 }
 
-/** Push notifications are back after an `offline` line (bot-core's `back` push notice). */
-export function auditPushBack(args: { time: Date; since: number; backAt: number }): string {
+/**
+ * Push notifications are back (bot-core's `back` push notice), after an
+ * `offline` line. Silent. With `alarmServers` (never empty): those alarm
+ * servers are still offline and a line said no alarm alert for them could
+ * reach Discord, so it says their Rust+ alarm notifications will be posted
+ * again (also after a push outage too short for an `offline` line).
+ */
+export function auditPushBack(args: {
+  time: Date;
+  since: number;
+  backAt: number;
+  alarmServers?: readonly AlarmServerName[];
+}): string {
+  const head = `${formatTimestamp(args.time)} 🟢 Push notifications back after ${formatOutage(args.backAt - args.since)}. `;
+  const servers = args.alarmServers ?? [];
+  if (servers.length > 0) {
+    return `${head}Rust+ alarm notifications for ${nameList(servers)} will be posted here again.`;
+  }
+  return `${head}Pairings, death notices and Rust+ alarm notifications sent meanwhile may arrive late.`;
+}
+
+/**
+ * A Rust+ alarm push bot-core decided to show (its `alarmPushShown`): the
+ * game server connection could not have alerted the firing, so this is the
+ * only word of it. The push names the server, never the alarm. The caller
+ * prefixes the mention for its level.
+ *
+ * - With `serverName`: "while Conduit wasn't connected to _X_".
+ * - Without it, the push named no server (`serverId` absent: "(no server
+ *   named)") or one Conduit has not paired ("(from a server Conduit hasn't
+ *   paired)").
+ * - `late`: Google held it while Conduit was not listening; says how late
+ *   (`receivedAt - sentAt`). A fresh one says the push cannot name the alarm.
+ * - `sentAt` absent: no "sent" time (nothing said when it was sent).
+ * - The line may be sent with `@here` allowed: `@everyone`/`@here` in the
+ *   server's name or the alarm's text are broken, so they never ping.
+ */
+export function auditAlarmPush(args: {
+  time: Date;
+  serverId?: string;
+  serverName?: string;
+  title: string;
+  message: string;
+  sentAt?: number;
+  receivedAt: number;
+  late: boolean;
+}): string {
+  const where =
+    args.serverName !== undefined
+      ? ` while Conduit wasn't connected to ${italicName(noMassMention(args.serverName))}`
+      : "";
+  const sent = args.sentAt !== undefined ? `, sent ${discordTime(args.sentAt, "t")}` : "";
+  const late =
+    args.late && args.sentAt !== undefined
+      ? `, delivered ${formatOutage(args.receivedAt - args.sentAt)} late`
+      : "";
+  const words = noMassMention(args.message ? `${args.title} — ${args.message}` : args.title);
+  const tail =
+    args.serverName !== undefined
+      ? args.late
+        ? ""
+        : " (Rust+ doesn't say which alarm)"
+      : args.serverId !== undefined
+        ? " (from a server Conduit hasn't paired)"
+        : " (no server named)";
+  return `${formatTimestamp(args.time)} 🚨 Rust+ alarm notification${where}${sent}${late}: "${words}"${tail}`;
+}
+
+/** "since 14:02", "since Conduit started at 09:14", "since it was paired at 14:32". */
+function offlineSince(since: number, firstConnect?: "startUp" | "pairing"): string {
+  const at = discordTime(since, "t");
+  switch (firstConnect) {
+    case "startUp":
+      return `since Conduit started at ${at}`;
+    case "pairing":
+      return `since it was paired at ${at}`;
+    default:
+      return `since ${at}`;
+  }
+}
+
+/**
+ * An alarm server went offline (bot-core's `alarmWatch` `serverOffline`): its
+ * alarms are not watched. Notifying; the caller prefixes the admin roles'
+ * mentions. Worded from the push connection at that moment: up, any Rust+
+ * alarm notification for the server is posted (without the alarm's name);
+ * down too (`pushDown`), no alarm alert for it can reach Discord.
+ */
+export function auditAlarmServerOffline(args: {
+  time: Date;
+  serverName: string;
+  since: number;
+  firstConnect?: "startUp" | "pairing";
+  pushDown: boolean;
+}): string {
+  const head = `${formatTimestamp(args.time)} ⚠️ ${italicName(args.serverName)} offline ${offlineSince(args.since, args.firstConnect)}: its alarms aren't being watched`;
+  const middle = args.pushDown
+    ? ", and push notifications are down too, so no alarm alert for it can reach Discord."
+    : ". Any Rust+ alarm notification for it will be posted here, without the alarm's name.";
+  return `${head}${middle} Keep Rust+ notifications on your phone.`;
+}
+
+/**
+ * An alarm server that was offline is back (bot-core's `alarmWatch`
+ * `serverBack`): says how long its alarms were not watched. Silent.
+ */
+export function auditAlarmServerBack(args: {
+  time: Date;
+  serverName: string;
+  since: number;
+  backAt: number;
+}): string {
   return (
-    `${formatTimestamp(args.time)} 🟢 Push notifications back after ${formatOutage(args.backAt - args.since)}. ` +
-    "Pairings and death notices sent meanwhile may arrive late."
+    `${formatTimestamp(args.time)} ✅ ${italicName(args.serverName)} back online. ` +
+    `Its alarms weren't watched ${discordTime(args.since, "t")}–${discordTime(args.backAt, "t")} (${formatOutage(args.backAt - args.since)}).`
   );
+}
+
+/**
+ * The PC slept (bot-core's `alarmWatch` `asleep`), so no alarm was watched.
+ * Silent. Without a recorded start of the sleep, it says only until when.
+ */
+export function auditAsleep(args: { time: Date; suspendedAt?: number; resumedAt: number }): string {
+  const span =
+    args.suspendedAt !== undefined
+      ? `${discordTime(args.suspendedAt, "t")}–${discordTime(args.resumedAt, "t")}`
+      : `until ${discordTime(args.resumedAt, "t")}`;
+  return `${formatTimestamp(args.time)} 💤 Conduit's PC was asleep ${span}; alarms weren't watched.`;
 }
 
 /** What would fix rejected push credentials (bot-core's `PushActionCause`). */
@@ -254,7 +418,7 @@ function pushFix(cause: PushFixCause): string {
  */
 export function auditPushRejected(args: { time: Date; cause: PushFixCause }): string {
   return (
-    `${formatTimestamp(args.time)} 🔑 Push notifications stopped: Google no longer accepts Conduit, so new pairings and death notices can't arrive. ` +
+    `${formatTimestamp(args.time)} 🔑 Push notifications stopped: Google no longer accepts Conduit, so new pairings and death notices can't arrive, and alarms have no backup. ` +
     `Switches and alarms still work. On the PC running Conduit, ${pushFix(args.cause)}.`
   );
 }
@@ -264,7 +428,7 @@ export function auditPushRejected(args: { time: Date; cause: PushFixCause }): st
  * posted (the two fold into one): the same sign-in fixes both.
  */
 export const PUSH_REJECTED_FOLD =
-  "Push notifications stopped too: Google no longer accepts Conduit, so new pairings and death notices can't arrive until then; switches and alarms still work, and the same sign-in fixes it.";
+  "Push notifications stopped too: Google no longer accepts Conduit, so new pairings and death notices can't arrive, and alarms have no backup, until then; switches and alarms still work, and the same sign-in fixes it.";
 
 /**
  * A rejected push notice folded into a Steam sign-in notice that could not be
@@ -273,7 +437,7 @@ export const PUSH_REJECTED_FOLD =
  */
 export function auditPushRejectedFolded(args: { time: Date }): string {
   return (
-    `${formatTimestamp(args.time)} 🔑 Push notifications stopped too: Google no longer accepts Conduit, so new pairings and death notices can't arrive. ` +
+    `${formatTimestamp(args.time)} 🔑 Push notifications stopped too: Google no longer accepts Conduit, so new pairings and death notices can't arrive, and alarms have no backup. ` +
     "Switches and alarms still work. The Steam sign-in asked for above fixes both."
   );
 }

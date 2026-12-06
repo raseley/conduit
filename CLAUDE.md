@@ -126,7 +126,10 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   Network calls (`net/expo.ts`, `net/companion.ts`) are injectable seams. Emits typed
   events, including `pushHandled` (the id to persist so a restart does not replay it).
   Current pairing pushes carry **no `ip`/`port`**; a payload that fails to decode is
-  logged with its `payloadShape` (field names and value shapes, never values).
+  logged with its `payloadShape` (field names and value shapes, never values). An alarm
+  push is `type: "alarm"` in its `body` (which names the server, never the alarm), with its
+  `title`/`message` beside `body` in the push's data, in no fixed key order; a push on the
+  alarm channel without that type is a plugin's alert, logged and dropped (`ignored`).
   `register()` is first-run setup, in three steps also offered apart (`prepareDevice()`:
   Google and Expo; `testDevice()`: one push login on the new device, `PushDriver.testLogin`;
   `completeRegistration()`: Facepunch); `refresh()` renews the Steam token; `renew()` signs
@@ -139,7 +142,39 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   state, and fans fcm pairings + client broadcasts into a small set of domain events
   (`BotCoreEventMap`, e.g. `entityChanged`, `entityRefreshed` after a reconnect,
   `authRenewalNeeded` when the operator must sign in with Steam again) the discord adapter
-  subscribes to. It re-subscribes its entities itself on every reconnect (re-arming
+  subscribes to. **Alarm alerts come from the game server connection** (`entityChanged`:
+  each firing, named, at that alarm's level, with Pushover); an alarm push (fcm `alarm`)
+  names the server but never the alarm, so it is only a backup (`alarms.ts`), shown as
+  `alarmPushShown` (it replaced `alarmTriggered`) only while that connection could not
+  have alerted the firing: when the server is not **watched**. Watched (`isAlarmWatched`)
+  means its client's socket is connected (the live socket, never the 60 s status), the
+  re-subscription pass since that socket opened has finished, and at least one of its paired
+  alarms answered `getEntityInfo` on it (the server broadcasts only after one). A push for
+  no paired server is shown at Normal level. A push is hidden only if its server was
+  already watched when it was sent, by a 30 s margin (`ALARM_FRAME_WINDOW_MS`: the PC clock
+  is not synced with Google's), since an alarm that fired while the line was down lost its
+  broadcast, and its push can arrive after the line is back. A late push (sent over 2 min
+  before it arrived) is shown, silent, unless a watched interval of the server's in-memory
+  frame record began 30 s or more before it was sent and has a frame within 30 s after; a
+  fresh push is shown at once, at the loudest level among the server's alarms, unless the
+  server is watched and its current watched stretch began 30 s or more before
+  `min(sentAt ?? receivedAt, receivedAt)`; then it is held until the next frame (hidden:
+  on its one ordered stream the server broadcasts before it pushes, so no matching is
+  needed), a drop (shown) or 60 s (shown). A watched stretch (a frame-record interval)
+  starts when the re-subscription pass completes with an alarm live; an alarm within 30 s
+  after a re-watch can be posted twice, accepted as fail safe. bot-core sends the
+  Pushover for a shown fresh push. **Alarm watch notices** (`alarmWatch`): an **alarm
+  server** (one with a paired alarm) going `offline`, start-up included, or coming back,
+  and a wake while one exists, each emit one notice (its `serverStatusChanged` carries
+  `alarmServer`, and the adapter writes no plain line for it; servers without alarms keep
+  the plain lines). Every line is true when posted and never edited, worded from the push
+  connection's state at that moment; per offline alarm server one in-memory flag says a
+  line already told that no alarm alert can reach Discord (set by
+  `recordAlarmWatchPosted` or a recorded push "offline" notice, cleared by a "back"). A
+  push "offline" notice names the unflagged offline alarm servers (past the 15-minute
+  limit; its `ping` is true only when no such pinging line went out in the last 15
+  minutes, in memory, so a push connection flapping while a server stays offline pings
+  the admins once, not every cycle) and a push "back" notice the flagged ones. It re-subscribes its entities itself on every reconnect (re-arming
   auto-revert timers); a pass still running when a new socket opens starts over, since the
   server broadcasts an entity only on the socket that asked for it. A dropped server is `reconnecting` for a 60 s grace before it is
   `offline`. **Start-up counts as a fresh drop**: a server bot-core begins connecting (at
@@ -247,7 +282,16 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   again on `ShardReady`/`ShardResume`; `sendText` reports whether a line went out, and a
   notice is recorded with bot-core only once posted (a closing line goes where its opener
   went; a rejected notice whose fix is the Steam sign-in already asked for folds into that
-  notice). Allowed
+  notice). Alarm lines (`audit-log.ts` builders): a shown alarm push at bot-core's level
+  (`alarmMentionPrefix`, no Pushover of its own), late ones silent; an alarm server's ⚠️
+  offline line pings the admin roles (logging channel, else the control channel, as the
+  Steam sign-in notice) and is reported with `recordAlarmWatchPosted` once posted, its ✅
+  back line is silent; both run on the push notices' one chain, so a push notice read
+  after them sees the flag. Push notices naming alarm servers: "offline" pings the admin
+  roles when its `ping` says so (else the same line, silent), "back" is silent. A failed alarm line is dropped, not retried. The 💤 line waits
+  for the next `ShardReady`/`ShardResume` after the wake (or `ASLEEP_LINE_WAIT_MS` with
+  the gateway still connected), and late alarm push lines arriving meanwhile post after it.
+  Allowed
   to import `discord.js`; **never reaches past `bot-core`**.
 - **`apps/desktop`** — Electron shell (the shipped `.exe`). At runtime a **headless
   coordinator** in the tray; the only visible surfaces are the one-time bootstrap wizard,

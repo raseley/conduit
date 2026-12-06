@@ -42,7 +42,9 @@ Discord, no Electron, no Rust+ client, no protobufjs**.
    with heartbeats, a port fallback and two-speed reconnect backoff; dedupes
    replayed pushes; decodes each push and emits the matching typed event, with
    the time it was received (and sent, when known). Its health is reported
-   through `pushStatusChanged`.
+   through `pushStatusChanged`. A smart alarm's title and message sit beside
+   the push's `body`, not in it; a server plugin's alert on the alarm channel
+   (no `type: "alarm"` in its body) is logged with its field shapes and dropped.
 3. **Credential lifecycle**: exposes credentials for encrypted persistence,
    refreshes the ~2-week Steam auth token via the Companion API, and renews the
    Steam sign-in on the existing device.
@@ -172,7 +174,7 @@ kept, so a burst of calls churns nothing. Replacing an attempt is not a failure.
 | ---------------------- | --------------------- | ------------------------------------------------------------------------------------------------- |
 | `serverPairing`        | `PairingNotification` | A server pairing push arrives.                                                                    |
 | `entityPairing`        | `PairingNotification` | An entity (smart device) pairing push arrives.                                                    |
-| `alarm`                | `AlarmNotification`   | A smart-alarm firing is relayed through the push channel.                                         |
+| `alarm`                | `AlarmNotification`   | A smart-alarm firing is relayed through the push channel (it never names which alarm).            |
 | `death`                | `DeathNotification`   | The operator's player died.                                                                       |
 | `pushHandled`          | `string`              | A push was routed (decoded or not); the host persists the id so a restart does not replay it.     |
 | `pushStatusChanged`    | `PushStatus`          | The connection's status changed: connecting, connected (with its port), or stopped.               |

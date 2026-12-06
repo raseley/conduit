@@ -658,14 +658,14 @@ describe("the Server message's push line", () => {
   it("sits between the Section and the team line, as -# subtext with ⚠️ and a relative time", () => {
     expect(lost("connected")).toEqual([
       "### Rusty Fat Cat\n🟢 Online · 1/10 players · queue 0",
-      "-# ⚠️ Push notifications lost <t:1700000000:R> · new pairings and death notices won't arrive · switches and alarms are unaffected",
+      "-# ⚠️ Push notifications lost <t:1700000000:R> · new pairings, death notices and the alarm backup are paused · switches and alarms still work",
       "-# Team: 🟢 dfx 0 👑",
     ]);
   });
 
-  it("drops what is unaffected while the server itself is reconnecting or offline", () => {
+  it("drops what still works while the server itself is reconnecting or offline", () => {
     const line =
-      "-# ⚠️ Push notifications lost <t:1700000000:R> · new pairings and death notices won't arrive";
+      "-# ⚠️ Push notifications lost <t:1700000000:R> · new pairings, death notices and the alarm backup are paused";
     expect(lost("reconnecting")[1]).toBe(line);
     expect(lost("offline")[1]).toBe(line);
   });
@@ -678,7 +678,7 @@ describe("the Server message's push line", () => {
 
   it("says who must act when Google rejects the registration, and that switches and alarms still work", () => {
     const stopped =
-      "-# ⚠️ Push notifications stopped: rejected by Google <t:1700000000:R> · new pairings and death notices won't arrive until an admin fixes it on the PC running Conduit";
+      "-# ⚠️ Push notifications stopped: rejected by Google <t:1700000000:R> · new pairings, death notices and the alarm backup are paused until an admin fixes it on the PC running Conduit";
     const health: PushHealth = {
       level: "rejected",
       since: SINCE,
