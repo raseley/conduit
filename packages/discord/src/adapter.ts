@@ -4737,7 +4737,7 @@ export class DiscordAdapter {
       {
         serverId: alarm.serverId,
         late: alarm.late,
-        level: alarm.level ?? "normal",
+        alarmLevel: alarm.level ?? "normal",
         posted: !!sent,
       },
       "alarm push line",
