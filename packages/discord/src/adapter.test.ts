@@ -825,8 +825,6 @@ function makeClick(
     values?: string[];
     kind?: ClickKind;
     failReplyWith?: unknown;
-    /** The message the clicked component sits on. */
-    messageId?: string;
   } = {},
 ) {
   const acks: Ack[] = [];
@@ -839,7 +837,6 @@ function makeClick(
     userName: "rich",
     isAdministrator: opts.admin ?? false,
     values: opts.values,
-    messageId: opts.messageId,
     isButton: () => kind === "button",
     isChannelSelectMenu: () => kind === "channelSelect",
     isRoleSelectMenu: () => kind === "roleSelect",
@@ -4366,7 +4363,7 @@ describe("adapter: reconnecting before offline", () => {
   /**
    * Whether every action button is disabled. The Server message's ⚙ Settings
    * is left out: it stays enabled whatever the connection, since a server
-   * that is gone for good is exactly the one to forget.
+   * that is gone for good is exactly the one to remove.
    */
   function allButtonsDisabled(json: string | undefined): boolean {
     const buttons: { disabled?: boolean }[] = [];
@@ -6578,10 +6575,6 @@ describe("adapter: several servers", () => {
   const OTHER_ID = "srv-2";
   const OTHER_IDS = { server: "server-2", switches: ["sw-2"], alarms: ["al-2"] };
   const OTHER_MESSAGES = ["server-2", "sw-2", "al-2"];
-  /** The pairing prompt's message id, as Discord gives one. */
-  const PROMPT_ID = "123456789012345678";
-  const GONE_NOTICE = SERVER_ALREADY_REMOVED_MESSAGE;
-
   /** The posted server, and a second one ("Old Wipe": a switch and two alarms) posted below it. */
   function twoServerState(): CoreState {
     const base = postedState({ config: makeConfig({ loggingChannelId: "log-chan" }) });
@@ -6629,256 +6622,164 @@ describe("adapter: several servers", () => {
     return server;
   }
 
-  /** The prompts posted so far: content, buttons, and the rest of the send. */
-  function prompts(h: Harness) {
+  /** The payloads of the lines sent so far that report a pairing. */
+  function pairedLines(h: Harness) {
     return h.chan.sent
       .map((m) => m.payload as Record<string, unknown> & { content?: string })
-      .filter((p) => typeof p.content === "string" && p.content.includes("🔗 Paired with"));
+      .filter(
+        (p) =>
+          typeof p.content === "string" &&
+          (p.content.includes("🔗 Paired with") || p.content.includes("🛰 Server paired")),
+      );
   }
 
-  /** The buttons of a message payload, in order. */
-  function buttonsOf(payload: unknown): { custom_id?: string; label?: string }[] {
-    const out: { custom_id?: string; label?: string }[] = [];
-    const visit = (node: unknown): void => {
-      if (!node || typeof node !== "object") return;
-      if ((node as { type?: unknown }).type === 2) out.push(node as { custom_id?: string });
-      for (const value of Object.values(node)) visit(value);
-    };
-    visit(typeof payload === "string" ? JSON.parse(payload) : payload);
-    return out;
-  }
-
-  /** A server custom ID; `entity` is a raw segment (the prompt's message id). */
-  function serverId(h: Harness, action: string, server: string, entity?: string): string {
+  /** A server custom ID. */
+  function serverId(h: Harness, action: string, server: string): string {
     return buildCustomId({
       domain: "server",
       action,
       server: h.adapter.handleRegistry.register(server),
-      entity,
     });
   }
 
-  /** Put the latest prompt in the channel under a Discord-shaped message id. */
-  function promptAsPosted(h: Harness): void {
-    const prompt = prompts(h).at(-1)!;
-    h.chan.addMessage(PROMPT_ID, {
-      authorId: BOT_USER_ID,
-      components: prompt.components as unknown[],
-    });
-  }
+  describe("the line on a server's pairing", () => {
+    const POINTER =
+      "to remove a server you've left, use ⚙ Settings → **Remove this server** on its panel.";
 
-  describe("the prompt on a new server's pairing", () => {
-    it("posts one prompt naming the other server and its devices, with a Remove button", async () => {
+    it("for a new server beside another, names the other and points to its settings", async () => {
       const h = await oneServer();
+      h.state.servers[0]!.name = "Old *Wipe*";
 
       pairNew(h);
       await h.settle();
 
-      const [prompt, ...more] = prompts(h);
+      const [line, ...more] = pairedLines(h);
       expect(more).toEqual([]);
-      expect(prompt!.content).toBe(
-        "[14:03:05] 🔗 Paired with **Fresh**. Conduit is still watching **Server srv-1** " +
-          "(1 alarm, 1 switch, 1 storage monitor, 1 camera). Remove a server you've left?",
+      expect(line!.content).toBe(
+        `[14:03:05] 🔗 Paired with **Fresh**. Conduit is still watching **Old \\*Wipe\\*** too; ${POINTER}`,
       );
-      expect(buttonsOf(prompt).map((b) => [b.label, b.custom_id])).toEqual([
-        ["Remove Server srv-1", serverId(h, "remove", SERVER_ID)],
-      ]);
-      // Silent, and no name in it can ping.
-      expect(prompt!.allowedMentions).toEqual({ parse: [] });
-      expect(prompt!.flags).toBe(MessageFlags.SuppressNotifications);
-      expect(h.log.messages("info")).toContain("server prompt posted");
+      // A plain line: no buttons, silent, and no name in it can ping.
+      expect(line!.components).toBeUndefined();
+      expect(line!.allowedMentions).toEqual({ parse: [] });
+      expect(line!.flags).toBe(MessageFlags.SuppressNotifications);
     });
 
-    it("posts none when the logging channel is the control channel, where the sweep would delete it", async () => {
-      const h = await oneServer({ loggingChannelId: "control-chan" });
+    it("with many others, names the first five and counts the rest, within Discord's limit", async () => {
+      const h = await oneServer();
+      for (let i = 2; i <= 8; i++) {
+        h.state.servers.push(makeServer(`srv-${i}`, { name: `${"*Long* name ".repeat(6)}${i}` }));
+      }
 
       pairNew(h);
       await h.settle();
 
-      expect(prompts(h)).toEqual([]);
-      expect(h.log.messages("info")).toContain(
-        "server prompt not posted: the logging channel is the control channel",
-      );
+      const [line] = pairedLines(h);
+      const content = line!.content!;
+      expect(content).toContain("Conduit is still watching **Server srv-1**, ");
+      expect(content).toContain(" and 3 more too; ");
+      expect(content.endsWith(POINTER)).toBe(true);
+      expect(content).toContain("name 5");
+      expect(content).not.toContain("name 6");
+      expect(content.length).toBeLessThanOrEqual(2000);
     });
 
-    it("posts none for a re-pair, for the only server, or without a logging channel", async () => {
+    it("is the plain line for a re-pair and for the only server", async () => {
       const repair = await oneServer();
       repair.core.emit("serverPaired", repair.state.servers[0], { repaired: true });
       await repair.settle();
-      expect(prompts(repair)).toEqual([]);
+      expect(pairedLines(repair).map((p) => p.content)).toEqual([
+        "[14:03:05] 🛰 Server paired: Server srv-1",
+      ]);
 
       const first = makeHarness(makeState({ config: makeConfig({ loggingChannelId: "log" }) }));
       await first.start();
       pairNew(first);
       await first.settle();
-      expect(prompts(first)).toEqual([]);
-
-      const noLog = await oneServer({});
-      pairNew(noLog);
-      await noLog.settle();
-      expect(prompts(noLog)).toEqual([]);
-      expect(noLog.chan.lines()).toEqual([]);
+      expect(pairedLines(first).map((p) => p.content)).toEqual([
+        "[14:03:05] 🛰 Server paired: Fresh",
+      ]);
     });
 
-    it("with more than five other servers, five get a button and the text points to Forget", async () => {
-      const h = await oneServer();
-      for (let i = 2; i <= 6; i++) h.state.servers.push(makeServer(`srv-${i}`));
+    it("is written in the control channel too, when it is also the logging channel", async () => {
+      const h = await oneServer({ loggingChannelId: "control-chan" });
 
       pairNew(h);
       await h.settle();
 
-      const [prompt] = prompts(h);
-      expect(buttonsOf(prompt)).toHaveLength(5);
-      expect(prompt!.content).toContain("and 1 more server.");
-      expect(prompt!.content).toContain("use **Forget this server** in its ⚙ Settings");
-    });
-
-    it("Remove needs an admin; an admin gets an ephemeral confirmation naming what goes", async () => {
-      const h = await twoServers();
-
-      const user = makeClick(serverId(h, "remove", OTHER_ID), { roles: ["USER"] });
-      await h.adapter.dispatch(user.interaction);
-      expect(user.texts()).toEqual([DENIAL_MESSAGE]);
-
-      for (const opts of [{ roles: ["ADMIN"] }, { admin: true }]) {
-        const click = makeClick(serverId(h, "remove", OTHER_ID), {
-          ...opts,
-          messageId: PROMPT_ID,
-        });
-        await h.adapter.dispatch(click.interaction);
-        expect(click.order()).toEqual(["replyEphemeralPanel"]);
-        const panel = JSON.stringify(click.payloads("replyEphemeralPanel")[0]);
-        expect(panel).toContain(
-          "**Remove Old Wipe?** Its panels are deleted and its 2 alarms are no longer watched.",
-        );
-        // The confirmation carries the prompt's id, to drop its button afterwards.
-        expect(panel).toContain(serverId(h, "remove-confirm", OTHER_ID, PROMPT_ID));
-      }
-      expect(h.core.callsTo("removeServer")).toEqual([]);
-    });
-
-    it("confirming removes the server, says so, and drops its button from the prompt", async () => {
-      const h = await twoServers();
-      pairNew(h, "srv-3", "Fresh");
-      await h.settle();
-      promptAsPosted(h);
-      expect(buttonsOf(prompts(h)[0]).map((b) => b.label)).toEqual([
-        "Remove Server srv-1",
-        "Remove Old Wipe",
+      expect(pairedLines(h).map((p) => p.content)).toEqual([
+        `[14:03:05] 🔗 Paired with **Fresh**. Conduit is still watching **Server srv-1** too; ${POINTER}`,
       ]);
-      h.chan.reset();
+    });
 
-      const click = makeClick(serverId(h, "remove-confirm", OTHER_ID, PROMPT_ID), {
-        roles: ["ADMIN"],
-      });
-      await h.adapter.dispatch(click.interaction);
+    it("none without a logging channel", async () => {
+      const h = await oneServer({});
+
+      pairNew(h);
       await h.settle();
 
-      expect(click.order()).toEqual(["deferUpdate", "editReply"]);
-      expect(JSON.stringify(click.payloads("editReply")[0])).toContain("Removed **Old Wipe**");
-      expect(h.core.callsTo("removeServer")).toEqual([[OTHER_ID]]);
-      const [promptEdit] = h.chan.editsTo(PROMPT_ID);
-      expect(buttonsOf(promptEdit).map((b) => b.label)).toEqual(["Remove Server srv-1"]);
-      expect(h.chan.lines()).toContain(
-        "[14:03:05] 🗑️ **Old Wipe** removed by <@U1>: its panels are gone and its 2 alarms are no longer watched.",
-      );
-    });
-
-    it("a Remove for a server already gone says so and drops its button", async () => {
-      const h = await twoServers();
-      const goneHandle = h.adapter.handleRegistry.register("srv-gone");
-      const removeGone = buildCustomId({ domain: "server", action: "remove", server: goneHandle });
-      // After a restart a removed server's handle is not even registered.
-      const removeUnknown = buildCustomId({ domain: "server", action: "remove", server: "zzzz" });
-      h.chan.addMessage(PROMPT_ID, {
-        authorId: BOT_USER_ID,
-        components: [
-          {
-            type: 1,
-            components: [
-              { type: 2, custom_id: removeGone, label: "Remove Gone" },
-              { type: 2, custom_id: removeUnknown, label: "Remove Unknown" },
-            ],
-          },
-        ],
-      });
-
-      const gone = makeClick(removeGone, { roles: ["ADMIN"], messageId: PROMPT_ID });
-      await h.adapter.dispatch(gone.interaction);
-      expect(gone.texts()).toEqual([GONE_NOTICE]);
-      expect(buttonsOf(h.chan.editsTo(PROMPT_ID).at(-1)).map((b) => b.label)).toEqual([
-        "Remove Unknown",
-      ]);
-
-      const unknown = makeClick(removeUnknown, { roles: ["ADMIN"], messageId: PROMPT_ID });
-      await h.adapter.dispatch(unknown.interaction);
-      expect(unknown.texts()).toEqual([GONE_NOTICE]);
-      // (The fake channel keeps a message's first components, so this edit
-      // starts from both buttons again.)
-      expect(buttonsOf(h.chan.editsTo(PROMPT_ID).at(-1)).map((b) => b.label)).toEqual([
-        "Remove Gone",
-      ]);
-      expect(h.core.callsTo("removeServer")).toEqual([]);
-    });
-
-    it("Cancel from the prompt keeps the server", async () => {
-      const h = await twoServers();
-      const click = makeClick(serverId(h, "remove-cancel", OTHER_ID, PROMPT_ID), {
-        roles: ["ADMIN"],
-      });
-
-      await h.adapter.dispatch(click.interaction);
-
-      expect(click.order()).toEqual(["update"]);
-      expect(JSON.stringify(click.payloads("update")[0])).toContain(
-        "Kept **Old Wipe**: nothing was removed.",
-      );
-      expect(h.core.callsTo("removeServer")).toEqual([]);
-    });
-
-    it("a server action this build does not know is acknowledged", async () => {
-      const h = await twoServers();
-      const click = makeClick(serverId(h, "explode", OTHER_ID), { roles: ["ADMIN"] });
-
-      await h.adapter.dispatch(click.interaction);
-
-      expect(click.order()).toEqual(["deferUpdate"]);
-      expect(h.core.callsTo("removeServer")).toEqual([]);
+      expect(h.chan.lines()).toEqual([]);
     });
   });
 
-  describe("Forget this server", () => {
-    it("⚙ Settings is an admin's; Forget asks first, Cancel goes back, Remove removes", async () => {
+  describe("Remove this server", () => {
+    it("⚙ Settings is an admin's; Remove this server asks first, Cancel goes back, Remove removes", async () => {
       const h = await twoServers();
 
       const user = makeClick(serverId(h, "settings", OTHER_ID), { roles: ["USER"] });
       await h.adapter.dispatch(user.interaction);
       expect(user.texts()).toEqual([DENIAL_MESSAGE]);
 
-      const settings = makeClick(serverId(h, "settings", OTHER_ID), { roles: ["ADMIN"] });
-      await h.adapter.dispatch(settings.interaction);
-      const panel = JSON.stringify(settings.payloads("replyEphemeralPanel")[0]);
-      expect(panel).toContain("Forget this server");
-      expect(panel).toContain(serverId(h, "forget", OTHER_ID));
+      for (const opts of [{ roles: ["ADMIN"] }, { admin: true }]) {
+        const settings = makeClick(serverId(h, "settings", OTHER_ID), opts);
+        await h.adapter.dispatch(settings.interaction);
+        expect(settings.order()).toEqual(["replyEphemeralPanel"]);
+        const panel = JSON.stringify(settings.payloads("replyEphemeralPanel")[0]);
+        expect(panel).toContain("Remove this server");
+        expect(panel).not.toContain("Forget");
+        expect(panel).toContain(serverId(h, "remove-ask", OTHER_ID));
+      }
 
-      const forget = makeClick(serverId(h, "forget", OTHER_ID), { roles: ["ADMIN"] });
-      await h.adapter.dispatch(forget.interaction);
-      const confirm = JSON.stringify(forget.payloads("update")[0]);
-      expect(confirm).toContain("**Remove Old Wipe?**");
-      // Not from a prompt: nothing to edit afterwards.
+      const ask = makeClick(serverId(h, "remove-ask", OTHER_ID), { roles: ["ADMIN"] });
+      await h.adapter.dispatch(ask.interaction);
+      expect(ask.order()).toEqual(["update"]);
+      const confirm = JSON.stringify(ask.payloads("update")[0]);
+      expect(confirm).toContain(
+        "**Remove Old Wipe?** Its panels are deleted and its 2 alarms are no longer watched.",
+      );
       expect(confirm).toContain(`"${serverId(h, "remove-confirm", OTHER_ID)}"`);
 
       const cancel = makeClick(serverId(h, "remove-cancel", OTHER_ID), { roles: ["ADMIN"] });
       await h.adapter.dispatch(cancel.interaction);
-      expect(JSON.stringify(cancel.payloads("update")[0])).toContain("Forget this server");
+      expect(JSON.stringify(cancel.payloads("update")[0])).toContain("Remove this server");
       expect(h.core.callsTo("removeServer")).toEqual([]);
 
       const remove = makeClick(serverId(h, "remove-confirm", OTHER_ID), { roles: ["ADMIN"] });
       await h.adapter.dispatch(remove.interaction);
       await h.settle();
       expect(remove.order()).toEqual(["deferUpdate", "editReply"]);
+      expect(JSON.stringify(remove.payloads("editReply")[0])).toContain("Removed **Old Wipe**");
       expect(h.core.callsTo("removeServer")).toEqual([[OTHER_ID]]);
       expect(h.chan.deleted).toEqual(OTHER_MESSAGES);
+      expect(h.chan.lines()).toContain(
+        "[14:03:05] 🗑️ **Old Wipe** removed by <@U1>: its panels are gone and its 2 alarms are no longer watched.",
+      );
+    });
+
+    it("a confirmation for a server already removed says so and removes nothing", async () => {
+      const h = await twoServers();
+      await h.core.removeServer(OTHER_ID);
+      await h.settle();
+      h.core.calls.length = 0;
+
+      for (const action of ["remove-confirm", "remove-cancel", "remove-ask"]) {
+        const click = makeClick(serverId(h, action, OTHER_ID), { roles: ["ADMIN"] });
+        await h.adapter.dispatch(click.interaction);
+        expect(click.order()).toEqual(["update"]);
+        expect(JSON.stringify(click.payloads("update")[0])).toContain(
+          SERVER_ALREADY_REMOVED_MESSAGE,
+        );
+      }
+      expect(h.core.callsTo("removeServer")).toEqual([]);
     });
 
     it("a failed removal is reported once, as friendly copy", async () => {
@@ -6892,6 +6793,43 @@ describe("adapter: several servers", () => {
       expect(click.order()).toEqual(["deferUpdate", "replyEphemeral"]);
       expect(click.texts()).toEqual([STALE_STATE_MESSAGE]);
       expect(h.chan.deleted).toEqual([]);
+    });
+
+    it("a click on an earlier build's pairing prompt is acknowledged and does nothing", async () => {
+      const h = await twoServers();
+      await h.settle();
+      const linesBefore = h.chan.lines().length;
+      // Its Remove buttons named a held server, one since removed, and (after
+      // a restart) a handle not even registered.
+      const ids = [
+        serverId(h, "remove", OTHER_ID),
+        serverId(h, "remove", "srv-gone"),
+        buildCustomId({ domain: "server", action: "remove", server: "zzzz" }),
+      ];
+
+      for (const id of ids) {
+        const click = makeClick(id, { roles: ["ADMIN"] });
+        await h.adapter.dispatch(click.interaction);
+        expect(click.order()).toEqual(["deferUpdate"]);
+      }
+      await h.settle();
+
+      expect(h.core.callsTo("removeServer")).toEqual([]);
+      // Nothing but the log line every permitted click writes.
+      expect(h.chan.lines().slice(linesBefore)).toEqual(
+        ids.map(() => "[14:03:05] 🎛 <@U1> server:remove"),
+      );
+      expect(h.chan.deleted).toEqual([]);
+    });
+
+    it("a server action this build does not know is acknowledged", async () => {
+      const h = await twoServers();
+      const click = makeClick(serverId(h, "explode", OTHER_ID), { roles: ["ADMIN"] });
+
+      await h.adapter.dispatch(click.interaction);
+
+      expect(click.order()).toEqual(["deferUpdate"]);
+      expect(h.core.callsTo("removeServer")).toEqual([]);
     });
   });
 

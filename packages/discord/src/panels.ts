@@ -455,13 +455,13 @@ function itsAlarms(alarms: number): string {
 
 /**
  * A server's own settings, opened ephemerally from the Server message's
- * ⚙ Settings (admins): for now, **Forget this server**, which asks for the
- * same confirmation as the pairing prompt's Remove.
+ * ⚙ Settings (admins): for now, **Remove this server**, which asks for a
+ * confirmation first. The one place a server is removed.
  */
 export function buildServerSettingsPanel(args: {
   serverHandle: string;
   name: string;
-  /** How many alarms it has: they stop being watched when it is forgotten. */
+  /** How many alarms it has: they stop being watched when it is removed. */
   alarms: number;
 }): ContainerBuilder {
   const what =
@@ -479,16 +479,19 @@ export function buildServerSettingsPanel(args: {
     .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
-        `-# Forget a server you've left: Conduit ${what}. Pair it again in game to bring it back.`,
+        `-# Remove a server you've left: Conduit ${what}. Pair it again in game to bring it back.`,
       ),
     )
     .addActionRowComponents(
       new ActionRowBuilder<ButtonBuilder>().addComponents(
         new ButtonBuilder()
           .setCustomId(
-            buildCustomId({ domain: "server", action: "forget", server: args.serverHandle }),
+            // Not `remove`, as a device's is: an earlier build's pairing prompt
+            // put `server:remove` buttons in the log channel, and a click on
+            // one left there must do nothing.
+            buildCustomId({ domain: "server", action: "remove-ask", server: args.serverHandle }),
           )
-          .setLabel("Forget this server")
+          .setLabel("Remove this server")
           .setEmoji("🗑")
           .setStyle(ButtonStyle.Danger),
       ),
@@ -497,23 +500,16 @@ export function buildServerSettingsPanel(args: {
 
 /**
  * Remove a server? A deliberate second click, naming what goes: its panels,
- * and the alarms that stop being watched. Shown for the pairing prompt's
- * Remove (`promptId` is the prompt's message id, so it can drop its button
- * afterwards) and for Forget this server (no `promptId`).
+ * and the alarms that stop being watched. Shown in place of the server's
+ * settings, by Remove this server.
  */
 export function buildServerRemoveConfirmPanel(args: {
   serverHandle: string;
   name: string;
   alarms: number;
-  promptId?: string;
 }): ContainerBuilder {
   const id = (action: string) =>
-    buildCustomId({
-      domain: "server",
-      action,
-      server: args.serverHandle,
-      entity: args.promptId,
-    });
+    buildCustomId({ domain: "server", action, server: args.serverHandle });
   const name = escapeMarkdown(trimText(args.name, SERVER_NAME_MAX));
   const alarms =
     args.alarms > 0
@@ -1776,7 +1772,7 @@ function serverMessage(
       new TextDisplayBuilder().setContent(teamLine(team, state.connectedSteamId, level.team)),
     );
   }
-  // The server's own settings (Forget this server), for an admin: a button
+  // The server's own settings (Remove this server), for an admin: a button
   // rather than a select, since it costs two components (its row and itself)
   // and the Server message has no rows to page, so it always fits. Never
   // disabled: removing a server works whatever its connection.

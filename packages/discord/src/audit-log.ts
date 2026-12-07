@@ -487,9 +487,36 @@ export function auditPushRecovered(args: {
   );
 }
 
-/** A server was paired. */
-export function auditServerPaired(args: { time: Date; name: string }): string {
-  return `${formatTimestamp(args.time)} 🛰 Server paired: ${args.name}`;
+/** The most other servers the pairing line names; the rest are counted. */
+export const PAIRED_OTHERS_NAMED = 5;
+
+/** The longest server name the pairing line shows, so it stays a line. */
+const PAIRED_NAME_MAX = 100;
+
+/**
+ * A server was paired. `others` names the servers Conduit already held, given
+ * only for a new server (not a re-pair): a pairing never removes a server by
+ * itself, so the line names them and says where to remove one left behind
+ * (its panel's ⚙ Settings). The first {@link PAIRED_OTHERS_NAMED} are named
+ * and the rest counted, which keeps the line well inside
+ * {@link AUDIT_LINE_MAX}. With none, the line is the plain one.
+ */
+export function auditServerPaired(args: {
+  time: Date;
+  name: string;
+  others?: readonly string[];
+}): string {
+  const ts = formatTimestamp(args.time);
+  const others = args.others ?? [];
+  if (others.length === 0) return `${ts} 🛰 Server paired: ${args.name}`;
+  const bold = (name: string) => `**${escapeMarkdown(clip(name, PAIRED_NAME_MAX))}**`;
+  const named = others.slice(0, PAIRED_OTHERS_NAMED).map(bold);
+  const rest = others.length - named.length;
+  if (rest > 0) named.push(`${rest} more`);
+  const line =
+    `${ts} 🔗 Paired with ${bold(args.name)}. Conduit is still watching ${andList(named)} too; ` +
+    "to remove a server you've left, use ⚙ Settings → **Remove this server** on its panel.";
+  return clip(line, AUDIT_LINE_MAX);
 }
 
 /** A device was paired. */
@@ -500,7 +527,7 @@ export function auditEntityPaired(
 }
 
 /**
- * A server was removed (Forget this server, or the pairing prompt's Remove):
+ * A server was removed (Remove this server, in its panel's ⚙ Settings):
  * by whom, and that its panels are gone and its alarms no longer watched.
  */
 export function auditServerRemoved(

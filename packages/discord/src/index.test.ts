@@ -7,7 +7,6 @@ import {
   EDIT_DEBOUNCE_MS,
   buildCustomId,
   parseCustomId,
-  parseMessageId,
   CUSTOM_ID_MAX_LENGTH,
   HandleRegistry,
   buildAlarmSettingsPanel,
@@ -87,22 +86,6 @@ describe("customId scheme", () => {
   });
 });
 
-describe("a message id in a custom ID", () => {
-  it("is taken only when it is a Discord snowflake", () => {
-    expect(parseMessageId("123456789012345678")).toBe("123456789012345678");
-    for (const bad of [
-      undefined,
-      "",
-      "abc",
-      "12345",
-      "123456789012345678901",
-      "1234567890123456x",
-    ]) {
-      expect(parseMessageId(bad)).toBeUndefined();
-    }
-  });
-});
-
 // ── permission resolution ────────────────────────────────────────────────────
 
 describe("permissions", () => {
@@ -131,7 +114,7 @@ describe("permissions", () => {
 
   it("a server's settings and its removal are an admin's; its Refresh a user's", () => {
     expect(requiredCapabilityFor("server", "refresh")).toBe("user");
-    for (const action of ["settings", "forget", "remove", "remove-confirm", "remove-cancel"]) {
+    for (const action of ["settings", "remove-ask", "remove-confirm", "remove-cancel"]) {
       expect(requiredCapabilityFor("server", action)).toBe("admin");
     }
   });

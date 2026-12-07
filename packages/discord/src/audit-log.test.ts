@@ -26,6 +26,7 @@ import {
   auditServerRemoved,
   auditDevicesCleared,
   AUDIT_LINE_MAX,
+  PAIRED_OTHERS_NAMED,
 } from "./audit-log.js";
 
 // A fixed local-time instant so timestamp assertions are deterministic.
@@ -145,6 +146,9 @@ describe("audit-log formatters", () => {
       "[14:03:05] 🔴 Rusty offline",
     );
     expect(auditServerPaired({ time: t, name: "Rusty" })).toBe("[14:03:05] 🛰 Server paired: Rusty");
+    expect(auditServerPaired({ time: t, name: "Rusty", others: [] })).toBe(
+      "[14:03:05] 🛰 Server paired: Rusty",
+    );
     expect(auditEntityPaired({ time: t, label: "Front Door", entityType: "switch" })).toBe(
       "[14:03:05] ➕ Device paired: Front Door (switch)",
     );
@@ -393,5 +397,31 @@ describe("auditDevicesCleared", () => {
     expect(more).toEqual([]);
     expect(line!.length).toBe(AUDIT_LINE_MAX);
     expect(line!.endsWith("…")).toBe(true);
+  });
+});
+
+describe("auditServerPaired beside other servers", () => {
+  const POINTER =
+    "to remove a server you've left, use ⚙ Settings → **Remove this server** on its panel.";
+
+  it("names the others, escaped, and points to a server's ⚙ Settings", () => {
+    expect(auditServerPaired({ time: t, name: "New *Wipe*", others: ["Old"] })).toBe(
+      `[14:03:05] 🔗 Paired with **New \\*Wipe\\***. Conduit is still watching **Old** too; ${POINTER}`,
+    );
+    expect(auditServerPaired({ time: t, name: "New", others: ["A", "B", "C"] })).toBe(
+      `[14:03:05] 🔗 Paired with **New**. Conduit is still watching **A**, **B** and **C** too; ${POINTER}`,
+    );
+  });
+
+  it("names the first few of many and counts the rest, under Discord's limit", () => {
+    const others = Array.from({ length: 40 }, (_, i) => `${"_".repeat(300)} ${i}`);
+
+    const line = auditServerPaired({ time: t, name: "*".repeat(300), others });
+
+    expect(line.length).toBeLessThan(AUDIT_LINE_MAX);
+    expect(line).toContain(` and ${40 - PAIRED_OTHERS_NAMED} more too; `);
+    expect(line.endsWith(POINTER)).toBe(true);
+    // Each name shown is cut short: the new one, and the first few others.
+    expect(line.match(/…\*\*/g)).toHaveLength(1 + PAIRED_OTHERS_NAMED);
   });
 });

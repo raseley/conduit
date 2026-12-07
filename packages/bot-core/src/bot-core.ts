@@ -3144,8 +3144,8 @@ export class BotCore extends EventEmitter {
   }
 
   /**
-   * Forget a paired server entirely, on the operator's word (Discord's prompt
-   * on a new server's pairing, or "Forget this server"): its client is dropped
+   * Remove a paired server entirely, on the operator's word (Discord's
+   * "Remove this server", in its panel's settings): its client is dropped
    * and disconnected; its auto-revert timers, connection status and grace
    * timer, frame record, held alarm pushes, alarm flag and any device check are
    * cleared; then it is removed from the store with its devices. Emits

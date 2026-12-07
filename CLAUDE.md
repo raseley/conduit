@@ -300,13 +300,12 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   roles when its `ping` says so (else the same line, silent), "back" is silent. A failed alarm line is dropped, not retried. The 💤 line waits
   for the next `ShardReady`/`ShardResume` after the wake (or `ASLEEP_LINE_WAIT_MS` with
   the gateway still connected), and late alarm push lines arriving meanwhile post after it.
-  Several servers: a new server's pairing, while another is held, posts one prompt in the
-  logging channel (`server-prompt.ts`, never repeated or kept, and none when the logging
-  channel is the control channel, whose orphan sweep would delete it) with a Remove button per other
-  server, and the Server message's ⚙ Settings offers **Forget this server**; both are
-  admin-only (with the Setup hub's Administrator bypass), confirm ephemerally, and on
-  `serverRemoved` that server's panels are deleted in the panel queue (others are not
-  reposted) and one line is written. Server names appear on the device-type headings and the
+  Several servers: a pairing never removes one. A server is removed only from its Server
+  message's ⚙ Settings → **Remove this server** (admin-only, with the Setup hub's
+  Administrator bypass, confirmed ephemerally); on `serverRemoved` its panels are deleted in
+  the panel queue (others are not reposted) and one line is written. A new server's
+  "paired" `#conduit-log` line, while others are held, names them (the first few) and points
+  there; a re-pair's or a first server's line is the plain one. Server names appear on the device-type headings and the
   per-device `#conduit-log` lines only while two or more servers are held; with one, nothing
   changes. Allowed to import `discord.js`; **never reaches past `bot-core`**.
 - **`apps/desktop`** — Electron shell (the shipped `.exe`). At runtime a **headless

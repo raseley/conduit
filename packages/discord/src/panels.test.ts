@@ -414,7 +414,7 @@ describe("layoutServer: server, alarms, storage and cameras", () => {
     for (const m of messages) {
       expect(container(m).accent_color).toBe(0xf23f43);
       for (const b of buttons(m)) {
-        // ⚙ Settings stays usable: an offline server may be one to forget.
+        // ⚙ Settings stays usable: an offline server may be one to remove.
         if (b.label === "Settings") expect(b.disabled).toBe(false);
         else expect(b.disabled).toBe(true);
       }
@@ -733,46 +733,41 @@ describe("a server's settings and its removal", () => {
     }
   });
 
-  it("the settings offer Forget this server, saying what stops", () => {
+  it("the settings offer Remove this server, saying what stops", () => {
     const panel = toPanelPayload(
       buildServerSettingsPanel({ serverHandle: "srv", name: "Old *Wipe*", alarms: 2 }),
     );
     const json = JSON.stringify(panel);
     expect(json).toContain("Old \\\\*Wipe\\\\*");
     expect(json).toContain("stops watching its 2 alarms and deletes its panels");
-    expect(json).toContain(buildCustomId({ domain: "server", action: "forget", server: "srv" }));
+    expect(json).toContain("Remove this server");
+    expect(json).toContain("Remove a server you've left");
+    expect(json).not.toContain("Forget");
+    expect(json).toContain(
+      buildCustomId({ domain: "server", action: "remove-ask", server: "srv" }),
+    );
     expect(json).toContain('"style":4');
   });
 
-  it("the confirmation names what goes, and carries the prompt's id when it came from one", () => {
-    const fromPrompt = JSON.stringify(
+  it("the confirmation names what goes", () => {
+    const two = JSON.stringify(
       toPanelPayload(
-        buildServerRemoveConfirmPanel({
-          serverHandle: "srv",
-          name: "Old",
-          alarms: 2,
-          promptId: "123456789012345678",
-        }),
+        buildServerRemoveConfirmPanel({ serverHandle: "srv", name: "Old", alarms: 2 }),
       ),
     );
-    expect(fromPrompt).toContain(
+    expect(two).toContain(
       "**Remove Old?** Its panels are deleted and its 2 alarms are no longer watched.",
     );
     for (const action of ["remove-confirm", "remove-cancel"]) {
-      expect(fromPrompt).toContain(
-        buildCustomId({ domain: "server", action, server: "srv", entity: "123456789012345678" }),
-      );
+      expect(two).toContain(`"${buildCustomId({ domain: "server", action, server: "srv" })}"`);
     }
 
-    const forget = JSON.stringify(
+    const none = JSON.stringify(
       toPanelPayload(
         buildServerRemoveConfirmPanel({ serverHandle: "srv", name: "Old", alarms: 0 }),
       ),
     );
-    expect(forget).toContain("**Remove Old?** Its panels are deleted. You can pair it again");
-    expect(forget).toContain(
-      `"${buildCustomId({ domain: "server", action: "remove-confirm", server: "srv" })}"`,
-    );
+    expect(none).toContain("**Remove Old?** Its panels are deleted. You can pair it again");
     const one = JSON.stringify(
       toPanelPayload(
         buildServerRemoveConfirmPanel({ serverHandle: "srv", name: "Old", alarms: 1 }),

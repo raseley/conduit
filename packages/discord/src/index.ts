@@ -35,7 +35,6 @@ export {
 export {
   buildCustomId,
   parseCustomId,
-  parseMessageId,
   CUSTOM_ID_PREFIX,
   CUSTOM_ID_MAX_LENGTH,
   type CustomIdDomain,
@@ -135,13 +134,3 @@ export {
   friendlyError,
   shortFailureReason,
 } from "./errors.js";
-
-export {
-  buildServerPrompt,
-  countDevices,
-  deviceCountsText,
-  withoutServerButton,
-  PROMPT_MAX_BUTTONS,
-  type DeviceCounts,
-  type PromptServer,
-} from "./server-prompt.js";

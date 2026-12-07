@@ -41,14 +41,14 @@ export const STALE_STATE_MESSAGE =
 
 /**
  * A click on a panel (or an open panel) of a server Conduit no longer holds:
- * it was removed with Forget this server or from the pairing prompt.
+ * it was removed with Remove this server, in its panel's ⚙ Settings.
  */
 export const SERVER_GONE_MESSAGE =
   "⚠️ That server is no longer in Conduit: it was removed. Pair it again in game to bring it back.";
 
 /**
  * A removal (or its Cancel) for a server that is already gone: removed from
- * another prompt, its panel, or before a restart.
+ * another open confirmation, or before a restart.
  */
 export const SERVER_ALREADY_REMOVED_MESSAGE =
   "⚠️ That server is no longer in Conduit: it was already removed.";
