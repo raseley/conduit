@@ -74,8 +74,8 @@ export class ConduitTray {
 
   /**
    * Recolor the icon and set the tooltip to the worst current state, named
-   * (`caption`, the snapshot's overall caption). `offerRetry` shows "Try again
-   * now" in the menu, while Google rejects the push registration.
+   * (`caption`, the snapshot's overall caption). `offerRetry` shows "Retry push
+   * notifications now" in the menu, while Google rejects the push registration.
    */
   setStatus(level: TrayLevel, caption: string, offerRetry = false): void {
     this.level = level;

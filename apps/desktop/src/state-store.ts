@@ -2,7 +2,7 @@
  * {@link PersistentStateStore} — the desktop app's on-disk {@link StateStore}.
  *
  * Implements bot-core's {@link StateStore} contract backed by files under the
- * app data directory (`%APPDATA%/Conduit` at runtime; an injected base dir in
+ * app data directory (`%APPDATA%\@conduit\desktop` at runtime; an injected base dir in
  * tests). State is held in memory and mirrored to disk on every mutation, so the
  * synchronous reads bot-core expects (`getConfig`, `listServers`, …) are served
  * from memory while writes durably persist.

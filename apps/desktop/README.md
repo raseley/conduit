@@ -51,8 +51,9 @@ modules** that unit-test without an Electron binary.
 ### State persistence
 
 The on-disk store uses **plain JSON files** under the app data directory
-(`%APPDATA%/Conduit` at runtime). For a single-operator app the data is tiny and
-has no relational queries or concurrent writers, so SQLite buys nothing and would
+(`%APPDATA%\@conduit\desktop` at runtime: Electron names the folder after the
+package `name`, since the product name `Conduit` is set only for electron-builder).
+For a single-operator app the data is tiny and has no relational queries or concurrent writers, so SQLite buys nothing and would
 cost a fragile native dependency.
 
 ## Commands

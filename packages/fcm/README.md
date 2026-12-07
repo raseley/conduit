@@ -112,6 +112,16 @@ give the detail and the reasons for each value.
   status.
 - **Expo, best effort.** The Expo token exchange uses Expo's public endpoint as
   the Rust+ app does, with no contract behind it.
+- **Held pushes.** Google keeps a Rust+ push for a device that is away for at
+  most an hour, and only the newest one: every Rust+ push has the same collapse
+  key, so each new push replaces the one waiting. A pairing request made while
+  the listener is away can be lost for good (the operator pairs again in game),
+  and a late push (`sentAt` well before `receivedAt`) is at most about an hour
+  old.
+
+What Google, Facepunch and the game server were seen to do in practice (how long
+a push waits, how a bad credential is refused, which devices receive a push) is
+recorded, with dates, in [docs/protocol-notes.md](../../docs/protocol-notes.md).
 
 ## Public API
 
