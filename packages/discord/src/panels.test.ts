@@ -8,6 +8,8 @@ import {
   MESSAGE_MAX_TEXT,
   NEW_GROUP_OPTION,
   buildAlarmSettingsPanel,
+  buildServerRemoveConfirmPanel,
+  buildServerSettingsPanel,
   buildMonitorContentsPanel,
   buildSwitchGroupPanel,
   layoutServer,
@@ -246,7 +248,10 @@ describe("layoutServer: messages and order", () => {
     const messages = layoutServer(baseState());
     expect(messages.map((m) => m.kind)).toEqual(["server"]);
     expect(texts(messages[0])[0]).toBe("### Rusty Fat Cat\n🟢 Online · 1/10 players · queue 0");
-    expect(buttons(messages[0]).map((b) => [b.label, b.disabled])).toEqual([["Refresh", false]]);
+    expect(buttons(messages[0]).map((b) => [b.label, b.disabled])).toEqual([
+      ["Refresh", false],
+      ["Settings", false],
+    ]);
   });
 
   it("posts Server, Switches, Alarms, Storage, Cameras, each only when it has a device", () => {
@@ -408,7 +413,11 @@ describe("layoutServer: server, alarms, storage and cameras", () => {
     ]);
     for (const m of messages) {
       expect(container(m).accent_color).toBe(0xf23f43);
-      for (const b of buttons(m)) expect(b.disabled).toBe(true);
+      for (const b of buttons(m)) {
+        // ⚙ Settings stays usable: an offline server may be one to forget.
+        if (b.label === "Settings") expect(b.disabled).toBe(false);
+        else expect(b.disabled).toBe(true);
+      }
     }
   });
 
@@ -641,6 +650,137 @@ describe("layoutServer: budget (≤ 40 components, ≤ 4,000 characters)", () =>
 });
 
 // ── push notifications ───────────────────────────────────────────────────────
+
+describe("layoutServer: server names on the headings, only when several servers are held", () => {
+  const everyType = {
+    switches: [switchRow(1)],
+    alarms: [alarmRow(1)],
+    monitors: [monitorRow(1)],
+    cameras: [cameraRow(1)],
+  };
+  const headings = (messages: PanelMessage[]): string[] => messages.map((m) => texts(m)[0]!);
+
+  it("with one server, every heading reads as it always has", () => {
+    expect(headings(layoutServer(baseState(everyType)))).toEqual([
+      "### Rusty Fat Cat\n🟢 Online · 1/10 players · queue 0",
+      "### 🔌 Switches",
+      "### 🔔 Alarms",
+      "### 📦 Storage",
+      "### 📷 Cameras",
+    ]);
+  });
+
+  it("with two or more, each device-type heading names its server, after the page", () => {
+    expect(headings(layoutServer(baseState({ ...everyType, nameHeadings: true })))).toEqual([
+      // The Server message names it already.
+      "### Rusty Fat Cat\n🟢 Online · 1/10 players · queue 0",
+      "### 🔌 Switches · Rusty Fat Cat",
+      "### 🔔 Alarms · Rusty Fat Cat",
+      "### 📦 Storage · Rusty Fat Cat",
+      "### 📷 Cameras · Rusty Fat Cat",
+    ]);
+    const paged = layoutServer(
+      baseState({ nameHeadings: true, switches: range(12).map((i) => switchRow(i)) }),
+    );
+    expect(paged.filter((m) => m.kind === "switches").map((m) => texts(m)[0])).toEqual([
+      "### 🔌 Switches 1/2 · Rusty Fat Cat",
+      "### 🔌 Switches 2/2 · Rusty Fat Cat",
+    ]);
+  });
+
+  it("escapes and trims the name, and the heaviest pages still fit", () => {
+    const info: EntityInfo = {
+      entityId: 1,
+      type: "storageMonitor",
+      capacity: 48,
+      items: HEAVY_ITEMS,
+      protectionExpiry: 1_700_000_000,
+    };
+    const messages = layoutServer(
+      baseState({
+        nameHeadings: true,
+        name: LONG_NAME.repeat(4),
+        switches: range(30).map((i) => switchRow(i, { label: `${LONG_NAME} ${i}` })),
+        alarms: range(60).map((i) =>
+          alarmRow(i, { label: `${LONG_NAME} ${i}`, firing: true, paging: true }),
+        ),
+        monitors: range(30).map((i) =>
+          monitorRow(i, { label: `${LONG_NAME} ${i}`, info, watch: true }),
+        ),
+        cameras: range(30).map((i) => cameraRow(i, { label: `${LONG_NAME} ${i}` })),
+      }),
+      { bannerUrl: "https://example.com/banner.png" },
+    );
+    const switches = texts(messages.find((m) => m.kind === "switches")!)[0]!;
+    expect(switches.startsWith("### 🔌 Switches 1/3 · \\*\\*Very\\* \\_long\\_ name")).toBe(true);
+    expect(switches).toMatch(/…$/);
+    expect(switches.length).toBeLessThan(140);
+    expectWithinBudget(messages);
+  });
+});
+
+describe("a server's settings and its removal", () => {
+  it("the Server message has a grey ⚙ Settings button, enabled whatever the connection", () => {
+    for (const status of ["connected", "reconnecting", "offline"] as const) {
+      const [server] = layoutServer(baseState({ status }));
+      const settings = buttons(server).find((b) => b.label === "Settings")!;
+      expect(settings.custom_id).toBe(
+        buildCustomId({ domain: "server", action: "settings", server: "srv" }),
+      );
+      expect(settings.disabled).toBe(false);
+      expect((settings as { style?: number }).style).toBe(2);
+      expectWithinBudget([server]);
+    }
+  });
+
+  it("the settings offer Forget this server, saying what stops", () => {
+    const panel = toPanelPayload(
+      buildServerSettingsPanel({ serverHandle: "srv", name: "Old *Wipe*", alarms: 2 }),
+    );
+    const json = JSON.stringify(panel);
+    expect(json).toContain("Old \\\\*Wipe\\\\*");
+    expect(json).toContain("stops watching its 2 alarms and deletes its panels");
+    expect(json).toContain(buildCustomId({ domain: "server", action: "forget", server: "srv" }));
+    expect(json).toContain('"style":4');
+  });
+
+  it("the confirmation names what goes, and carries the prompt's id when it came from one", () => {
+    const fromPrompt = JSON.stringify(
+      toPanelPayload(
+        buildServerRemoveConfirmPanel({
+          serverHandle: "srv",
+          name: "Old",
+          alarms: 2,
+          promptId: "123456789012345678",
+        }),
+      ),
+    );
+    expect(fromPrompt).toContain(
+      "**Remove Old?** Its panels are deleted and its 2 alarms are no longer watched.",
+    );
+    for (const action of ["remove-confirm", "remove-cancel"]) {
+      expect(fromPrompt).toContain(
+        buildCustomId({ domain: "server", action, server: "srv", entity: "123456789012345678" }),
+      );
+    }
+
+    const forget = JSON.stringify(
+      toPanelPayload(
+        buildServerRemoveConfirmPanel({ serverHandle: "srv", name: "Old", alarms: 0 }),
+      ),
+    );
+    expect(forget).toContain("**Remove Old?** Its panels are deleted. You can pair it again");
+    expect(forget).toContain(
+      `"${buildCustomId({ domain: "server", action: "remove-confirm", server: "srv" })}"`,
+    );
+    const one = JSON.stringify(
+      toPanelPayload(
+        buildServerRemoveConfirmPanel({ serverHandle: "srv", name: "Old", alarms: 1 }),
+      ),
+    );
+    expect(one).toContain("and its alarm is no longer watched");
+  });
+});
 
 describe("the Server message's push line", () => {
   const SINCE = 1_700_000_000_000;

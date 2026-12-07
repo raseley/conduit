@@ -40,6 +40,20 @@ export const STALE_STATE_MESSAGE =
   "⚠️ Conduit can't act on that right now — the server isn't connected yet, or this device is no longer set up. Give it a moment and try again; if it keeps happening, re-pair the device.";
 
 /**
+ * A click on a panel (or an open panel) of a server Conduit no longer holds:
+ * it was removed with Forget this server or from the pairing prompt.
+ */
+export const SERVER_GONE_MESSAGE =
+  "⚠️ That server is no longer in Conduit: it was removed. Pair it again in game to bring it back.";
+
+/**
+ * A removal (or its Cancel) for a server that is already gone: removed from
+ * another prompt, its panel, or before a restart.
+ */
+export const SERVER_ALREADY_REMOVED_MESSAGE =
+  "⚠️ That server is no longer in Conduit: it was already removed.";
+
+/**
  * The server will not show a camera while the paired player is connected to it
  * in-game (it answers `player_online`).
  */

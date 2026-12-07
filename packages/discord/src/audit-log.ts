@@ -32,6 +32,22 @@ function actor(userId?: string, userName?: string): string {
   return "someone";
 }
 
+/**
+ * The server a line is about, leading it ("_Rusty_ · "), for a line about one
+ * server's device or event that does not otherwise name it. Given only while
+ * Conduit holds two or more servers: with one, lines read as they always have.
+ * `@everyone`/`@here` in the name are broken, since some of these lines are
+ * sent with `@here` allowed (a firing alarm's).
+ */
+export interface AuditServer {
+  serverName?: string;
+}
+
+/** "_Rusty_ · " for a named server, else nothing. */
+function serverTag(serverName: string | undefined): string {
+  return serverName !== undefined ? `${italicName(noMassMention(serverName))} · ` : "";
+}
+
 /** Common identity fields carried by every interaction-sourced line. */
 export interface AuditActor {
   time: Date;
@@ -50,8 +66,10 @@ export function auditDenied(args: AuditActor & { domain: string; action: string 
 }
 
 /** A switch toggle initiated from Discord. */
-export function auditSwitchToggle(args: AuditActor & { label: string; on: boolean }): string {
-  return `${formatTimestamp(args.time)} 🔘 ${actor(args.userId, args.userName)} toggled "${args.label}" → ${args.on ? "ON" : "OFF"}`;
+export function auditSwitchToggle(
+  args: AuditActor & AuditServer & { label: string; on: boolean },
+): string {
+  return `${formatTimestamp(args.time)} 🔘 ${serverTag(args.serverName)}${actor(args.userId, args.userName)} toggled "${args.label}" → ${args.on ? "ON" : "OFF"}`;
 }
 
 /**
@@ -59,9 +77,9 @@ export function auditSwitchToggle(args: AuditActor & { label: string; on: boolea
  * one per member.
  */
 export function auditGroupToggle(
-  args: AuditActor & { label: string; members: number; on: boolean },
+  args: AuditActor & AuditServer & { label: string; members: number; on: boolean },
 ): string {
-  return `${formatTimestamp(args.time)} 🔘 ${actor(args.userId, args.userName)} toggled group "${args.label}" (${args.members}) → ${args.on ? "ON" : "OFF"}`;
+  return `${formatTimestamp(args.time)} 🔘 ${serverTag(args.serverName)}${actor(args.userId, args.userName)} toggled group "${args.label}" (${args.members}) → ${args.on ? "ON" : "OFF"}`;
 }
 
 /** A slash command invocation. */
@@ -119,28 +137,35 @@ export function roleMentionPrefix(roleIds: readonly string[]): string {
 }
 
 /** The operator's player died (in-game). */
-export function auditDeath(args: { time: Date; name: string; message?: string }): string {
+export function auditDeath(
+  args: AuditServer & { time: Date; name: string; message?: string },
+): string {
   const suffix = args.message ? `: ${args.message}` : "";
-  return `${formatTimestamp(args.time)} 💀 ${args.name} died${suffix}`;
+  return `${formatTimestamp(args.time)} 💀 ${serverTag(args.serverName)}${args.name} died${suffix}`;
 }
 
 /** A relayed in-game team-chat message. */
-export function auditTeamChat(args: { time: Date; name: string; message: string }): string {
-  return `${formatTimestamp(args.time)} 💬 [TEAM] ${args.name}: ${args.message}`;
+export function auditTeamChat(
+  args: AuditServer & { time: Date; name: string; message: string },
+): string {
+  return `${formatTimestamp(args.time)} 💬 ${serverTag(args.serverName)}[TEAM] ${args.name}: ${args.message}`;
 }
 
 /** A device-state broadcast (switch flip / storage change), in-game or via Discord. */
-export function auditEntityChange(args: {
-  time: Date;
-  label: string;
-  entityType: string;
-  value?: boolean;
-}): string {
+export function auditEntityChange(
+  args: AuditServer & {
+    time: Date;
+    label: string;
+    entityType: string;
+    value?: boolean;
+  },
+): string {
   const ts = formatTimestamp(args.time);
+  const where = serverTag(args.serverName);
   if (args.entityType === "switch" || args.entityType === "alarm") {
-    return `${ts} 🔀 "${args.label}" → ${args.value ? "ON" : "OFF"}`;
+    return `${ts} 🔀 ${where}"${args.label}" → ${args.value ? "ON" : "OFF"}`;
   }
-  return `${ts} 📦 "${args.label}" contents changed`;
+  return `${ts} 📦 ${where}"${args.label}" contents changed`;
 }
 
 /** A server's connection health changed. */
@@ -468,8 +493,61 @@ export function auditServerPaired(args: { time: Date; name: string }): string {
 }
 
 /** A device was paired. */
-export function auditEntityPaired(args: { time: Date; label: string; entityType: string }): string {
-  return `${formatTimestamp(args.time)} ➕ Device paired: ${args.label} (${args.entityType})`;
+export function auditEntityPaired(
+  args: AuditServer & { time: Date; label: string; entityType: string },
+): string {
+  return `${formatTimestamp(args.time)} ➕ ${serverTag(args.serverName)}Device paired: ${args.label} (${args.entityType})`;
+}
+
+/**
+ * A server was removed (Forget this server, or the pairing prompt's Remove):
+ * by whom, and that its panels are gone and its alarms no longer watched.
+ */
+export function auditServerRemoved(
+  args: Partial<Omit<AuditActor, "time">> & { time: Date; name: string; alarms: number },
+): string {
+  const by = args.userId || args.userName ? ` by ${actor(args.userId, args.userName)}` : "";
+  const alarms =
+    args.alarms === 0
+      ? ""
+      : args.alarms === 1
+        ? " and its alarm is no longer watched"
+        : ` and its ${args.alarms} alarms are no longer watched`;
+  return `${formatTimestamp(args.time)} 🗑️ **${escapeMarkdown(args.name)}** removed${by}: its panels are gone${alarms}.`;
+}
+
+/** A device's kind as the devices-cleared line names it. */
+function deviceKind(entityType: string): string {
+  return entityType === "storageMonitor" ? "storage monitor" : entityType;
+}
+
+/**
+ * A device check removed devices the server says no longer exist (bot-core's
+ * `devicesCleared`): after the server was re-paired, or at the first connect
+ * after its map was wiped. Names each device and its kind, labels escaped.
+ */
+export function auditDevicesCleared(args: {
+  time: Date;
+  serverName: string;
+  cause: "repaired" | "wiped";
+  devices: readonly { entityId: number; entityType: string; label?: string }[];
+}): string {
+  const names = args.devices.map((d) => {
+    const label = d.label ?? `${deviceKind(d.entityType)} ${d.entityId}`;
+    return `${escapeMarkdown(label)} (${deviceKind(d.entityType)})`;
+  });
+  const what = args.cause === "wiped" ? "was wiped" : "was re-paired";
+  const one = names.length === 1;
+  return (
+    `${formatTimestamp(args.time)} 🧹 **${escapeMarkdown(args.serverName)}** ${what}: ` +
+    `${andList(names)} no longer ${one ? "exists" : "exist"} there and ${one ? "was" : "were"} removed.`
+  );
+}
+
+/** "A", "A and B", "A, B and C". */
+function andList(items: readonly string[]): string {
+  if (items.length <= 1) return items.join("");
+  return `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
 }
 
 /**
@@ -513,6 +591,6 @@ export function auditFailure(args: AuditActor & { summary: string; reason: strin
 }
 
 /** A switch change the server never confirmed (the state lock timed out). */
-export function auditUnconfirmed(args: { time: Date; label: string }): string {
-  return `${formatTimestamp(args.time)} ⚠️ "${args.label}": the server didn't confirm the change`;
+export function auditUnconfirmed(args: AuditServer & { time: Date; label: string }): string {
+  return `${formatTimestamp(args.time)} ⚠️ ${serverTag(args.serverName)}"${args.label}": the server didn't confirm the change`;
 }

@@ -251,6 +251,15 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   `{ id, name, entityIds }`, a switch in at most one) are kept here with typed operations
   (`createSwitchGroup`, `renameSwitchGroup`, `setSwitchGroupMembers`, `deleteSwitchGroup`);
   removing a device takes it out of its group, and an emptied group is deleted.
+  It holds **several servers**, and a pairing never removes one: `removeServer` (the
+  operator's word, from Discord) drops its client, timers and devices and emits
+  `serverRemoved` with a snapshot; `serverPaired` says whether the server was already held
+  (`{ repaired }`). Devices the server says no longer exist are removed by the **device
+  check**, at two moments only: after a re-pair (`deviceCheckPending`), or at a connect that
+  sees the server's wipe date (`wipeTime`) changed. It runs after each re-subscription pass,
+  never removes on a plain reconnect (a device lost in a raid also answers not found), skips
+  cameras, stores a new wipe date only once a check completed, and ends in one
+  `devicesCleared` (each `entityRemoved` carries the `cause`).
 - **`packages/discord`** — Tier 1, the primary user surface. The complete discord.js
   interaction model: the persistent **Conduit Panel**, buttons, native channel/role selects,
   modals, two bootstrap slash commands, per-click role-based permission checks, and the
@@ -291,8 +300,14 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   roles when its `ping` says so (else the same line, silent), "back" is silent. A failed alarm line is dropped, not retried. The 💤 line waits
   for the next `ShardReady`/`ShardResume` after the wake (or `ASLEEP_LINE_WAIT_MS` with
   the gateway still connected), and late alarm push lines arriving meanwhile post after it.
-  Allowed
-  to import `discord.js`; **never reaches past `bot-core`**.
+  Several servers: a new server's pairing, while another is held, posts one prompt in the
+  logging channel (`server-prompt.ts`, never repeated or kept) with a Remove button per other
+  server, and the Server message's ⚙ Settings offers **Forget this server**; both are
+  admin-only (with the Setup hub's Administrator bypass), confirm ephemerally, and on
+  `serverRemoved` that server's panels are deleted in the panel queue (others are not
+  reposted) and one line is written. Server names appear on the device-type headings and the
+  per-device `#conduit-log` lines only while two or more servers are held; with one, nothing
+  changes. Allowed to import `discord.js`; **never reaches past `bot-core`**.
 - **`apps/desktop`** — Electron shell (the shipped `.exe`). At runtime a **headless
   coordinator** in the tray; the only visible surfaces are the one-time bootstrap wizard,
   the read-only tray status window, and the Steam login `BrowserWindow`.

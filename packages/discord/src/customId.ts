@@ -30,6 +30,12 @@ export type CustomIdDomain =
   | "alarm"
   | "monitor"
   | "camera"
+  /**
+   * A paired server as a whole: its Refresh and Settings on the Server
+   * message, and removing it (Forget, or the prompt a new server's pairing
+   * posts). The entity segment of the removal confirmation carries the
+   * prompt's message id when it came from the prompt (see {@link parseMessageId}).
+   */
   | "server"
   | "setup"
   | "pairing";
@@ -100,4 +106,14 @@ export function parseCustomId(customId: string): ParsedCustomId | undefined {
     server: server || undefined,
     entity: entity || undefined,
   };
+}
+
+/**
+ * A Discord message id (a snowflake: 17 to 20 digits) carried in a custom ID's
+ * entity segment, or `undefined` for anything else. A server removal confirmed
+ * from the pairing prompt carries the prompt's id this way, so the prompt can
+ * be edited afterwards even after a restart (nothing about it is kept).
+ */
+export function parseMessageId(segment: string | undefined): string | undefined {
+  return segment !== undefined && /^[0-9]{17,20}$/.test(segment) ? segment : undefined;
 }

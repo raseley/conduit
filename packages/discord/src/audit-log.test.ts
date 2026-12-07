@@ -23,6 +23,7 @@ import {
   formatOutage,
   auditPushBack,
   auditPushOffline,
+  auditServerRemoved,
 } from "./audit-log.js";
 
 // A fixed local-time instant so timestamp assertions are deterministic.
@@ -317,6 +318,28 @@ describe("alarm push and alarm watch formatting", () => {
     );
     expect(auditPushBack(base)).toBe(
       "[14:03:05] 🟢 Push notifications back after 29 min. Pairings, death notices and Rust+ alarm notifications sent meanwhile may arrive late.",
+    );
+  });
+});
+
+describe("server names on lines, while several servers are held", () => {
+  it("leads with the server, escaped, its mass mentions broken", () => {
+    const line = auditEntityChange({
+      time: t,
+      label: "Door",
+      entityType: "alarm",
+      value: true,
+      serverName: "@everyone *Rust*",
+    });
+    expect(line).toBe('[14:03:05] 🔀 _@​everyone \\*Rust\\*_ · "Door" → ON');
+  });
+
+  it("names who removed a server, when anyone did, and what stops", () => {
+    expect(auditServerRemoved({ time: t, name: "Old", userId: "U1", alarms: 1 })).toBe(
+      "[14:03:05] 🗑️ **Old** removed by <@U1>: its panels are gone and its alarm is no longer watched.",
+    );
+    expect(auditServerRemoved({ time: t, name: "Old", alarms: 0 })).toBe(
+      "[14:03:05] 🗑️ **Old** removed: its panels are gone.",
     );
   });
 });

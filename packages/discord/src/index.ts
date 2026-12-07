@@ -35,6 +35,7 @@ export {
 export {
   buildCustomId,
   parseCustomId,
+  parseMessageId,
   CUSTOM_ID_PREFIX,
   CUSTOM_ID_MAX_LENGTH,
   type CustomIdDomain,
@@ -89,6 +90,8 @@ export {
   buildSetupPanel,
   buildSwitchGroupPanel,
   buildSwitchGroupPickerPanel,
+  buildServerSettingsPanel,
+  buildServerRemoveConfirmPanel,
   layoutServer,
   pushPanelLine,
   pushStatusText,
@@ -124,9 +127,21 @@ export {
   NO_CONTROL_CHANNEL_MESSAGE,
   ENTITY_NOT_FOUND_MESSAGE,
   STALE_STATE_MESSAGE,
+  SERVER_GONE_MESSAGE,
+  SERVER_ALREADY_REMOVED_MESSAGE,
   CAMERA_PLAYER_ONLINE_MESSAGE,
   CAMERA_NOT_FOUND_MESSAGE,
   CAMERA_NO_FRAMES_MESSAGE,
   friendlyError,
   shortFailureReason,
 } from "./errors.js";
+
+export {
+  buildServerPrompt,
+  countDevices,
+  deviceCountsText,
+  withoutServerButton,
+  PROMPT_MAX_BUTTONS,
+  type DeviceCounts,
+  type PromptServer,
+} from "./server-prompt.js";

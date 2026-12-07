@@ -52,6 +52,8 @@ import {
   ENTITY_NOT_FOUND_MESSAGE,
   GENERIC_FAILURE_MESSAGE,
   NO_ROLE_MESSAGE,
+  SERVER_ALREADY_REMOVED_MESSAGE,
+  SERVER_GONE_MESSAGE,
   STALE_STATE_MESSAGE,
   friendlyError,
 } from "./errors.js";
@@ -337,6 +339,16 @@ class FakeCore extends EventEmitter {
     );
   removeEntity = (serverId: string, entityId: number) =>
     this.invoke("removeEntity", [serverId, entityId], undefined);
+  /** As bot-core does: drop the server and its devices, then emit `serverRemoved`. */
+  removeServer = async (serverId: string): Promise<void> => {
+    await this.invoke("removeServer", [serverId], undefined);
+    const server = this.server(serverId);
+    if (!server) return;
+    const entities = this.listEntities(serverId);
+    this.state.servers = this.state.servers.filter((s) => s.id !== serverId);
+    this.state.entities = this.state.entities.filter((e) => e.serverId !== serverId);
+    this.emit("serverRemoved", { server, entities });
+  };
   setControlChannel = (channelId: string) =>
     this.invoke("setControlChannel", [channelId], undefined);
   setLoggingChannel = (channelId: string) =>
@@ -808,6 +820,8 @@ function makeClick(
     values?: string[];
     kind?: ClickKind;
     failReplyWith?: unknown;
+    /** The message the clicked component sits on. */
+    messageId?: string;
   } = {},
 ) {
   const acks: Ack[] = [];
@@ -820,6 +834,7 @@ function makeClick(
     userName: "rich",
     isAdministrator: opts.admin ?? false,
     values: opts.values,
+    messageId: opts.messageId,
     isButton: () => kind === "button",
     isChannelSelectMenu: () => kind === "channelSelect",
     isRoleSelectMenu: () => kind === "roleSelect",
@@ -4343,11 +4358,19 @@ describe("adapter: reconnecting before offline", () => {
   }
 
   /** Whether a message has buttons, and every one of them is disabled. */
+  /**
+   * Whether every action button is disabled. The Server message's ⚙ Settings
+   * is left out: it stays enabled whatever the connection, since a server
+   * that is gone for good is exactly the one to forget.
+   */
   function allButtonsDisabled(json: string | undefined): boolean {
     const buttons: { disabled?: boolean }[] = [];
     const visit = (node: unknown): void => {
       if (!node || typeof node !== "object") return;
-      if ((node as { type?: unknown }).type === 2) buttons.push(node as { disabled?: boolean });
+      const n = node as { type?: unknown; custom_id?: unknown };
+      if (n.type === 2 && !String(n.custom_id).startsWith("conduit:v1:server:settings")) {
+        buttons.push(node as { disabled?: boolean });
+      }
       for (const value of Object.values(node)) visit(value);
     };
     visit(JSON.parse(json ?? "null"));
@@ -5576,7 +5599,9 @@ describe("adapter: lifecycle", () => {
     "teamChat",
     "entityPaired",
     "entityRemoved",
+    "devicesCleared",
     "serverPaired",
+    "serverRemoved",
   ];
 
   it("start() subscribes to each bot-core event exactly once", async () => {
@@ -6539,5 +6564,510 @@ describe("adapter: switch groups", () => {
     await flush();
     expect(h.switchesMessage()).not.toContain("Turrets");
     expect(h.switchesMessage()).toContain("Turret C** · ");
+  });
+});
+
+// ── several servers ──────────────────────────────────────────────────────────
+
+describe("adapter: several servers", () => {
+  const OTHER_ID = "srv-2";
+  const OTHER_IDS = { server: "server-2", switches: ["sw-2"], alarms: ["al-2"] };
+  const OTHER_MESSAGES = ["server-2", "sw-2", "al-2"];
+  /** The pairing prompt's message id, as Discord gives one. */
+  const PROMPT_ID = "123456789012345678";
+  const GONE_NOTICE = SERVER_ALREADY_REMOVED_MESSAGE;
+
+  /** The posted server, and a second one ("Old Wipe": a switch and two alarms) posted below it. */
+  function twoServerState(): CoreState {
+    const base = postedState({ config: makeConfig({ loggingChannelId: "log-chan" }) });
+    return {
+      ...base,
+      servers: [
+        ...base.servers,
+        makeServer(OTHER_ID, { name: "Old Wipe", panelMessageIds: structuredClone(OTHER_IDS) }),
+      ],
+      entities: [
+        ...base.entities,
+        makeEntity(21, "switch", { serverId: OTHER_ID, label: "Gate" }),
+        makeEntity(22, "alarm", { serverId: OTHER_ID, label: "Core" }),
+        makeEntity(23, "alarm", { serverId: OTHER_ID, label: "TC" }),
+      ],
+      connected: [SERVER_ID, OTHER_ID],
+    };
+  }
+
+  async function twoServers() {
+    const h = makeHarness(twoServerState(), {
+      existingMessages: [...POSTED_MESSAGES, ...OTHER_MESSAGES],
+    });
+    await h.start();
+    return h;
+  }
+
+  /** The one posted server ("Server srv-1"), with a logging channel. */
+  async function oneServer(config: Partial<AppConfig> = { loggingChannelId: "log-chan" }) {
+    const h = makeHarness(postedState({ config: makeConfig(config) }), {
+      existingMessages: POSTED_MESSAGES,
+    });
+    await h.start();
+    return h;
+  }
+
+  type Harness = Awaited<ReturnType<typeof oneServer>>;
+
+  /** Pair a server Conduit did not hold, beside those it does, as bot-core does. */
+  function pairNew(h: Harness, id = "srv-new", name = "Fresh"): PairedServer {
+    const server = makeServer(id, { name });
+    h.state.servers.push(server);
+    h.core.emit("serverPaired", server, { repaired: false });
+    return server;
+  }
+
+  /** The prompts posted so far: content, buttons, and the rest of the send. */
+  function prompts(h: Harness) {
+    return h.chan.sent
+      .map((m) => m.payload as Record<string, unknown> & { content?: string })
+      .filter((p) => typeof p.content === "string" && p.content.includes("🔗 Paired with"));
+  }
+
+  /** The buttons of a message payload, in order. */
+  function buttonsOf(payload: unknown): { custom_id?: string; label?: string }[] {
+    const out: { custom_id?: string; label?: string }[] = [];
+    const visit = (node: unknown): void => {
+      if (!node || typeof node !== "object") return;
+      if ((node as { type?: unknown }).type === 2) out.push(node as { custom_id?: string });
+      for (const value of Object.values(node)) visit(value);
+    };
+    visit(typeof payload === "string" ? JSON.parse(payload) : payload);
+    return out;
+  }
+
+  /** A server custom ID; `entity` is a raw segment (the prompt's message id). */
+  function serverId(h: Harness, action: string, server: string, entity?: string): string {
+    return buildCustomId({
+      domain: "server",
+      action,
+      server: h.adapter.handleRegistry.register(server),
+      entity,
+    });
+  }
+
+  /** Put the latest prompt in the channel under a Discord-shaped message id. */
+  function promptAsPosted(h: Harness): void {
+    const prompt = prompts(h).at(-1)!;
+    h.chan.addMessage(PROMPT_ID, {
+      authorId: BOT_USER_ID,
+      components: prompt.components as unknown[],
+    });
+  }
+
+  describe("the prompt on a new server's pairing", () => {
+    it("posts one prompt naming the other server and its devices, with a Remove button", async () => {
+      const h = await oneServer();
+
+      pairNew(h);
+      await h.settle();
+
+      const [prompt, ...more] = prompts(h);
+      expect(more).toEqual([]);
+      expect(prompt!.content).toBe(
+        "[14:03:05] 🔗 Paired with **Fresh**. Conduit is still watching **Server srv-1** " +
+          "(1 alarm, 1 switch, 1 storage monitor, 1 camera). Remove a server you've left?",
+      );
+      expect(buttonsOf(prompt).map((b) => [b.label, b.custom_id])).toEqual([
+        ["Remove Server srv-1", serverId(h, "remove", SERVER_ID)],
+      ]);
+      // Silent, and no name in it can ping.
+      expect(prompt!.allowedMentions).toEqual({ parse: [] });
+      expect(prompt!.flags).toBe(MessageFlags.SuppressNotifications);
+      expect(h.log.messages("info")).toContain("server prompt posted");
+    });
+
+    it("posts none for a re-pair, for the only server, or without a logging channel", async () => {
+      const repair = await oneServer();
+      repair.core.emit("serverPaired", repair.state.servers[0], { repaired: true });
+      await repair.settle();
+      expect(prompts(repair)).toEqual([]);
+
+      const first = makeHarness(makeState({ config: makeConfig({ loggingChannelId: "log" }) }));
+      await first.start();
+      pairNew(first);
+      await first.settle();
+      expect(prompts(first)).toEqual([]);
+
+      const noLog = await oneServer({});
+      pairNew(noLog);
+      await noLog.settle();
+      expect(prompts(noLog)).toEqual([]);
+      expect(noLog.chan.lines()).toEqual([]);
+    });
+
+    it("with more than five other servers, five get a button and the text points to Forget", async () => {
+      const h = await oneServer();
+      for (let i = 2; i <= 6; i++) h.state.servers.push(makeServer(`srv-${i}`));
+
+      pairNew(h);
+      await h.settle();
+
+      const [prompt] = prompts(h);
+      expect(buttonsOf(prompt)).toHaveLength(5);
+      expect(prompt!.content).toContain("and 1 more server.");
+      expect(prompt!.content).toContain("use **Forget this server** in its ⚙ Settings");
+    });
+
+    it("Remove needs an admin; an admin gets an ephemeral confirmation naming what goes", async () => {
+      const h = await twoServers();
+
+      const user = makeClick(serverId(h, "remove", OTHER_ID), { roles: ["USER"] });
+      await h.adapter.dispatch(user.interaction);
+      expect(user.texts()).toEqual([DENIAL_MESSAGE]);
+
+      for (const opts of [{ roles: ["ADMIN"] }, { admin: true }]) {
+        const click = makeClick(serverId(h, "remove", OTHER_ID), {
+          ...opts,
+          messageId: PROMPT_ID,
+        });
+        await h.adapter.dispatch(click.interaction);
+        expect(click.order()).toEqual(["replyEphemeralPanel"]);
+        const panel = JSON.stringify(click.payloads("replyEphemeralPanel")[0]);
+        expect(panel).toContain(
+          "**Remove Old Wipe?** Its panels are deleted and its 2 alarms are no longer watched.",
+        );
+        // The confirmation carries the prompt's id, to drop its button afterwards.
+        expect(panel).toContain(serverId(h, "remove-confirm", OTHER_ID, PROMPT_ID));
+      }
+      expect(h.core.callsTo("removeServer")).toEqual([]);
+    });
+
+    it("confirming removes the server, says so, and drops its button from the prompt", async () => {
+      const h = await twoServers();
+      pairNew(h, "srv-3", "Fresh");
+      await h.settle();
+      promptAsPosted(h);
+      expect(buttonsOf(prompts(h)[0]).map((b) => b.label)).toEqual([
+        "Remove Server srv-1",
+        "Remove Old Wipe",
+      ]);
+      h.chan.reset();
+
+      const click = makeClick(serverId(h, "remove-confirm", OTHER_ID, PROMPT_ID), {
+        roles: ["ADMIN"],
+      });
+      await h.adapter.dispatch(click.interaction);
+      await h.settle();
+
+      expect(click.order()).toEqual(["deferUpdate", "editReply"]);
+      expect(JSON.stringify(click.payloads("editReply")[0])).toContain("Removed **Old Wipe**");
+      expect(h.core.callsTo("removeServer")).toEqual([[OTHER_ID]]);
+      const [promptEdit] = h.chan.editsTo(PROMPT_ID);
+      expect(buttonsOf(promptEdit).map((b) => b.label)).toEqual(["Remove Server srv-1"]);
+      expect(h.chan.lines()).toContain(
+        "[14:03:05] 🗑️ **Old Wipe** removed by <@U1>: its panels are gone and its 2 alarms are no longer watched.",
+      );
+    });
+
+    it("a Remove for a server already gone says so and drops its button", async () => {
+      const h = await twoServers();
+      const goneHandle = h.adapter.handleRegistry.register("srv-gone");
+      const removeGone = buildCustomId({ domain: "server", action: "remove", server: goneHandle });
+      // After a restart a removed server's handle is not even registered.
+      const removeUnknown = buildCustomId({ domain: "server", action: "remove", server: "zzzz" });
+      h.chan.addMessage(PROMPT_ID, {
+        authorId: BOT_USER_ID,
+        components: [
+          {
+            type: 1,
+            components: [
+              { type: 2, custom_id: removeGone, label: "Remove Gone" },
+              { type: 2, custom_id: removeUnknown, label: "Remove Unknown" },
+            ],
+          },
+        ],
+      });
+
+      const gone = makeClick(removeGone, { roles: ["ADMIN"], messageId: PROMPT_ID });
+      await h.adapter.dispatch(gone.interaction);
+      expect(gone.texts()).toEqual([GONE_NOTICE]);
+      expect(buttonsOf(h.chan.editsTo(PROMPT_ID).at(-1)).map((b) => b.label)).toEqual([
+        "Remove Unknown",
+      ]);
+
+      const unknown = makeClick(removeUnknown, { roles: ["ADMIN"], messageId: PROMPT_ID });
+      await h.adapter.dispatch(unknown.interaction);
+      expect(unknown.texts()).toEqual([GONE_NOTICE]);
+      // (The fake channel keeps a message's first components, so this edit
+      // starts from both buttons again.)
+      expect(buttonsOf(h.chan.editsTo(PROMPT_ID).at(-1)).map((b) => b.label)).toEqual([
+        "Remove Gone",
+      ]);
+      expect(h.core.callsTo("removeServer")).toEqual([]);
+    });
+
+    it("Cancel from the prompt keeps the server", async () => {
+      const h = await twoServers();
+      const click = makeClick(serverId(h, "remove-cancel", OTHER_ID, PROMPT_ID), {
+        roles: ["ADMIN"],
+      });
+
+      await h.adapter.dispatch(click.interaction);
+
+      expect(click.order()).toEqual(["update"]);
+      expect(JSON.stringify(click.payloads("update")[0])).toContain(
+        "Kept **Old Wipe**: nothing was removed.",
+      );
+      expect(h.core.callsTo("removeServer")).toEqual([]);
+    });
+
+    it("a server action this build does not know is acknowledged", async () => {
+      const h = await twoServers();
+      const click = makeClick(serverId(h, "explode", OTHER_ID), { roles: ["ADMIN"] });
+
+      await h.adapter.dispatch(click.interaction);
+
+      expect(click.order()).toEqual(["deferUpdate"]);
+      expect(h.core.callsTo("removeServer")).toEqual([]);
+    });
+  });
+
+  describe("Forget this server", () => {
+    it("⚙ Settings is an admin's; Forget asks first, Cancel goes back, Remove removes", async () => {
+      const h = await twoServers();
+
+      const user = makeClick(serverId(h, "settings", OTHER_ID), { roles: ["USER"] });
+      await h.adapter.dispatch(user.interaction);
+      expect(user.texts()).toEqual([DENIAL_MESSAGE]);
+
+      const settings = makeClick(serverId(h, "settings", OTHER_ID), { roles: ["ADMIN"] });
+      await h.adapter.dispatch(settings.interaction);
+      const panel = JSON.stringify(settings.payloads("replyEphemeralPanel")[0]);
+      expect(panel).toContain("Forget this server");
+      expect(panel).toContain(serverId(h, "forget", OTHER_ID));
+
+      const forget = makeClick(serverId(h, "forget", OTHER_ID), { roles: ["ADMIN"] });
+      await h.adapter.dispatch(forget.interaction);
+      const confirm = JSON.stringify(forget.payloads("update")[0]);
+      expect(confirm).toContain("**Remove Old Wipe?**");
+      // Not from a prompt: nothing to edit afterwards.
+      expect(confirm).toContain(`"${serverId(h, "remove-confirm", OTHER_ID)}"`);
+
+      const cancel = makeClick(serverId(h, "remove-cancel", OTHER_ID), { roles: ["ADMIN"] });
+      await h.adapter.dispatch(cancel.interaction);
+      expect(JSON.stringify(cancel.payloads("update")[0])).toContain("Forget this server");
+      expect(h.core.callsTo("removeServer")).toEqual([]);
+
+      const remove = makeClick(serverId(h, "remove-confirm", OTHER_ID), { roles: ["ADMIN"] });
+      await h.adapter.dispatch(remove.interaction);
+      await h.settle();
+      expect(remove.order()).toEqual(["deferUpdate", "editReply"]);
+      expect(h.core.callsTo("removeServer")).toEqual([[OTHER_ID]]);
+      expect(h.chan.deleted).toEqual(OTHER_MESSAGES);
+    });
+
+    it("a failed removal is reported once, as friendly copy", async () => {
+      const h = await twoServers();
+      h.core.failWith("removeServer", namedError("StateError"));
+      const click = makeClick(serverId(h, "remove-confirm", OTHER_ID), { roles: ["ADMIN"] });
+
+      await h.adapter.dispatch(click.interaction);
+      await h.settle();
+
+      expect(click.order()).toEqual(["deferUpdate", "replyEphemeral"]);
+      expect(click.texts()).toEqual([STALE_STATE_MESSAGE]);
+      expect(h.chan.deleted).toEqual([]);
+    });
+  });
+
+  describe("panels on removal", () => {
+    it("deletes only that server's panels and writes one line; the other group is edited, not reposted", async () => {
+      const h = await twoServers();
+
+      await h.core.removeServer(OTHER_ID);
+      await h.settle();
+
+      expect(h.chan.deleted).toEqual(OTHER_MESSAGES);
+      expect(h.chan.lines()).toEqual([
+        "[14:03:05] 🗑️ **Old Wipe** removed: its panels are gone and its 2 alarms are no longer watched.",
+      ]);
+      // Only the line was sent: no panel was posted again.
+      expect(h.chan.sent).toHaveLength(1);
+      expect(h.store.callsTo("setServerPanelIds")).toEqual([]);
+      // One server left: its headings no longer name it.
+      expect(heading(JSON.parse(h.chan.editsTo("sw-1").at(-1)!))).toBe("### 🔌 Switches");
+    });
+
+    it("forgets the server's devices: a later click on what is left of it says it is gone", async () => {
+      const h = await twoServers();
+      const lock = { serverId: OTHER_ID, entityId: 21 };
+      h.adapter.stateLockMachine.seed(lock, true);
+
+      await h.core.removeServer(OTHER_ID);
+      await h.settle();
+
+      expect(h.adapter.stateLockMachine.snapshot(lock)).toBeUndefined();
+      for (const [domain, action] of [
+        ["switch", "off"],
+        ["server", "refresh"],
+      ] as const) {
+        const click = makeClick(
+          h.id(domain, action, OTHER_ID, domain === "switch" ? 21 : undefined),
+          {
+            roles: ["ADMIN"],
+          },
+        );
+        await h.adapter.dispatch(click.interaction);
+        expect(click.texts()).toEqual([SERVER_GONE_MESSAGE]);
+      }
+      expect(h.core.callsTo("toggleEntity")).toEqual([]);
+      expect(h.core.callsTo("getServerInfo")).toEqual([]);
+    });
+
+    it("a delete that fails other than with 10008 leaves an orphan and goes on", async () => {
+      const h = await twoServers();
+      h.chan.failFetch("sw-2", discordError(500));
+
+      await h.core.removeServer(OTHER_ID);
+      await h.settle();
+
+      expect(h.chan.deleted).toEqual(["server-2", "al-2"]);
+      expect(h.chan.lines()).toHaveLength(1);
+      expect(h.chan.sent).toHaveLength(1);
+    });
+  });
+
+  describe("server names when several are held", () => {
+    it("a new server's pairing names the existing group's headings; one server's read as before", async () => {
+      const h = await oneServer();
+      h.core.emit("entityChanged", {
+        serverId: SERVER_ID,
+        change: { entityId: SWITCH_ID, value: true },
+      });
+      await h.settle();
+      expect(heading(JSON.parse(h.chan.editsTo("sw-1").at(-1)!))).toBe("### 🔌 Switches");
+
+      pairNew(h);
+      await h.settle();
+
+      // Edited in place, never reposted.
+      expect(heading(JSON.parse(h.chan.editsTo("sw-1").at(-1)!))).toBe(
+        "### 🔌 Switches · Server srv-1",
+      );
+      expect(heading(JSON.parse(h.chan.editsTo("al-1").at(-1)!))).toBe(
+        "### 🔔 Alarms · Server srv-1",
+      );
+      expect(h.chan.deleted).toEqual([]);
+    });
+
+    it("log lines about one server's devices and events name it only while several are held", async () => {
+      const lines = async (h: Harness): Promise<string[]> => {
+        h.adapter.stateLockMachine.seed({ serverId: SERVER_ID, entityId: SWITCH_ID }, false);
+        h.core.emit("entityChanged", {
+          serverId: SERVER_ID,
+          change: { entityId: MONITOR_ID, value: false },
+        });
+        h.core.emit("teamChat", { serverId: SERVER_ID, message: { name: "Bob", message: "omw" } });
+        h.core.emit("playerDeath", { name: "Rich", serverId: SERVER_ID });
+        const paired = makeEntity(42, "switch", { label: "Hatch" });
+        h.state.entities.push(paired);
+        h.core.emit("entityPaired", paired);
+        await h.adapter.dispatch(
+          makeClick(h.id("switch", "on", SERVER_ID, SWITCH_ID), { roles: ["USER"] }).interaction,
+        );
+        // The server never confirms the click.
+        h.timers.fire(h.core.stateLockTimeoutMs);
+        await h.settle();
+        return h.chan.lines();
+      };
+
+      expect(await lines(await oneServer())).toEqual([
+        '[14:03:05] 📦 "Loot Room" contents changed',
+        "[14:03:05] 💬 [TEAM] Bob: omw",
+        "[14:03:05] 💀 Rich died",
+        "[14:03:05] ➕ Device paired: Hatch (switch)",
+        '[14:03:05] 🔘 <@U1> toggled "Front Door" → ON',
+        '[14:03:05] ⚠️ "Front Door": the server didn\'t confirm the change',
+      ]);
+      expect(await lines(await twoServers())).toEqual([
+        '[14:03:05] 📦 _Server srv-1_ · "Loot Room" contents changed',
+        "[14:03:05] 💬 _Server srv-1_ · [TEAM] Bob: omw",
+        "[14:03:05] 💀 _Server srv-1_ · Rich died",
+        "[14:03:05] ➕ _Server srv-1_ · Device paired: Hatch (switch)",
+        '[14:03:05] 🔘 _Server srv-1_ · <@U1> toggled "Front Door" → ON',
+        '[14:03:05] ⚠️ _Server srv-1_ · "Front Door": the server didn\'t confirm the change',
+      ]);
+    });
+
+    it("a group that needs a new message is reposted whole at the bottom, so each group stays together", async () => {
+      const state = twoServerState();
+      // No logging channel: only panels are sent.
+      state.config.loggingChannelId = undefined;
+      // The first server has no camera yet: its first one adds a message.
+      const { cameras: _none, ...ids } = POSTED_IDS;
+      state.servers[0]!.panelMessageIds = structuredClone(ids);
+      state.entities = state.entities.filter((e) => e.entityType !== "camera");
+      const firstGroup = POSTED_MESSAGES.filter((id) => id !== "cam-1");
+      const h = makeHarness(state, {
+        existingMessages: [...firstGroup, ...OTHER_MESSAGES],
+        writeThrough: true,
+      });
+      await h.start();
+      const camera = makeEntity(CAMERA_ID, "camera", { label: "Gate Cam", identifier: "GATE1" });
+      state.entities.push(camera);
+
+      h.core.emit("entityPaired", camera);
+      await h.settle();
+
+      // The other group is untouched; the first group follows it, whole and in order.
+      expect(h.chan.deleted).toEqual(firstGroup);
+      const posted = h.chan.sent.map((m) => m.id);
+      expect(posted).toHaveLength(5);
+      expect(h.chan.live()).toEqual([...OTHER_MESSAGES, ...posted]);
+      expect(heading(h.chan.sent.find((m) => m.id === posted[1])!.payload)).toBe(
+        "### 🔌 Switches · Server srv-1",
+      );
+    });
+  });
+
+  describe("devices cleared after a re-pair or a wipe", () => {
+    it("writes one line naming each device, and no line of each device's own", async () => {
+      const h = await oneServer();
+      h.state.entities = h.state.entities.filter(
+        (e) => e.entityId !== SWITCH_ID && e.entityId !== ALARM_ID,
+      );
+
+      h.core.emit("entityRemoved", { serverId: SERVER_ID, entityId: SWITCH_ID, cause: "wiped" });
+      h.core.emit("entityRemoved", { serverId: SERVER_ID, entityId: ALARM_ID, cause: "wiped" });
+      h.core.emit("devicesCleared", {
+        serverId: SERVER_ID,
+        serverName: "Server srv-1",
+        cause: "wiped",
+        devices: [
+          { entityId: SWITCH_ID, entityType: "switch", label: "Front Door" },
+          { entityId: ALARM_ID, entityType: "alarm", label: "Base *Alarm*" },
+        ],
+      });
+      await h.settle();
+
+      expect(h.chan.lines()).toEqual([
+        "[14:03:05] 🧹 **Server srv-1** was wiped: Front Door (switch) and Base \\*Alarm\\* (alarm) no longer exist there and were removed.",
+      ]);
+      // Their rows went: each was the last of its type.
+      expect(h.chan.deleted).toEqual(["sw-1", "al-1"]);
+    });
+
+    it("says re-paired, and words one device in the singular", async () => {
+      const h = await oneServer();
+
+      h.core.emit("devicesCleared", {
+        serverId: SERVER_ID,
+        serverName: "Server srv-1",
+        cause: "repaired",
+        devices: [{ entityId: MONITOR_ID, entityType: "storageMonitor" }],
+      });
+      await h.settle();
+
+      expect(h.chan.lines()).toEqual([
+        `[14:03:05] 🧹 **Server srv-1** was re-paired: storage monitor ${MONITOR_ID} (storage monitor) no longer exists there and was removed.`,
+      ]);
+    });
   });
 });

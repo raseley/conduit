@@ -46,6 +46,8 @@ import type {
   AppConfig,
   BotCore,
   BotCoreEventMap,
+  DeviceClearCause,
+  DevicesCleared,
   AlarmNotificationLevel,
   EntityChange,
   EntityInfo,
@@ -62,7 +64,13 @@ import type {
   TeamInfo,
 } from "@conduit/bot-core";
 
-import { CUSTOM_ID_PREFIX, buildCustomId, parseCustomId, type ParsedCustomId } from "./customId.js";
+import {
+  CUSTOM_ID_PREFIX,
+  buildCustomId,
+  parseCustomId,
+  parseMessageId,
+  type ParsedCustomId,
+} from "./customId.js";
 import { HandleRegistry } from "./handles.js";
 import {
   adoptNamedRoles,
@@ -100,6 +108,9 @@ import {
   buildMonitorSettingsPanel,
   buildRemoveConfirmPanel,
   buildRemovedNoticePanel,
+  buildServerNoticePanel,
+  buildServerRemoveConfirmPanel,
+  buildServerSettingsPanel,
   buildSetupPanel,
   buildSwitchGroupPanel,
   buildSwitchGroupPickerPanel,
@@ -132,6 +143,7 @@ import {
   auditUnconfirmed,
   auditDeath,
   auditDenied,
+  auditDevicesCleared,
   auditEntityChange,
   auditEntityPaired,
   auditInteraction,
@@ -142,6 +154,7 @@ import {
   auditPushRejected,
   auditPushRejectedFolded,
   auditServerPaired,
+  auditServerRemoved,
   auditServerStatus,
   auditSlash,
   auditSwitchToggle,
@@ -154,10 +167,13 @@ import {
   COULD_NOT_CONFIRM_MESSAGE,
   DENIAL_MESSAGE,
   NO_ROLE_MESSAGE,
+  SERVER_ALREADY_REMOVED_MESSAGE,
+  SERVER_GONE_MESSAGE,
   STALE_STATE_MESSAGE,
   friendlyError,
   shortFailureReason,
 } from "./errors.js";
+import { buildServerPrompt, countDevices, withoutServerButton } from "./server-prompt.js";
 
 /** Minimal structural logger (mirrors bot-core's; defaults to no-op). */
 export interface Logger {
@@ -490,6 +506,12 @@ export interface DispatchableInteraction {
   isAdministrator?: boolean;
   /** Selected values for select-menu interactions (channel/role ids). */
   values?: string[];
+  /**
+   * The id of the message the clicked component sits on: the pairing prompt's
+   * Remove carries it into its confirmation, so the prompt can drop that
+   * server's button afterwards.
+   */
+  messageId?: string;
   isButton(): boolean;
   isChannelSelectMenu(): boolean;
   isRoleSelectMenu(): boolean;
@@ -530,6 +552,20 @@ export interface DispatchableInteraction {
  * role-gated by design, even for the owner.
  */
 const ADMIN_BYPASS_DOMAINS = new Set(["setup", "pairing"]);
+
+/**
+ * Admin-gated actions outside those domains that the same bypass covers:
+ * removing a server (its ⚙ Settings, Forget this server, and the pairing
+ * prompt's Remove) is the operator's configuration, as the Setup hub is, not
+ * device control.
+ */
+const ADMIN_BYPASS_ACTIONS = new Set([
+  "server:settings",
+  "server:forget",
+  "server:remove",
+  "server:remove-confirm",
+  "server:remove-cancel",
+]);
 
 /** The outcome of dispatching an interaction (useful for tests + logging). */
 export interface DispatchOutcome {
@@ -848,6 +884,13 @@ export class DiscordAdapter {
    * write none of their own.
    */
   private readonly groupClicked = new Set<string>();
+
+  /**
+   * Who is removing a server (by server id), from the click that confirmed it
+   * until bot-core's `removeServer` has settled, so the `serverRemoved` line
+   * can name them.
+   */
+  private readonly removalActors = new Map<string, { userId?: string; userName?: string }>();
 
   /**
    * Interactions whose handler reported a failure itself (via
@@ -1231,13 +1274,18 @@ export class DiscordAdapter {
 
   /**
    * Every panel message id tracked for a server: its Conduit Panel, plus old
-   * per-device, status and team panels not yet migrated.
+   * per-device, status and team panels not yet migrated. `entities` defaults
+   * to the server's devices in bot-core (a removed server's come from the
+   * event's snapshot).
    */
-  private trackedPanelIds(server: PairedServer): string[] {
+  private trackedPanelIds(
+    server: PairedServer,
+    entities: readonly PairedEntity[] = this.core.listEntities(server.id),
+  ): string[] {
     const ids = panelIdList(this.idsFor(server));
     if (server.statusPanelMessageId) ids.push(server.statusPanelMessageId);
     if (server.teamPanelMessageId) ids.push(server.teamPanelMessageId);
-    for (const entity of this.core.listEntities(server.id)) {
+    for (const entity of entities) {
       if (entity.panelMessageId) ids.push(entity.panelMessageId);
     }
     return ids;
@@ -1470,6 +1518,7 @@ export class DiscordAdapter {
     return {
       serverHandle: this.handles.register(serverId),
       name: server.name,
+      nameHeadings: this.core.listServers().length >= 2,
       status,
       lastSeenAt,
       // Read now, not from an event payload: every render shows the health
@@ -1811,6 +1860,8 @@ export class DiscordAdapter {
         ? interaction.values
         : undefined;
 
+    // A component's message (absent on a modal submit, handled above).
+    const sourceMessageId = (interaction as { message?: { id?: unknown } | null }).message?.id;
     const dispatchable: DispatchableInteraction = {
       customId: interaction.customId,
       memberRoleIds: roleIds,
@@ -1818,6 +1869,7 @@ export class DiscordAdapter {
       userName: interaction.user?.username,
       isAdministrator: this.isGuildAdministrator(interaction),
       values,
+      messageId: typeof sourceMessageId === "string" ? sourceMessageId : undefined,
       isButton: () => interaction.isButton(),
       isChannelSelectMenu: () => interaction.isChannelSelectMenu(),
       isRoleSelectMenu: () => interaction.isRoleSelectMenu(),
@@ -1909,9 +1961,12 @@ export class DiscordAdapter {
     // ── per-click permission check — before anything actuates ──
     const required = requiredCapabilityFor(parsed.domain, parsed.action);
     const config = this.core.getConfig();
+    const bypass =
+      ADMIN_BYPASS_DOMAINS.has(parsed.domain) ||
+      ADMIN_BYPASS_ACTIONS.has(`${parsed.domain}:${parsed.action}`);
     const allowed =
       isAllowed(interaction.memberRoleIds, config.roleCapabilities, required) ||
-      (Boolean(interaction.isAdministrator) && ADMIN_BYPASS_DOMAINS.has(parsed.domain));
+      (Boolean(interaction.isAdministrator) && bypass);
     if (!allowed) {
       const hasAnyRole = isAllowed(interaction.memberRoleIds, config.roleCapabilities, "user");
       // Diagnostic: a denial here is the "You need an admin role" path. Logging
@@ -1924,7 +1979,7 @@ export class DiscordAdapter {
           required,
           memberRoleIds: interaction.memberRoleIds,
           isAdministrator: Boolean(interaction.isAdministrator),
-          adminBypassDomain: ADMIN_BYPASS_DOMAINS.has(parsed.domain),
+          adminBypass: bypass,
         },
         "interaction denied",
       );
@@ -2061,16 +2116,19 @@ export class DiscordAdapter {
         ...base,
         label: entity?.label ?? "switch",
         on: parsed.action === "on",
+        serverName: ids ? this.serverNameIfSeveral(ids.serverId) : undefined,
       });
     }
     // A group action is one line for the whole group.
     if (parsed.domain === "group" && (parsed.action === "on" || parsed.action === "off")) {
-      const group = this.resolveGroup(parsed)?.group;
+      const resolved = this.resolveGroup(parsed);
+      const group = resolved?.group;
       return auditGroupToggle({
         ...base,
         label: group?.name ?? "group",
         members: group?.entityIds.length ?? 0,
         on: parsed.action === "on",
+        serverName: resolved ? this.serverNameIfSeveral(resolved.serverId) : undefined,
       });
     }
     return auditInteraction({
@@ -2081,6 +2139,20 @@ export class DiscordAdapter {
 
   /** Route an already-permitted interaction to its domain handler. */
   private async route(parsed: ParsedCustomId, interaction: DispatchableInteraction): Promise<void> {
+    // A server's settings and removal have their own handler (its Refresh is a
+    // generic action below). Ahead of the check that follows, since the pairing
+    // prompt's Remove for a server already gone answers so itself and drops
+    // its button.
+    if (parsed.domain === "server" && parsed.action !== "refresh") {
+      await this.handleServer(parsed, interaction);
+      return;
+    }
+    // A control of a server Conduit no longer holds (a panel whose delete
+    // failed, an open group or settings panel): say so rather than act on it.
+    if (this.isRemovedServer(parsed)) {
+      await interaction.replyEphemeral(SERVER_GONE_MESSAGE);
+      return;
+    }
     // Free-text actions open a modal; a modal CANNOT be combined with
     // deferUpdate, so these are intercepted before the generic defer path. The
     // pairing flow and every device's Settings "Rename" button open the same
@@ -3383,7 +3455,11 @@ export class DiscordAdapter {
       this.log.info({ ...key }, COULD_NOT_CONFIRM_MESSAGE);
       const entity = this.core.listEntities(key.serverId).find((e) => e.entityId === key.entityId);
       void this.writeAudit(
-        auditUnconfirmed({ time: this.now(), label: entity?.label ?? "switch" }),
+        auditUnconfirmed({
+          time: this.now(),
+          label: entity?.label ?? "switch",
+          serverName: this.serverNameIfSeveral(key.serverId),
+        }),
       );
     }
   }
@@ -3751,6 +3827,199 @@ export class DiscordAdapter {
         { err, serverId, entityId, occasion },
         "tool cupboard read for its upkeep failed",
       );
+    }
+  }
+
+  // ── a server as a whole: its settings, and removing it ───────────────────────
+
+  /**
+   * Whether a custom ID names a server this adapter once knew (its handle is
+   * registered) that Conduit no longer holds: it was removed. An unknown
+   * handle is not this case (a panel from before a restart names a server
+   * through a handle registered again when its panels are rebuilt).
+   */
+  private isRemovedServer(parsed: ParsedCustomId): boolean {
+    const serverId = parsed.server ? this.handles.idFor(parsed.server) : undefined;
+    return serverId !== undefined && !this.core.listServers().some((s) => s.id === serverId);
+  }
+
+  /** How many alarms a server has: they stop being watched when it is removed. */
+  private alarmCount(serverId: string): number {
+    return countDevices(this.core.listEntities(serverId)).alarms;
+  }
+
+  /**
+   * A server's ⚙ Settings and its removal, for admins (the Setup hub's
+   * bypass applies). Two ways in, one confirmation:
+   * - `settings` (the Server message's button) opens the server's settings
+   *   ephemerally; its `forget` turns them into the confirmation in place.
+   * - `remove` (the pairing prompt's button, in the logging channel) opens the
+   *   confirmation ephemerally, carrying the prompt's message id.
+   * - `remove-confirm` acknowledges, removes the server through bot-core
+   *   (whose `serverRemoved` deletes its panels and writes the line), then
+   *   shows that it is removed, and drops its button from the prompt it came
+   *   from. `remove-cancel` returns to the settings, or (from the prompt)
+   *   says nothing was removed.
+   * A server already gone is answered so (and its prompt button dropped).
+   * Every path acknowledges exactly once; a failed removal is reported
+   * through {@link replyFailure}.
+   */
+  private async handleServer(
+    parsed: ParsedCustomId,
+    interaction: DispatchableInteraction,
+  ): Promise<void> {
+    const serverHandle = parsed.server;
+    const serverId = serverHandle ? this.handles.idFor(serverHandle) : undefined;
+    const server = serverId ? this.core.listServers().find((s) => s.id === serverId) : undefined;
+    // Only a Discord message id is taken from the custom ID's entity segment.
+    const promptId = parseMessageId(parsed.entity);
+    const gone = buildServerNoticePanel(SERVER_ALREADY_REMOVED_MESSAGE);
+    switch (parsed.action) {
+      case "settings":
+        if (!server || !serverHandle) {
+          await interaction.replyEphemeral(SERVER_GONE_MESSAGE);
+          return;
+        }
+        if (!interaction.replyEphemeralPanel) {
+          await interaction.deferUpdate?.();
+          return;
+        }
+        await interaction.replyEphemeralPanel(
+          toPanelPayload(
+            buildServerSettingsPanel({
+              serverHandle,
+              name: server.name,
+              alarms: this.alarmCount(server.id),
+            }),
+          ),
+        );
+        return;
+      case "remove":
+        if (!server || !serverHandle) {
+          await interaction.replyEphemeral(SERVER_ALREADY_REMOVED_MESSAGE);
+          if (serverHandle) await this.dropPromptButton(interaction.messageId, serverHandle);
+          return;
+        }
+        if (!interaction.replyEphemeralPanel) {
+          await interaction.deferUpdate?.();
+          return;
+        }
+        await interaction.replyEphemeralPanel(
+          toPanelPayload(
+            buildServerRemoveConfirmPanel({
+              serverHandle,
+              name: server.name,
+              alarms: this.alarmCount(server.id),
+              promptId: parseMessageId(interaction.messageId),
+            }),
+          ),
+        );
+        return;
+      case "forget":
+        await this.updateOrDefer(
+          interaction,
+          toPanelPayload(
+            server && serverHandle
+              ? buildServerRemoveConfirmPanel({
+                  serverHandle,
+                  name: server.name,
+                  alarms: this.alarmCount(server.id),
+                })
+              : gone,
+          ),
+        );
+        return;
+      case "remove-cancel":
+        await this.updateOrDefer(
+          interaction,
+          toPanelPayload(
+            !server || !serverHandle
+              ? gone
+              : promptId
+                ? buildServerNoticePanel(
+                    `Kept **${escapeMarkdown(trimText(server.name, 100))}**: nothing was removed.`,
+                  )
+                : buildServerSettingsPanel({
+                    serverHandle,
+                    name: server.name,
+                    alarms: this.alarmCount(server.id),
+                  }),
+          ),
+        );
+        return;
+      case "remove-confirm": {
+        if (!server || !serverHandle) {
+          await this.updateOrDefer(interaction, toPanelPayload(gone));
+          if (serverHandle) await this.dropPromptButton(promptId, serverHandle);
+          return;
+        }
+        // Acknowledge first: the removal disconnects the server's client and
+        // writes the store, which can outlast Discord's 3-second window.
+        await interaction.deferUpdate?.();
+        // Who removed it, for the line serverRemoved writes (bot-core's event
+        // does not know). Read by the listener as the event is emitted, inside
+        // removeServer, so it is cleared once that has settled.
+        this.removalActors.set(server.id, {
+          userId: interaction.userId,
+          userName: interaction.userName,
+        });
+        try {
+          await this.core.removeServer(server.id);
+        } catch (err) {
+          this.log.warn({ err, serverId: server.id }, "server removal failed");
+          await this.replyFailure(interaction, err);
+          return;
+        } finally {
+          this.removalActors.delete(server.id);
+        }
+        try {
+          await interaction.editReply?.(
+            toPanelPayload(
+              buildServerNoticePanel(
+                `🗑 Removed **${escapeMarkdown(trimText(server.name, 100))}**. Pair it again in game to bring it back.`,
+              ),
+            ),
+          );
+        } catch (err) {
+          // Removed all the same; the confirmation just stays as it was.
+          this.log.warn({ err, serverId: server.id }, "server removal: updating the reply failed");
+        }
+        await this.dropPromptButton(promptId, serverHandle);
+        return;
+      }
+      default:
+        // A server action this build does not handle (a stale panel).
+        await interaction.deferUpdate?.();
+        return;
+    }
+  }
+
+  /**
+   * Edit the pairing prompt `messageId` in the logging channel to drop the
+   * Remove button for `serverHandle`, once that server is removed (or found
+   * already gone). Read from the message itself, so it works after a restart
+   * (nothing about a prompt is kept). Only a message this bot wrote is
+   * edited. Best-effort: a failure is logged, never thrown.
+   */
+  private async dropPromptButton(
+    messageId: string | undefined,
+    serverHandle: string,
+  ): Promise<void> {
+    const channelId = this.core.getConfig().loggingChannelId;
+    if (!messageId || !channelId) return;
+    try {
+      const channel = await this.lookupTextChannel(channelId);
+      if (!channel) return;
+      const message = await channel.messages.fetch(messageId);
+      const botId = this.client?.user?.id;
+      if (botId && message.author?.id !== botId) return;
+      const components = withoutServerButton(message.components, serverHandle);
+      if (!components) return;
+      await message.edit({ components, allowedMentions: { parse: [] } });
+      this.log.info({ messageId }, "server prompt: dropped a removed server's button");
+    } catch (err) {
+      const level = panelErrorOutcome(err) === "gone" ? "info" : "warn";
+      this.log[level]({ err, channelId, messageId }, "server prompt: editing the prompt failed");
     }
   }
 
@@ -4283,11 +4552,17 @@ export class DiscordAdapter {
     listen("entityPaired", (entity) => {
       void this.onEntityPaired(entity);
     });
-    listen("entityRemoved", ({ serverId, entityId }) => {
-      void this.onEntityRemoved(serverId, entityId);
+    listen("entityRemoved", ({ serverId, entityId, cause }) => {
+      void this.onEntityRemoved(serverId, entityId, cause);
     });
-    listen("serverPaired", (server) => {
-      void this.onServerPaired(server);
+    listen("devicesCleared", (cleared) => {
+      void this.onDevicesCleared(cleared);
+    });
+    listen("serverPaired", (server, info) => {
+      void this.onServerPaired(server, info);
+    });
+    listen("serverRemoved", (removed) => {
+      void this.onServerRemoved(removed);
     });
     listen("pushHealthChanged", () => {
       void this.onPushHealthChanged();
@@ -4327,6 +4602,7 @@ export class DiscordAdapter {
         label: entity.label ?? entity.entityType,
         entityType: entity.entityType,
         value: change.value,
+        serverName: this.serverNameIfSeveral(serverId),
       });
       // A firing alarm (rising edge) notifies per its notification level; every
       // other change, an alarm resetting included, is a silent log line. The
@@ -4863,9 +5139,18 @@ export class DiscordAdapter {
 
   // Death is an audit-log event: it posts a plain line to the logging channel
   // (no control-channel panel). No-op when no logging channel is set.
-  private async onPlayerDeath(death: { name: string; message?: string }): Promise<void> {
+  private async onPlayerDeath(death: {
+    name: string;
+    message?: string;
+    serverId?: string;
+  }): Promise<void> {
     await this.writeAudit(
-      auditDeath({ time: this.now(), name: death.name, message: death.message }),
+      auditDeath({
+        time: this.now(),
+        name: death.name,
+        message: death.message,
+        serverName: death.serverId ? this.serverNameIfSeveral(death.serverId) : undefined,
+      }),
     );
   }
 
@@ -4878,6 +5163,7 @@ export class DiscordAdapter {
         time: this.now(),
         name: message.name,
         message: message.message,
+        serverName: this.serverNameIfSeveral(serverId),
       }),
     );
     // A team-chat message implies the roster may have shifted; re-fetch and
@@ -4893,6 +5179,7 @@ export class DiscordAdapter {
         time: this.now(),
         label: entity.label ?? `entity ${entity.entityId}`,
         entityType: entity.entityType,
+        serverName: this.serverNameIfSeveral(entity.serverId),
       }),
     );
     // A row is about to be shown for this device: register interest so the
@@ -4910,16 +5197,24 @@ export class DiscordAdapter {
   /**
    * An entity was removed from state. Take its row off the panel: its type's
    * message is edited, or deleted when it was the last device of that type.
+   * A device a device check removed (`cause`) writes no line of its own: the
+   * check's `devicesCleared` line names it with the others.
    */
-  private async onEntityRemoved(serverId: string, entityId: number): Promise<void> {
-    void this.writeAudit(
-      auditInteraction({
-        time: this.now(),
-        userId: undefined,
-        userName: undefined,
-        summary: `entity removed: ${serverId}:${entityId}`,
-      }),
-    );
+  private async onEntityRemoved(
+    serverId: string,
+    entityId: number,
+    cause?: DeviceClearCause,
+  ): Promise<void> {
+    if (!cause) {
+      void this.writeAudit(
+        auditInteraction({
+          time: this.now(),
+          userId: undefined,
+          userName: undefined,
+          summary: `entity removed: ${serverId}:${entityId}`,
+        }),
+      );
+    }
     // Drop any switch lock for it, so a still-pending confirmation timeout does
     // not fire later for a device that no longer exists.
     this.stateLock.forget({ serverId, entityId });
@@ -4932,7 +5227,29 @@ export class DiscordAdapter {
     await this.syncGroup(serverId);
   }
 
-  private async onServerPaired(server: PairedServer): Promise<void> {
+  /**
+   * A device check removed devices the server says no longer exist: one line
+   * naming each (their rows went with each one's `entityRemoved`).
+   */
+  private async onDevicesCleared(cleared: DevicesCleared): Promise<void> {
+    await this.writeAudit(
+      auditDevicesCleared({
+        time: this.now(),
+        serverName: cleared.serverName,
+        cause: cleared.cause,
+        devices: cleared.devices,
+      }),
+    );
+  }
+
+  /**
+   * A server was paired: a new one, or one already held paired again
+   * (`repaired`). Its panel group is laid out; a new one also changes how many
+   * servers are held, so the other groups are re-rendered (their headings name
+   * their server while there are several), and while another server is held
+   * the logging channel gets the prompt offering to remove one.
+   */
+  private async onServerPaired(server: PairedServer, info?: { repaired: boolean }): Promise<void> {
     void this.writeAudit(auditServerPaired({ time: this.now(), name: server.name }));
     // From the server's current connection: a new server shows offline until
     // the connect event brings in its live status and team; a re-paired one that
@@ -4946,6 +5263,141 @@ export class DiscordAdapter {
     // are read inside the queue: an operation queued earlier (a reconstruct, say)
     // may have posted this server's panel meanwhile.
     await this.withPanelQueue(() => this.syncGroupUnqueued(server.id, { verify: true }));
+    if (info?.repaired === false) {
+      this.renderOtherGroups(server.id);
+      await this.postServerPrompt(server);
+    }
+  }
+
+  /**
+   * The prompt on a new server's pairing (see `server-prompt.ts`): one message
+   * in the logging channel naming every other server held, with a Remove
+   * button for each (at most five). Only while another server is held, and
+   * only with a logging channel (Forget this server works without one).
+   * Posted once, never repeated; not kept. Best-effort, like every log line.
+   */
+  private async postServerPrompt(server: PairedServer): Promise<void> {
+    const channelId = this.core.getConfig().loggingChannelId;
+    const others = this.core.listServers().filter((s) => s.id !== server.id);
+    if (!channelId || others.length === 0) return;
+    const prompt = buildServerPrompt({
+      time: this.now(),
+      newName: server.name,
+      others: others.map((s) => ({
+        handle: this.handles.register(s.id),
+        name: s.name,
+        counts: countDevices(this.core.listEntities(s.id)),
+      })),
+    });
+    const sent = await this.sendText(channelId, prompt.content, {}, prompt.components);
+    if (sent) {
+      this.log.info(
+        { serverId: server.id, others: others.length, messageId: sent.id },
+        "server prompt posted",
+      );
+    }
+  }
+
+  /**
+   * A server was removed (Forget this server, or the pairing prompt's Remove):
+   * forget everything held about its devices, delete its panels (in the panel
+   * queue, from the event's snapshot, since the server is already gone from
+   * bot-core), write one line, and re-render the other groups, whose headings
+   * may no longer name their server. The other groups are not reposted: only
+   * messages are deleted, which leaves the rest in order. A delete that fails
+   * other than with 10008 leaves an orphan for the start-up sweep (the server
+   * no longer tracks it).
+   */
+  private async onServerRemoved(removed: {
+    server: PairedServer;
+    entities: PairedEntity[];
+  }): Promise<void> {
+    const { server, entities } = removed;
+    // Read now, while removeServer (which the confirming click awaits) runs.
+    const actor = this.removalActors.get(server.id);
+    this.forgetServer(server.id, entities);
+    const { tracked, deleted } = await this.withPanelQueue(async () => {
+      // Read inside the queue: a repost queued earlier may have posted this
+      // server's panels afresh meanwhile.
+      const ids = this.trackedPanelIds(server, entities);
+      const channelId = this.core.getConfig().controlChannelId;
+      let count = 0;
+      for (const id of ids) {
+        const outcome = await this.deleteMessage(channelId, id);
+        if (outcome === "ok" || outcome === "gone") count++;
+      }
+      this.panelIds.delete(server.id);
+      return { tracked: ids.length, deleted: count };
+    });
+    this.log.info(
+      { serverId: server.id, panels: tracked, deleted },
+      "panel: deleted a removed server's panels",
+    );
+    void this.writeAudit(
+      auditServerRemoved({
+        time: this.now(),
+        name: server.name,
+        userId: actor?.userId,
+        userName: actor?.userName,
+        alarms: countDevices(entities).alarms,
+      }),
+    );
+    this.renderOtherGroups(server.id);
+  }
+
+  /**
+   * Forget what this adapter holds about a removed server's devices: switch
+   * locks and group clicks, monitor contents and upkeep timers, alarm state,
+   * Watch overrides, camera cooldowns, open group panels and group drafts, and
+   * the Server message's cached status. A later click on anything left of it
+   * is answered that the server is gone ({@link isRemovedServer}).
+   */
+  private forgetServer(serverId: string, entities: readonly PairedEntity[]): void {
+    for (const { entityId } of entities) {
+      const key = HandleRegistry.entityKey(serverId, entityId);
+      this.stateLock.forget({ serverId, entityId });
+      this.groupClicked.delete(lockId({ serverId, entityId }));
+      this.monitorInfo.delete(key);
+      this.clearUpkeepTimers(key);
+      this.alarmFiring.delete(key);
+      this.watchOverride.delete(key);
+      const cooldown = this.cameraCooldowns.get(key);
+      if (cooldown) this.timers.clearTimer(cooldown.handle);
+      this.cameraCooldowns.delete(key);
+    }
+    for (const [key, view] of this.groupViews) {
+      if (view.serverId === serverId) this.groupViews.delete(key);
+    }
+    for (const [token, draft] of this.groupDrafts) {
+      if (draft.serverId === serverId) this.groupDrafts.delete(token);
+    }
+    this.storagePaintedAt.delete(serverId);
+    this.statusNotes.delete(serverId);
+    this.lastServerInfo.delete(serverId);
+    this.lastTeam.delete(serverId);
+  }
+
+  /**
+   * Re-render every other server's group in place after the number of
+   * servers changed: each device-type heading names its server only while two
+   * or more are held. Edits only (an unchanged message is skipped), so no
+   * group is reposted and the order holds.
+   */
+  private renderOtherGroups(exceptServerId: string): void {
+    for (const other of this.core.listServers()) {
+      if (other.id !== exceptServerId) void this.renderPanels(other.id, TYPE_KINDS);
+    }
+  }
+
+  /**
+   * A server's name for a `#conduit-log` line about one of its devices or
+   * events, only while Conduit holds two or more servers (with one, lines read
+   * as they always have). `undefined` for a server it does not hold.
+   */
+  private serverNameIfSeveral(serverId: string): string | undefined {
+    const servers = this.core.listServers();
+    if (servers.length < 2) return undefined;
+    return servers.find((s) => s.id === serverId)?.name;
   }
 
   // ── posting helpers ──────────────────────────────────────────────────────────
@@ -5052,6 +5504,8 @@ export class DiscordAdapter {
     channelId: string,
     content: string,
     delivery: AuditDelivery = {},
+    /** Buttons under the line (the pairing prompt's Remove). */
+    components?: readonly unknown[],
   ): Promise<{ id: string } | undefined> {
     const channel = await this.fetchTextChannel(channelId);
     if (!channel) return undefined;
@@ -5064,6 +5518,7 @@ export class DiscordAdapter {
       return await channel.send({
         content,
         allowedMentions,
+        ...(components ? { components: [...components] } : {}),
         ...(delivery.notify ? {} : { flags: MessageFlags.SuppressNotifications }),
       } as never);
     } catch (err) {
