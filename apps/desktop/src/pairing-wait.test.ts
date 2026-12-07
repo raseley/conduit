@@ -17,8 +17,8 @@ class FakeCore extends EventEmitter {
   beginPairing(): Promise<{ paired: boolean }> {
     return new Promise((resolve, reject) => this.waits.push({ resolve, reject }));
   }
-  pair(name: string): void {
-    this.emit("serverPaired", { name } as PairedServer);
+  pair(name: string, repaired = false): void {
+    this.emit("serverPaired", { id: `id-${name}`, name } as PairedServer, { repaired });
   }
 }
 
@@ -48,6 +48,17 @@ describe("PairingWait (the wizard's pair step)", () => {
     ]);
     expect(h.core.listenerCount("serverPaired")).toBe(0);
     expect(h.core.listenerCount("pushHealthChanged")).toBe(0);
+  });
+
+  it("moves on for a re-pair of a server already held, too", async () => {
+    const h = harness();
+    h.wait.arm();
+    h.core.pair("Rusty", true);
+    h.core.waits[0]!.resolve({ paired: true });
+    await flush();
+
+    expect(h.events.at(-1)).toEqual({ type: "pair.received", serverName: "Rusty" });
+    expect(h.core.listenerCount("serverPaired")).toBe(0);
   });
 
   it("is a no-op while a wait is in flight", () => {

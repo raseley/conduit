@@ -350,6 +350,8 @@ function setup(
     now?: () => number;
     /** Build each client instead of a {@link FakeClient} (e.g. a real one over fake sockets). */
     makeClient?: (options: ClientOptions) => unknown;
+    /** Adjust each {@link FakeClient} as it is built, before it connects. */
+    configureClient?: (client: FakeClient) => void;
   } = {},
 ) {
   const store = new InMemoryStateStore(seed);
@@ -358,6 +360,7 @@ function setup(
   const clientFactory = vi.fn((options: ClientOptions) => {
     if (opts.makeClient) return opts.makeClient(options) as never;
     const client = new FakeClient(options);
+    opts.configureClient?.(client);
     clients.push(client);
     return client as never;
   });
@@ -3815,8 +3818,8 @@ describe("BotCore after a silent drop (real client, fake sockets)", () => {
     const h = await silentServer();
     expect(h.statuses()).toEqual(["reconnecting", "connected"]);
 
-    // Dropped at 30 s (probe at 20 s, unanswered for 10 s); every redial opens
-    // and stays silent.
+    // Dropped at 10 s (the device check's getInfo after the first pass,
+    // unanswered for 10 s); every redial opens and stays silent.
     await vi.advanceTimersByTimeAsync(30_000 + 100);
     expect(h.sockets.length).toBeGreaterThan(1);
     expect(h.core.getServerStatus("a").status).toBe("reconnecting");
@@ -3832,7 +3835,9 @@ describe("BotCore after a silent drop (real client, fake sockets)", () => {
 
   it("is connected again on the first frame from the new socket", async () => {
     const h = await silentServer();
-    await vi.advanceTimersByTimeAsync(30_000 + 100);
+    // Dropped at 10 s: the device check's getInfo, sent once the first pass
+    // completed, went unanswered.
+    await vi.advanceTimersByTimeAsync(10_000 + 100);
     expect(h.sockets).toHaveLength(2);
     // Open, but not yet proven.
     expect(h.core.isServerConnected("a")).toBe(true);
@@ -3863,11 +3868,13 @@ describe("BotCore after a silent drop (real client, fake sockets)", () => {
   it("with no device to re-request, asks the time on the new socket, so a server that is back is connected at once", async () => {
     const h = await silentServer({ healthyFrom: 1 });
 
-    // Dropped at 30 s and redialled at once; the new socket answers.
+    // Dropped at 10 s (the device check's unanswered getInfo) and redialled at
+    // once; the new socket answers.
     await vi.advanceTimersByTimeAsync(30_000 + 100);
 
     expect(h.sockets).toHaveLength(2);
-    expect(h.sockets[1]!.requests).toBe(1);
+    // The time, then the device check's getInfo once the (empty) pass is done.
+    expect(h.sockets[1]!.requests).toBe(2);
     expect(h.statuses()).toEqual(["reconnecting", "connected", "reconnecting", "connected"]);
     await h.core.stop();
   });
@@ -3880,7 +3887,8 @@ describe("BotCore after a silent drop (real client, fake sockets)", () => {
 
     await vi.advanceTimersByTimeAsync(30_000 + 100);
 
-    expect(h.sockets[1]!.requests).toBe(1);
+    // The time, then the device check's getInfo (a camera is not requested).
+    expect(h.sockets[1]!.requests).toBe(2);
     expect(h.statuses()).toEqual(["reconnecting", "connected", "reconnecting", "connected"]);
     await h.core.stop();
   });
@@ -5631,7 +5639,7 @@ describe("BotCore alarm pushes: fresh, on a server watched since before it was s
       expect(
         h.logger.logged(
           "info",
-          "alarm push dropped unresolved: Conduit stopped or was reset while it was held",
+          "alarm push dropped unresolved: Conduit stopped or was reset, or its server was removed, while it was held",
         ),
       ).toEqual([
         {
@@ -6585,5 +6593,664 @@ describe("BotCore alarm watch notices with the push notices", () => {
         { serverId: "b", serverName: "Server b" },
       ],
     });
+  });
+});
+
+// ── removing a server ────────────────────────────────────────────────────────
+
+describe("BotCore removeServer", () => {
+  type StatusEvent = BotCoreEventMap["serverStatusChanged"][0];
+
+  async function twoServers(seed: Seed = {}) {
+    const h = setup({
+      servers: [makeServer("a"), makeServer("b")],
+      credentials: makeStoredCreds(),
+      ...seed,
+    });
+    const statuses: StatusEvent[] = [];
+    h.core.on("serverStatusChanged", (e) => statuses.push(e));
+    const removed: BotCoreEventMap["serverRemoved"][0][] = [];
+    h.core.on("serverRemoved", (e) => removed.push(e));
+    await h.core.start();
+    return { ...h, statuses, removed };
+  }
+
+  it("clears every timer it held, reports no status afterwards, and leaves the other server alone", async () => {
+    const h = await twoServers({
+      entities: [makeEntity("a", 1, { autoAction: "off" }), makeEntity("b", 2)],
+    });
+    await h.core.connectServer("a");
+    await h.core.connectServer("b");
+    // A drop arms the grace timer (and clears any auto-revert); a broadcast
+    // that lands as it drops arms an auto-revert again.
+    h.clientFor("a").emit("disconnected", { code: 1006, reason: "gone" });
+    h.clientFor("a").emit("entityChanged", change(1, true));
+    expect(h.timers.autoReverts).toBe(1);
+    expect(h.timers.armed).toBe(2); // the grace timer and the auto-revert
+    const statusesBefore = h.statuses.length;
+
+    await h.core.removeServer("a");
+
+    expect(h.timers.armed).toBe(0);
+    expect(h.clientFor("a").disconnect).toHaveBeenCalledOnce();
+    expect(h.core.isServerConnected("a")).toBe(false);
+    expect(h.core.getServerStatus("a")).toEqual({ status: "offline" });
+    expect(h.statuses).toHaveLength(statusesBefore);
+    expect(h.removed).toHaveLength(1);
+    expect(h.removed[0]!.server.id).toBe("a");
+    expect(h.removed[0]!.entities).toEqual([makeEntity("a", 1, { autoAction: "off" })]);
+    // The other server is untouched.
+    expect(h.core.isServerConnected("b")).toBe(true);
+    expect(h.clientFor("b").disconnect).not.toHaveBeenCalled();
+    expect(h.core.listEntities("b")).toEqual([makeEntity("b", 2)]);
+    expect(h.logger.logged("info", "server removed")).toEqual([
+      { serverId: "a", devices: 1, panels: false },
+    ]);
+  });
+
+  it("drops a held alarm push unresolved, and forgets the server's alarm watching", async () => {
+    const h = await alarmCore();
+    await h.core.connectServer("a");
+    h.advance(WATCHED_LONG_MS);
+    h.push({ sentAt: WATCHED_AT });
+    expect(h.timers.armedDelays).toContain(ALARM_PUSH_HOLD_MS);
+
+    await h.core.removeServer("a");
+
+    h.timers.fire(ALARM_PUSH_HOLD_MS);
+    await settle();
+    expect(h.shown).toEqual([]);
+    expect(h.core.isAlarmWatched("a")).toBe(false);
+    expect(h.core.isAlarmServer("a")).toBe(false);
+    expect(
+      h.logger.logged(
+        "info",
+        "alarm push dropped unresolved: Conduit stopped or was reset, or its server was removed, while it was held",
+      ),
+    ).toEqual([expect.objectContaining({ serverId: "a", why: "server removed" })]);
+  });
+
+  it("overlapping calls share one run: one disconnect, one event", async () => {
+    const h = await twoServers();
+    await h.core.connectServer("a");
+    const removing = deferred();
+    const realRemove = h.store.removeServer.bind(h.store);
+    vi.spyOn(h.store, "removeServer").mockImplementationOnce(async (id) => {
+      await removing.promise;
+      await realRemove(id);
+    });
+
+    const first = h.core.removeServer("a");
+    const second = h.core.removeServer("a");
+    removing.resolve();
+    await Promise.all([first, second]);
+
+    expect(h.clientFor("a").disconnect).toHaveBeenCalledOnce();
+    expect(h.removed).toHaveLength(1);
+    expect(h.store.removeServer).toHaveBeenCalledOnce();
+  });
+
+  it("a connect still reading the stored credentials is abandoned and builds no client", async () => {
+    const h = await twoServers();
+    const reading = deferred<StoredCredentials | undefined>();
+    vi.spyOn(h.store, "getCredentials").mockImplementationOnce(() => reading.promise);
+
+    const connecting = h.core.connectServer("a").catch((err: unknown) => err);
+    await settle();
+    await h.core.removeServer("a");
+    const statusesAfter = h.statuses.length;
+    reading.resolve(makeStoredCreds());
+
+    expect(await connecting).toMatchObject({
+      name: "StateError",
+      message: "Server a was removed while connecting",
+    });
+    expect(h.clientFactory).not.toHaveBeenCalled();
+    expect(h.statuses).toHaveLength(statusesAfter);
+    expect(h.core.getServerStatus("a")).toEqual({ status: "offline" });
+    // Its grace timer went with it.
+    expect(h.timers.armed).toBe(0);
+  });
+
+  it("a connect waiting on its socket is abandoned, and its client is disconnected and forgotten", async () => {
+    const h = setup(
+      { servers: [makeServer("a")], credentials: makeStoredCreds() },
+      {
+        // As the real client: a connect still waiting rejects when disconnected.
+        configureClient: (client) => {
+          let fail: ((err: unknown) => void) | undefined;
+          client.connect.mockImplementation(
+            () =>
+              new Promise<void>((_resolve, reject) => {
+                fail = reject;
+              }),
+          );
+          client.disconnect.mockImplementation(async () => {
+            fail?.(new ConnectionError("client disconnected before the connection opened"));
+          });
+        },
+      },
+    );
+    const statuses: StatusEvent[] = [];
+    h.core.on("serverStatusChanged", (e) => statuses.push(e));
+    await h.core.start();
+
+    const connecting = h.core.connectServer("a").catch((err: unknown) => err);
+    await settle();
+    expect(h.clientFactory).toHaveBeenCalledOnce();
+    const before = statuses.length;
+    await h.core.removeServer("a");
+
+    const err = await connecting;
+    expect(err).toBeInstanceOf(StateError);
+    expect((err as { cause?: unknown }).cause).toBeInstanceOf(ConnectionError);
+    expect(h.clientFor("a").disconnect).toHaveBeenCalledOnce();
+    expect(h.core.isServerConnected("a")).toBe(false);
+    expect(statuses).toHaveLength(before);
+    expect(h.timers.armed).toBe(0);
+  });
+
+  it("a stale connected event from the removed server's client reports nothing", async () => {
+    const h = await twoServers();
+    await h.core.connectServer("a");
+    const old = h.clientFor("a");
+    await h.core.removeServer("a");
+    const before = h.statuses.length;
+
+    old.connected = true;
+    old.emit("connected");
+
+    expect(h.statuses).toHaveLength(before);
+    expect(h.core.getServerStatus("a")).toEqual({ status: "offline" });
+    expect(h.timers.armed).toBe(0);
+  });
+
+  it("a connect asked for while the removal runs is refused", async () => {
+    const h = await twoServers();
+    const removing = deferred();
+    vi.spyOn(h.store, "removeServer").mockImplementationOnce(() => removing.promise);
+
+    const removal = h.core.removeServer("a");
+    await expect(h.core.connectServer("a")).rejects.toMatchObject({
+      name: "StateError",
+      message: "Server a is being removed",
+    });
+    removing.resolve();
+    await removal;
+    expect(h.clientFactory).not.toHaveBeenCalled();
+    expect(h.core.getServerStatus("a")).toEqual({ status: "offline" });
+  });
+
+  it("a re-subscription pass in flight stops, and refreshes nothing for the removed server", async () => {
+    const answer = deferred<EntityInfo>();
+    const h = setup(
+      {
+        servers: [makeServer("a")],
+        entities: [makeEntity("a", 1), makeEntity("a", 2)],
+        credentials: makeStoredCreds(),
+      },
+      {
+        // The pass's first request waits until after the removal.
+        configureClient: (client) => {
+          client.getEntityInfo.mockImplementationOnce(() => answer.promise);
+        },
+      },
+    );
+    const refreshed: unknown[] = [];
+    h.core.on("entityRefreshed", (e) => refreshed.push(e));
+    await h.core.start();
+    const connecting = h.core.connectServer("a").catch((err: unknown) => err);
+    await flushMicrotasks();
+    expect(h.clientFor("a").getEntityInfo).toHaveBeenCalledOnce();
+
+    await h.core.removeServer("a");
+    answer.resolve({ entityId: 1, type: "switch", value: false, items: [] });
+
+    expect(await connecting).toMatchObject({
+      name: "StateError",
+      message: "Server a was removed while connecting",
+    });
+    await settle();
+    expect(refreshed).toEqual([]);
+    // The second device was never asked for, and no device check ran.
+    expect(h.clientFor("a").getEntityInfo).toHaveBeenCalledOnce();
+    expect(h.clientFor("a").getInfo).not.toHaveBeenCalled();
+    expect(h.logger.logged("info", "rust+ re-subscription stopped: server removed")).toEqual([
+      { serverId: "a", requested: 2, done: 1 },
+    ]);
+  });
+
+  it("a pairing that lands during the removal pairs the server afresh, as a new one", async () => {
+    const h = await twoServers({ entities: [makeEntity("a", 1)] });
+    const removing = deferred();
+    const realRemove = h.store.removeServer.bind(h.store);
+    vi.spyOn(h.store, "removeServer").mockImplementationOnce(async (id) => {
+      await removing.promise;
+      await realRemove(id);
+    });
+    const paired: { repaired: boolean }[] = [];
+    h.core.on("serverPaired", (_s, info) => paired.push(info));
+
+    const removal = h.core.removeServer("a");
+    h.fcm.emit("serverPairing", makePairing({ id: "a" }));
+    await settle();
+    expect(paired).toEqual([]);
+    removing.resolve();
+    await removal;
+    await settle();
+
+    expect(paired).toEqual([{ repaired: false }]);
+    expect(h.core.listServers().map((s) => s.id)).toEqual(["b", "a"]);
+    expect(h.core.listEntities("a")).toEqual([]);
+    expect(h.store.getServer("a")?.deviceCheckPending).toBeUndefined();
+  });
+});
+
+// ── the device check ─────────────────────────────────────────────────────────
+
+describe("BotCore device check (devices cleared after a re-pair or a wipe)", () => {
+  const notFound = (entityId: number) => new EntityNotFoundError(`entity ${entityId} not_found`);
+
+  /**
+   * Server "a" whose clients report `wipeTime` from `getInfo` and answer
+   * `getEntityInfo` through `answer` (default: the entity exists).
+   */
+  async function checkCore(
+    seed: { server?: Partial<PairedServer>; entities?: PairedEntity[] } = {},
+    behaviour: {
+      wipeTime?: () => number;
+      answer?: (entityId: number) => Promise<EntityInfo>;
+    } = {},
+  ) {
+    const h = setup(
+      {
+        servers: [makeServer("a", seed.server)],
+        entities: seed.entities ?? [],
+        credentials: makeStoredCreds(),
+      },
+      {
+        configureClient: (client) => {
+          client.getInfo.mockImplementation(
+            async () => ({ wipeTime: behaviour.wipeTime?.() ?? 0 }) as never,
+          );
+          if (behaviour.answer) {
+            const answer = behaviour.answer;
+            client.getEntityInfo.mockImplementation(async (entityId: number) => {
+              client.tracked.add(entityId);
+              return answer(entityId);
+            });
+          }
+        },
+      },
+    );
+    const removed: BotCoreEventMap["entityRemoved"][0][] = [];
+    h.core.on("entityRemoved", (e) => removed.push(e));
+    const cleared: BotCoreEventMap["devicesCleared"][0][] = [];
+    h.core.on("devicesCleared", (e) => cleared.push(e));
+    await h.core.start();
+    return {
+      ...h,
+      removed,
+      cleared,
+      repair: async () => {
+        h.fcm.emit("serverPairing", makePairing({ id: "a" }));
+        await settle();
+      },
+    };
+  }
+
+  const exists = (entityId: number): Promise<EntityInfo> =>
+    Promise.resolve({ entityId, type: "switch", value: false, items: [] });
+
+  it("a re-pair while connected runs the check at once and removes only the devices not found", async () => {
+    const gone = new Set<number>();
+    const h = await checkCore(
+      {
+        entities: [
+          makeEntity("a", 1, { label: "Front door" }),
+          makeEntity("a", 2, { entityType: "alarm" }),
+        ],
+      },
+      {
+        answer: async (id) => {
+          if (gone.has(id)) throw notFound(id);
+          return exists(id);
+        },
+      },
+    );
+    await h.core.connectServer("a");
+    gone.add(1);
+    const getInfoCalls = h.clientFor("a").getInfo.mock.calls.length;
+
+    await h.repair();
+
+    expect(h.clientFor("a").getInfo.mock.calls.length).toBe(getInfoCalls + 1);
+    expect(h.core.listEntities("a").map((e) => e.entityId)).toEqual([2]);
+    expect(h.removed).toEqual([{ serverId: "a", entityId: 1, cause: "repaired" }]);
+    expect(h.cleared).toEqual([
+      {
+        serverId: "a",
+        serverName: "Server a",
+        cause: "repaired",
+        devices: [{ entityId: 1, entityType: "switch", label: "Front door" }],
+      },
+    ]);
+    expect(h.store.getServer("a")?.deviceCheckPending).toBeUndefined();
+    expect(h.logger.logged("info", "device check done")).toEqual([
+      { serverId: "a", cause: "repaired", checked: 2, removed: 1, failed: 0 },
+    ]);
+    // The removed device's client tracking went with it.
+    expect(h.clientFor("a").untrackEntity).toHaveBeenCalledWith(1);
+  });
+
+  it("a re-pair while disconnected stays owed, and the check runs after the reconnect's pass", async () => {
+    const gone = new Set<number>();
+    const h = await checkCore(
+      { entities: [makeEntity("a", 1), makeEntity("a", 2)] },
+      {
+        answer: async (id) => {
+          if (gone.has(id)) throw notFound(id);
+          return exists(id);
+        },
+      },
+    );
+    await h.core.connectServer("a");
+    const client = h.clientFor("a");
+    client.emit("disconnected", { code: 1006, reason: "gone" });
+    gone.add(2);
+
+    await h.repair();
+    expect(h.store.getServer("a")?.deviceCheckPending).toBe(true);
+    expect(h.removed).toEqual([]);
+
+    client.connected = true;
+    client.emit("connected");
+    await settle();
+
+    expect(h.core.listEntities("a").map((e) => e.entityId)).toEqual([1]);
+    expect(h.cleared.map((c) => c.cause)).toEqual(["repaired"]);
+    expect(h.store.getServer("a")?.deviceCheckPending).toBeUndefined();
+  });
+
+  it("a re-pair with new credentials checks on the new client, after its pass", async () => {
+    const h = await checkCore(
+      { entities: [makeEntity("a", 1)] },
+      {
+        answer: async (id) =>
+          id === 1 && h.clients.length > 1 ? Promise.reject(notFound(id)) : exists(id),
+      },
+    );
+    await h.core.connectServer("a");
+
+    h.fcm.emit("serverPairing", makePairing({ id: "a", playerToken: "tok-new" }));
+    await settle();
+    expect(h.store.getServer("a")?.deviceCheckPending).toBe(true);
+    await h.core.connectServer("a"); // what the coordinator does on serverPaired
+    await settle();
+
+    expect(h.clients).toHaveLength(2);
+    expect(h.core.listEntities("a")).toEqual([]);
+    expect(h.cleared).toHaveLength(1);
+    expect(h.store.getServer("a")?.deviceCheckPending).toBeUndefined();
+  });
+
+  it("a re-pair while a pass is running waits for the pass, then checks once", async () => {
+    const hold = deferred<EntityInfo>();
+    let holding = false;
+    const h = await checkCore(
+      { entities: [makeEntity("a", 1)] },
+      { answer: async (id) => (holding ? hold.promise : exists(id)) },
+    );
+    await h.core.connectServer("a");
+    const client = h.clientFor("a");
+    holding = true;
+    void h.core.connectServer("a"); // a second pass on the same socket, held open
+    await settle();
+    const getInfoCalls = client.getInfo.mock.calls.length;
+
+    await h.repair();
+    expect(client.getInfo.mock.calls.length).toBe(getInfoCalls);
+
+    holding = false;
+    hold.resolve({ entityId: 1, type: "switch", value: false, items: [] });
+    await settle();
+    expect(client.getInfo.mock.calls.length).toBe(getInfoCalls + 1);
+    expect(h.store.getServer("a")?.deviceCheckPending).toBeUndefined();
+    expect(h.logger.logged("info", "device check done")).toHaveLength(1);
+  });
+
+  it("the first wipe date seen is only stored: nothing is removed", async () => {
+    const h = await checkCore(
+      { entities: [makeEntity("a", 1)] },
+      { wipeTime: () => 1_000, answer: async (id) => Promise.reject(notFound(id)) },
+    );
+    await h.core.connectServer("a");
+    await settle();
+
+    expect(h.store.getServer("a")?.wipeTime).toBe(1_000);
+    expect(h.core.listEntities("a")).toHaveLength(1);
+    expect(h.removed).toEqual([]);
+    expect(h.cleared).toEqual([]);
+    expect(h.logger.logged("info", "server wipe date recorded")).toEqual([
+      { serverId: "a", wipeTime: 1_000 },
+    ]);
+    // Only the pass asked for the device.
+    expect(h.clientFor("a").getEntityInfo).toHaveBeenCalledOnce();
+  });
+
+  it("a changed wipe date removes only the devices not found, keeps the others, and never asks for a camera", async () => {
+    const h = await checkCore(
+      {
+        server: { wipeTime: 1_000 },
+        entities: [
+          makeEntity("a", 1, { label: "Front door" }),
+          makeEntity("a", 2, { entityType: "storageMonitor" }),
+          makeEntity("a", -5, { entityType: "camera", identifier: "CAM1" }),
+        ],
+      },
+      {
+        wipeTime: () => 2_000,
+        answer: async (id) => (id === 1 ? Promise.reject(notFound(id)) : exists(id)),
+      },
+    );
+    await h.core.connectServer("a");
+    await settle();
+
+    expect(h.core.listEntities("a").map((e) => e.entityId)).toEqual([2, -5]);
+    expect(h.cleared).toEqual([
+      {
+        serverId: "a",
+        serverName: "Server a",
+        cause: "wiped",
+        devices: [{ entityId: 1, entityType: "switch", label: "Front door" }],
+      },
+    ]);
+    expect(h.removed).toEqual([{ serverId: "a", entityId: 1, cause: "wiped" }]);
+    expect(h.store.getServer("a")?.wipeTime).toBe(2_000);
+    const asked = h.clientFor("a").getEntityInfo.mock.calls.map(([id]) => id);
+    expect(asked).not.toContain(-5);
+    expect(h.logger.logged("info", "device check done")).toEqual([
+      { serverId: "a", cause: "wiped", checked: 2, removed: 1, failed: 0 },
+    ]);
+  });
+
+  it("another error keeps the device, the old wipe date and the check owed; the next connect completes it", async () => {
+    let flaky = true;
+    const h = await checkCore(
+      { server: { wipeTime: 1_000 }, entities: [makeEntity("a", 1), makeEntity("a", 2)] },
+      {
+        wipeTime: () => 2_000,
+        answer: async (id) => {
+          if (id === 1) throw notFound(id);
+          if (flaky) throw new ConnectionError("timed out");
+          return exists(id);
+        },
+      },
+    );
+    await h.core.connectServer("a");
+    await settle();
+
+    expect(h.core.listEntities("a").map((e) => e.entityId)).toEqual([2]);
+    expect(h.store.getServer("a")?.wipeTime).toBe(1_000);
+    expect(h.cleared.map((c) => c.devices.map((d) => d.entityId))).toEqual([[1]]);
+    expect(h.logger.logged("info", "device check incomplete: owed at the next connect")).toEqual([
+      { serverId: "a", cause: "wiped", checked: 2, removed: 1, failed: 1 },
+    ]);
+
+    flaky = false;
+    await h.clientFor("a").simulateAutoReconnect();
+    await settle();
+
+    expect(h.core.listEntities("a").map((e) => e.entityId)).toEqual([2]);
+    expect(h.store.getServer("a")?.wipeTime).toBe(2_000);
+    // Nothing more was removed, so nothing more is named.
+    expect(h.cleared).toHaveLength(1);
+  });
+
+  it("a re-pair's check cut short by another error stays owed", async () => {
+    const h = await checkCore(
+      { entities: [makeEntity("a", 1)] },
+      { answer: async () => Promise.reject(new ConnectionError("timed out")) },
+    );
+    await h.core.connectServer("a");
+    await h.repair();
+
+    expect(h.core.listEntities("a")).toHaveLength(1);
+    expect(h.store.getServer("a")?.deviceCheckPending).toBe(true);
+    expect(h.cleared).toEqual([]);
+  });
+
+  it("a check overtaken by a new socket is abandoned, owed, and runs again after that socket's pass", async () => {
+    let hold: ReturnType<typeof deferred<EntityInfo>> | undefined;
+    const h = await checkCore(
+      { entities: [makeEntity("a", 1), makeEntity("a", 2)] },
+      {
+        answer: async (id) => {
+          if (hold && id === 1) return hold.promise;
+          if (id === 2) throw notFound(id);
+          return exists(id);
+        },
+      },
+    );
+    await h.core.connectServer("a");
+    const client = h.clientFor("a");
+    const held = deferred<EntityInfo>();
+    hold = held;
+    await h.repair();
+    // The check is waiting on device 1; a new socket opens meanwhile.
+    expect(h.logger.logged("info", "device check started")).toHaveLength(1);
+    hold = undefined;
+    client.emit("disconnected", { code: 1006, reason: "" });
+    client.connected = true;
+    client.emit("connected");
+    held.resolve({ entityId: 1, type: "switch", value: false, items: [] });
+    await settle();
+
+    expect(h.logger.logged("info", "device check abandoned")).toEqual([
+      expect.objectContaining({ serverId: "a", why: "new connection" }),
+    ]);
+    expect(h.logger.logged("info", "device check started")).toHaveLength(2);
+    expect(h.core.listEntities("a").map((e) => e.entityId)).toEqual([1]);
+    expect(h.cleared.map((c) => c.cause)).toEqual(["repaired"]);
+    expect(h.store.getServer("a")?.deviceCheckPending).toBeUndefined();
+  });
+
+  it("a device not found on a plain reconnect (a raid) is never removed", async () => {
+    const h = await checkCore(
+      { server: { wipeTime: 1_000 }, entities: [makeEntity("a", 1)] },
+      { wipeTime: () => 1_000, answer: async (id) => Promise.reject(notFound(id)) },
+    );
+    await h.core.connectServer("a");
+    await h.clientFor("a").simulateAutoReconnect();
+    await settle();
+
+    expect(h.core.listEntities("a")).toHaveLength(1);
+    expect(h.removed).toEqual([]);
+    expect(h.cleared).toEqual([]);
+    expect(h.logger.logged("info", "device check started")).toEqual([]);
+  });
+
+  it("a server that sends no wipe date (0) compares nothing and keeps the stored one", async () => {
+    const h = await checkCore(
+      { server: { wipeTime: 1_000 }, entities: [makeEntity("a", 1)] },
+      { wipeTime: () => 0, answer: async (id) => Promise.reject(notFound(id)) },
+    );
+    await h.core.connectServer("a");
+    await settle();
+
+    expect(h.core.listEntities("a")).toHaveLength(1);
+    expect(h.store.getServer("a")?.wipeTime).toBe(1_000);
+  });
+
+  it("a re-pair's check stores the wipe date once it completes", async () => {
+    const h = await checkCore({ entities: [makeEntity("a", 1)] }, { wipeTime: () => 3_000 });
+    await h.core.connectServer("a");
+    // The first date seen was stored at the connect; then a wipe and a re-pair.
+    expect(h.store.getServer("a")?.wipeTime).toBe(3_000);
+    await h.repair();
+    expect(h.store.getServer("a")).toMatchObject({ wipeTime: 3_000 });
+    expect(h.store.getServer("a")?.deviceCheckPending).toBeUndefined();
+  });
+
+  it("a getInfo that fails leaves the check owed", async () => {
+    const h = await checkCore({ entities: [makeEntity("a", 1)] });
+    await h.core.connectServer("a");
+    h.clientFor("a").getInfo.mockRejectedValueOnce(new ConnectionError("timed out"));
+    await h.repair();
+
+    expect(h.store.getServer("a")?.deviceCheckPending).toBe(true);
+    expect(h.logger.warned("device check: getInfo failed")).toBe(true);
+  });
+
+  it("a check running when the server is removed is abandoned and names nothing", async () => {
+    const held = deferred<EntityInfo>();
+    let holding = false;
+    const h = await checkCore(
+      { entities: [makeEntity("a", 1), makeEntity("a", 2)] },
+      {
+        answer: async (id) => {
+          if (holding && id === 1) return held.promise;
+          throw notFound(id);
+        },
+      },
+    );
+    await h.core.connectServer("a").catch(() => {});
+    holding = true;
+    await h.repair();
+    const removed: unknown[] = [];
+    h.core.on("serverRemoved", (e) => removed.push(e));
+
+    await h.core.removeServer("a");
+    held.resolve({ entityId: 1, type: "switch", value: false, items: [] });
+    await settle();
+
+    expect(removed).toHaveLength(1);
+    expect(h.removed).toEqual([]);
+    expect(h.cleared).toEqual([]);
+    expect(h.logger.logged("info", "device check abandoned")).toEqual([
+      expect.objectContaining({ serverId: "a", why: "server removed" }),
+    ]);
+  });
+
+  it("a check running at a stop is abandoned, and stays owed", async () => {
+    const held = deferred<EntityInfo>();
+    let holding = false;
+    const h = await checkCore(
+      { entities: [makeEntity("a", 1)] },
+      { answer: async (id) => (holding ? held.promise : exists(id)) },
+    );
+    await h.core.connectServer("a");
+    holding = true;
+    await h.repair();
+
+    await h.core.stop();
+    held.reject(notFound(1));
+    await settle();
+
+    expect(h.core.listEntities("a")).toHaveLength(1);
+    expect(h.store.getServer("a")?.deviceCheckPending).toBe(true);
+    expect(h.logger.logged("info", "device check abandoned")).toEqual([
+      expect.objectContaining({ serverId: "a", why: "Conduit stopped" }),
+    ]);
   });
 });

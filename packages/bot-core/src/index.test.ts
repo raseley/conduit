@@ -3,6 +3,8 @@ import { EventEmitter } from "node:events";
 import type { DeviceCandidate, PushStatus } from "@conduit/fcm";
 import { describe, it, expect, vi } from "vitest";
 
+import { EntityNotFoundError } from "@conduit/rustplus-client";
+
 import {
   ALARM_FRAME_WINDOW_MS,
   BotCore,
@@ -229,7 +231,11 @@ describe("@conduit/bot-core", () => {
     await core.start();
 
     const seen: PairedServer[] = [];
-    core.on("serverPaired", (s) => seen.push(s));
+    const infos: { repaired: boolean }[] = [];
+    core.on("serverPaired", (s, info) => {
+      seen.push(s);
+      infos.push(info);
+    });
 
     const push: PairingNotification = {
       type: "server",
@@ -247,6 +253,159 @@ describe("@conduit/bot-core", () => {
 
     expect(store.getServer("uuid-1")?.name).toBe("Paired");
     expect(seen[0]!.ip).toBe("5.6.7.8");
+    expect(infos).toEqual([{ repaired: false }]);
+    // A new server owes no device check.
+    expect(store.getServer("uuid-1")?.deviceCheckPending).toBeUndefined();
+  });
+
+  it("a pairing of a server already held is a re-pair: kept, and a device check owed", async () => {
+    const { store, fcm, core } = setup({
+      servers: [{ ...SERVER, wipeTime: 1_733_000_000 }],
+    });
+    await core.start();
+    const infos: { repaired: boolean }[] = [];
+    core.on("serverPaired", (_s, info) => infos.push(info));
+
+    fcm.emit("serverPairing", {
+      type: "server",
+      id: SERVER.id,
+      name: SERVER.name,
+      desc: SERVER.desc,
+      playerId: SERVER.playerId,
+      playerToken: SERVER.playerToken,
+      receivedAt: 1_000,
+    } satisfies PairingNotification);
+    await vi.waitFor(() => expect(infos).toHaveLength(1));
+
+    expect(infos).toEqual([{ repaired: true }]);
+    expect(store.getServer(SERVER.id)).toMatchObject({
+      wipeTime: 1_733_000_000,
+      deviceCheckPending: true,
+    });
+  });
+
+  it("a pairing of another server keeps the one already held", async () => {
+    const { store, fcm, core } = setup({ servers: [SERVER] });
+    await core.start();
+    fcm.emit("serverPairing", {
+      type: "server",
+      id: "srv-2",
+      name: "Other",
+      desc: "",
+      playerId: SERVER.playerId,
+      playerToken: "tok-2",
+      receivedAt: 1_000,
+    } satisfies PairingNotification);
+    await vi.waitFor(() => expect(store.getServer("srv-2")).toBeDefined());
+
+    expect(core.listServers().map((s) => s.id)).toEqual([SERVER.id, "srv-2"]);
+  });
+
+  // ── removing a server ──────────────────────────────────────────────────────
+  it("removeServer disconnects it, forgets it and its devices, and emits serverRemoved", async () => {
+    const other: PairedServer = { ...SERVER, id: "srv-2", name: "Other" };
+    const alarm: PairedEntity = { serverId: SERVER.id, entityId: 7, entityType: "alarm" };
+    const keep: PairedEntity = { serverId: "srv-2", entityId: 9, entityType: "switch" };
+    const { store, fake, core } = setup({
+      servers: [{ ...SERVER, panelMessageIds: { server: "m1" } }, other],
+      entities: [alarm, keep],
+      credentials: makeStoredCreds(),
+    });
+    await core.start();
+    await core.connectServer(SERVER.id);
+    const removed: { server: PairedServer; entities: PairedEntity[] }[] = [];
+    core.on("serverRemoved", (e) => removed.push(e));
+    const statuses: unknown[] = [];
+    core.on("serverStatusChanged", (e) => statuses.push(e));
+
+    await core.removeServer(SERVER.id);
+
+    expect(fake.disconnect).toHaveBeenCalledOnce();
+    expect(core.listServers().map((s) => s.id)).toEqual(["srv-2"]);
+    expect(store.listEntities(SERVER.id)).toEqual([]);
+    expect(store.listEntities("srv-2")).toEqual([keep]);
+    // The snapshot, panel ids included, taken before the removal.
+    expect(removed).toEqual([
+      { server: { ...SERVER, panelMessageIds: { server: "m1" } }, entities: [alarm] },
+    ]);
+    expect(statuses).toEqual([]);
+    expect(core.isServerConnected(SERVER.id)).toBe(false);
+    expect(core.getServerStatus(SERVER.id)).toEqual({ status: "offline" });
+
+    // Unknown (and already removed) ids are a no-op.
+    await core.removeServer(SERVER.id);
+    await core.removeServer("ghost");
+    expect(removed).toHaveLength(1);
+  });
+
+  // ── devices cleared after a re-pair or a wipe ──────────────────────────────
+  it("a re-pair removes only the devices the server says no longer exist, and names them", async () => {
+    const gone: PairedEntity = {
+      serverId: SERVER.id,
+      entityId: 7,
+      entityType: "alarm",
+      label: "Core TC",
+    };
+    const kept: PairedEntity = { serverId: SERVER.id, entityId: 8, entityType: "switch" };
+    const { store, fcm, fake, core } = setup({
+      servers: [SERVER],
+      entities: [gone, kept],
+      credentials: makeStoredCreds(),
+    });
+    await core.start();
+    await core.connectServer(SERVER.id);
+    fake.getEntityInfo.mockImplementation(async (entityId: number) => {
+      if (entityId === 7) throw new EntityNotFoundError(`entity ${entityId} not found`);
+      return { entityId, type: "switch", value: false, items: [] };
+    });
+    const removedEvents: unknown[] = [];
+    core.on("entityRemoved", (e) => removedEvents.push(e));
+    const cleared: unknown[] = [];
+    core.on("devicesCleared", (e) => cleared.push(e));
+
+    fcm.emit("serverPairing", {
+      type: "server",
+      id: SERVER.id,
+      name: SERVER.name,
+      desc: SERVER.desc,
+      playerId: SERVER.playerId,
+      playerToken: SERVER.playerToken,
+      receivedAt: 1_000,
+    } satisfies PairingNotification);
+    await vi.waitFor(() => expect(cleared).toHaveLength(1));
+
+    expect(store.listEntities(SERVER.id)).toEqual([kept]);
+    expect(removedEvents).toEqual([{ serverId: SERVER.id, entityId: 7, cause: "repaired" }]);
+    expect(cleared).toEqual([
+      {
+        serverId: SERVER.id,
+        serverName: SERVER.name,
+        cause: "repaired",
+        devices: [{ entityId: 7, entityType: "alarm", label: "Core TC" }],
+      },
+    ]);
+    expect(store.getServer(SERVER.id)?.deviceCheckPending).toBeUndefined();
+  });
+
+  it("a connect that sees the wipe date changed removes the devices that no longer exist", async () => {
+    const gone: PairedEntity = { serverId: SERVER.id, entityId: 7, entityType: "switch" };
+    const { store, fake, core } = setup({
+      servers: [{ ...SERVER, wipeTime: 1_000 }],
+      entities: [gone],
+      credentials: makeStoredCreds(),
+    });
+    fake.getInfo.mockResolvedValue({ wipeTime: 2_000 } as never);
+    fake.getEntityInfo.mockRejectedValue(new EntityNotFoundError("entity 7 not found"));
+    const cleared: { cause: string }[] = [];
+    core.on("devicesCleared", (e) => cleared.push(e));
+    await core.start();
+
+    await core.connectServer(SERVER.id);
+    await vi.waitFor(() => expect(cleared).toHaveLength(1));
+
+    expect(cleared[0]!.cause).toBe("wiped");
+    expect(store.listEntities(SERVER.id)).toEqual([]);
+    expect(store.getServer(SERVER.id)?.wipeTime).toBe(2_000);
   });
 
   it("fcm entityPairing → PairedEntity persisted + entityPaired emitted", async () => {

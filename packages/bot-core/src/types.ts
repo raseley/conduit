@@ -93,7 +93,28 @@ export interface PairedServer {
    * has none, and in state files that predate groups.
    */
   switchGroups?: SwitchGroup[];
+  /**
+   * The server's wipe date as its `getInfo` last reported it (`AppInfo.wipeTime`,
+   * stored as given), kept so a connect can see that the map was wiped and check
+   * which devices still exist. Written only once a device check has completed
+   * (or, the first time one is seen, as is). Absent until a non-zero value was
+   * seen, and in state files that predate it.
+   */
+  wipeTime?: number;
+  /**
+   * A device check is owed: the server was re-paired, and the check of which
+   * of its devices still exist has not completed yet. Cleared when it has.
+   * Absent otherwise.
+   */
+  deviceCheckPending?: true;
 }
+
+/**
+ * Why devices were cleared from a server: it was re-paired (`repaired`), or a
+ * connect saw its wipe date change (`wiped`). The only two moments Conduit
+ * removes a device the server says no longer exists.
+ */
+export type DeviceClearCause = "repaired" | "wiped";
 
 /**
  * A named set of paired switches on one server, actuated together.

@@ -77,6 +77,7 @@ import type { StateStore } from "./store.js";
 import type {
   AlarmNotificationLevel,
   AppConfig,
+  DeviceClearCause,
   LegacyPanelIds,
   PairedEntity,
   PairedServer,
@@ -281,15 +282,38 @@ export interface ServerStatus {
  * Each carries the `serverId` so the adapter can route to the right panel.
  */
 export interface BotCoreEventMap {
-  /** A server was paired (fcm `serverPairing`) and persisted. */
-  serverPaired: [PairedServer];
+  /**
+   * A server was paired (fcm `serverPairing`) and persisted. `repaired` is
+   * whether its id was already held: a re-pair of a server Conduit keeps,
+   * rather than a new server beside the others. A pairing never removes a
+   * server (that is {@link BotCore.removeServer}, on the operator's word).
+   */
+  serverPaired: [PairedServer, { repaired: boolean }];
+  /**
+   * A server was removed (via {@link BotCore.removeServer}): its client is
+   * gone, and it and its devices are already gone from `listServers` and
+   * `listEntities`. Carries the snapshot taken before the removal (the server,
+   * its panel message ids included, and its devices) so the adapter can delete
+   * its panels and say what is no longer watched. Emitted once per removal;
+   * no event names the server afterwards.
+   */
+  serverRemoved: [{ server: PairedServer; entities: PairedEntity[] }];
   /** An entity was paired (fcm `entityPairing`) and persisted. */
   entityPaired: [PairedEntity];
   /**
-   * An entity was removed from state (via {@link BotCore.removeEntity}). It is
-   * already gone from `listEntities` by the time this fires.
+   * An entity was removed from state (via {@link BotCore.removeEntity}, or by
+   * a device check). It is already gone from `listEntities` by the time this
+   * fires. `cause` is set only when a device check removed it (the server said
+   * it no longer exists after a re-pair or a wipe): `devicesCleared` then names
+   * it with the others, so the adapter writes no line of its own for it.
    */
-  entityRemoved: [{ serverId: string; entityId: number }];
+  entityRemoved: [{ serverId: string; entityId: number; cause?: DeviceClearCause }];
+  /**
+   * A device check removed at least one device the server says no longer
+   * exists (see {@link DevicesCleared}). Emitted once per check, after each
+   * device's own `entityRemoved`.
+   */
+  devicesCleared: [DevicesCleared];
   /**
    * A Rust+ alarm push is to be shown in `#conduit-log` (see
    * {@link AlarmPushShown}). The game server connection is the alarm alert
@@ -395,6 +419,19 @@ export interface BotCoreEventMap {
    * due; one not recorded stays due, for the adapter's next ready hook.
    */
   pushNoticeDue: [PushNotice];
+}
+
+/**
+ * The devices one device check removed from a server: the ones the server said
+ * no longer exist, at a re-pair (`repaired`) or at the first connect after its
+ * wipe date changed (`wiped`). Ids and the operator's labels, for one
+ * `#conduit-log` line naming each.
+ */
+export interface DevicesCleared {
+  serverId: string;
+  serverName: string;
+  cause: DeviceClearCause;
+  devices: { entityId: number; entityType: PairedEntity["entityType"]; label?: string }[];
 }
 
 /** Options for {@link BotCore.recoverPush}. */
@@ -659,6 +696,23 @@ export class BotCore extends EventEmitter {
   private lastRenewalNotice: AuthRenewalNotice | undefined;
   /** In-flight {@link connectServer} attempts by server id, shared by overlapping calls. */
   private readonly connecting = new Map<string, Promise<void>>();
+  /** In-flight {@link removeServer} runs by server id, shared by overlapping calls. */
+  private readonly removing = new Map<string, Promise<void>>();
+  /**
+   * How many times each server has been removed. Work that spans a wait for one
+   * server (a {@link connectServer}, a re-subscription pass, a device check)
+   * records it and, once the server has been removed, builds and reports
+   * nothing more for it: the removal has already cleared everything it held.
+   * Kept after the removal, so a server paired again under the same id starts
+   * from a count no earlier work recorded.
+   */
+  private readonly removals = new Map<string, number>();
+  /**
+   * The device check running for each server (see {@link requestDeviceCheck}),
+   * and whether another trigger came while it ran: one check per server at a
+   * time, and a trigger that lands mid-check runs the check again after it.
+   */
+  private readonly deviceChecks = new Map<string, { again: boolean }>();
   private readonly log: Logger;
   private readonly pushover: PushoverNotifier;
 
@@ -876,6 +930,9 @@ export class BotCore extends EventEmitter {
     }
     this.connection.clear();
     this.pairedThisSession.clear();
+    // A device check still running is abandoned at its next step (it records
+    // the stop epoch); its pending flag stays for the next connect.
+    this.deviceChecks.clear();
     // A held alarm push is dropped, unresolved (see dropAllHeldAlarmPushes);
     // the record and flags belong to this session's lines.
     this.dropAllHeldAlarmPushes("Conduit is stopping");
@@ -926,6 +983,7 @@ export class BotCore extends EventEmitter {
     // The host always runs stop() first, which drops them; this is for safety,
     // so no backstop fires after the wipe and shows a push for a server gone.
     this.dropAllHeldAlarmPushes("Conduit is being reset");
+    this.deviceChecks.clear();
     this.frameRecords.clear();
     this.alarmFlags.clear();
     this.log.info({}, "bot-core: state reset");
@@ -2778,8 +2836,19 @@ export class BotCore extends EventEmitter {
   }
 
   private async connectServerOnce(serverId: string): Promise<void> {
+    // A server on its way out gets no new client (see removeServer).
+    if (this.removing.has(serverId)) {
+      throw new StateError(`Server ${serverId} is being removed`);
+    }
     const server = this.store.getServer(serverId);
     if (!server) throw new StateError(`Unknown server: ${serverId}`);
+    // A removal that lands during any wait below has already dropped whatever
+    // client this server had and cleared its status: this attempt is abandoned
+    // there, so it leaves no client (and no status) behind for a server gone.
+    const removals = this.removalCount(serverId);
+    const removed = (): boolean => this.removalCount(serverId) !== removals;
+    const removedError = (cause?: unknown): StateError =>
+      new StateError(`Server ${serverId} was removed while connecting`, { cause });
     // The first connect of this session counts as a fresh drop (a stop clears
     // every status, so the next start counts again).
     this.markConnecting(serverId);
@@ -2792,6 +2861,7 @@ export class BotCore extends EventEmitter {
     if (epoch !== this.stopEpoch) {
       throw new StateError(`Conduit was stopped while connecting to server ${serverId}`);
     }
+    if (removed()) throw removedError();
     this.companionAuthToken = credentials?.fcm.steamAuthToken;
 
     let managed = this.clients.get(serverId);
@@ -2832,15 +2902,24 @@ export class BotCore extends EventEmitter {
     try {
       await managed.client.connect();
     } catch (err) {
+      // The removal disconnected this client, which is what failed the connect.
+      if (removed()) throw removedError(err);
       // The client keeps trying by itself (and reports a token it gives up on
       // as `authRejected`). When it gets through, the `connected` handler has
       // to request the entities: this call no longer will.
       managed.needsResync = true;
       throw err;
     }
+    if (removed()) throw removedError();
     // After a disconnect, the `connected` handler has already started this
     // pass; joining it requests each entity once.
     await this.resyncInterest(managed);
+    if (removed()) throw removedError();
+  }
+
+  /** How many times a server has been removed (see {@link removals}). */
+  private removalCount(serverId: string): number {
+    return this.removals.get(serverId) ?? 0;
   }
 
   /**
@@ -2853,9 +2932,15 @@ export class BotCore extends EventEmitter {
    */
   private resyncInterest(managed: ManagedClient): Promise<void> {
     if (!managed.resync) {
-      managed.resync = this.reregisterInterest(managed).finally(() => {
-        managed.resync = null;
-      });
+      managed.resync = this.reregisterInterest(managed)
+        .finally(() => {
+          managed.resync = null;
+        })
+        .then((completed) => {
+          // A completed pass is one of the device check's two moments (it
+          // removes nothing unless the server was re-paired or wiped).
+          if (completed) this.requestDeviceCheck(managed.server.id);
+        });
     }
     return managed.resync;
   }
@@ -2880,10 +2965,16 @@ export class BotCore extends EventEmitter {
    * An entity the server says cannot be reached (`EntityNotFoundError`) leaves
    * the interest set, as it leaves the client's tracked set: neither layer
    * requests it again until something asks for it ({@link getEntity}). Its
-   * persisted entity and panel stay: removing a device is the operator's call.
+   * persisted entity and panel stay: a device is removed only by the operator,
+   * or by the device check after a re-pair or a wipe ({@link checkDevices}).
+   *
+   * Resolves `true` once a pass has completed on the live socket, `false` when
+   * the server was removed meanwhile (the pass then stops where it is).
    */
-  private async reregisterInterest(managed: ManagedClient): Promise<void> {
+  private async reregisterInterest(managed: ManagedClient): Promise<boolean> {
     const serverId = managed.server.id;
+    const removals = this.removalCount(serverId);
+    const removed = (): boolean => this.removalCount(serverId) !== removals;
     if (!managed.seeded) {
       managed.seeded = true;
       for (const e of this.store.listEntities(serverId)) {
@@ -2898,7 +2989,7 @@ export class BotCore extends EventEmitter {
       let failed = 0;
       let done = 0;
       for (const entityId of [...managed.interest]) {
-        if (overtaken()) break;
+        if (overtaken() || removed()) break;
         done += 1;
         let info: EntityInfo;
         try {
@@ -2909,11 +3000,20 @@ export class BotCore extends EventEmitter {
           this.log.warn({ err, serverId, entityId }, "re-subscribe getEntityInfo failed");
           continue;
         }
+        // Nothing more is reported for a server removed meanwhile.
+        if (removed()) break;
         if (!overtaken()) this.changeAlarmWatch(serverId, () => managed.live.add(entityId));
         // Arm-on-connect: a switch already sitting in its trigger state should
         // begin its auto-revert countdown immediately, not wait for a toggle.
         this.evaluateAutoTimer(serverId, entityId, info.value ?? false);
         this.emitEvent("entityRefreshed", { serverId, entityId, info });
+      }
+      if (removed()) {
+        this.log.info(
+          { serverId, requested, done },
+          "rust+ re-subscription stopped: server removed",
+        );
+        return false;
       }
       if (overtaken()) {
         this.log.info(
@@ -2931,7 +3031,7 @@ export class BotCore extends EventEmitter {
         { serverId, requested, refreshed: requested - failed, failed },
         "rust+ entities re-subscribed",
       );
-      return;
+      return true;
     }
   }
 
@@ -3003,6 +3103,18 @@ export class BotCore extends EventEmitter {
    * the entity is unknown.
    */
   async removeEntity(serverId: string, entityId: number): Promise<void> {
+    await this.forgetEntity(serverId, entityId);
+  }
+
+  /**
+   * {@link removeEntity}, with the device check's cause when the check removed
+   * it (carried on `entityRemoved`).
+   */
+  private async forgetEntity(
+    serverId: string,
+    entityId: number,
+    cause?: DeviceClearCause,
+  ): Promise<void> {
     const entity = this.store.getEntity(serverId, entityId);
     if (!entity) return;
 
@@ -3026,9 +3138,65 @@ export class BotCore extends EventEmitter {
 
     await this.store.removeEntity(serverId, entityId);
     await this.dropFromSwitchGroups(serverId, entityId);
-    this.emitEvent("entityRemoved", { serverId, entityId });
+    this.emitEvent("entityRemoved", { serverId, entityId, ...(cause ? { cause } : {}) });
     // Its last alarm gone, an offline server is no longer an alarm server.
     if (entity.entityType === "alarm") this.updateDueNotice();
+  }
+
+  /**
+   * Forget a paired server entirely, on the operator's word (Discord's prompt
+   * on a new server's pairing, or "Forget this server"): its client is dropped
+   * and disconnected; its auto-revert timers, connection status and grace
+   * timer, frame record, held alarm pushes, alarm flag and any device check are
+   * cleared; then it is removed from the store with its devices. Emits
+   * `serverRemoved` with what it held (taken before anything changed), and no
+   * event names it afterwards. A {@link connectServer} in flight for it is
+   * abandoned with a `StateError` and leaves no client behind. A no-op for an
+   * unknown id; overlapping calls share one run.
+   */
+  removeServer(serverId: string): Promise<void> {
+    const inFlight = this.removing.get(serverId);
+    if (inFlight) return inFlight;
+    const server = this.store.getServer(serverId);
+    if (!server) return Promise.resolve();
+    const run = this.removeServerOnce(server).finally(() => {
+      this.removing.delete(serverId);
+    });
+    this.removing.set(serverId, run);
+    return run;
+  }
+
+  private async removeServerOnce(server: PairedServer): Promise<void> {
+    const serverId = server.id;
+    const entities = this.store.listEntities(serverId);
+    // Before any wait: a connect, a re-subscription pass or a device check in
+    // flight for this server stops at its next step (see removals).
+    this.removals.set(serverId, this.removalCount(serverId) + 1);
+    this.log.info({ serverId, devices: entities.length }, "server removal started");
+    // Its status goes first, and silently: the client's drop below must not
+    // report the server reconnecting (and then offline) on its way out.
+    const entry = this.connection.get(serverId);
+    if (entry?.graceTimer !== undefined) this.timers.clearTimer(entry.graceTimer);
+    this.connection.delete(serverId);
+    // A held push waited on a broadcast from a line that is going: dropped,
+    // unresolved, as at a stop (no line can name a server that is gone).
+    for (const held of this.takeHeldAlarmPushes(serverId)) {
+      this.logAlarmPush("droppedUnresolved", held.alarm, { why: "server removed" });
+    }
+    this.frameRecords.delete(serverId);
+    this.alarmFlags.delete(serverId);
+    this.pairedThisSession.delete(serverId);
+    this.deviceChecks.delete(serverId);
+    this.clearAutoTimersForServer(serverId);
+    await this.dropClient(serverId, "server removed");
+    await this.store.removeServer(serverId);
+    this.log.info(
+      { serverId, devices: entities.length, panels: Boolean(server.panelMessageIds) },
+      "server removed",
+    );
+    this.emitEvent("serverRemoved", { server, entities });
+    // An offline alarm server a push notice names may have gone.
+    this.updateDueNotice();
   }
 
   /**
@@ -3866,6 +4034,194 @@ export class BotCore extends EventEmitter {
     }
   }
 
+  // ── the device check (devices that vanished after a re-pair or a wipe) ──────
+  //
+  // Devices are removed at two moments only: a re-pair of the same server (the
+  // operator's own act: `deviceCheckPending`), and a connect that sees the
+  // server's wipe date changed from the stored one. Never at a plain reconnect:
+  // a device blown up in a raid while Conduit was away also answers
+  // `EntityNotFound`, and removing it then would look like Conduit losing the
+  // operator's devices. Only a device the server says no longer exists goes; a
+  // device whose request fails any other way is kept, and the check is owed
+  // again at the next connect.
+
+  /**
+   * Run the device check for a server, or, while one is running, run it again
+   * once that one ends. It runs only on a live socket whose re-subscription
+   * pass has completed and with no pass running: otherwise that pass's end asks
+   * again (see {@link resyncInterest}).
+   */
+  private requestDeviceCheck(serverId: string): void {
+    const running = this.deviceChecks.get(serverId);
+    if (running) {
+      running.again = true;
+      return;
+    }
+    const state = { again: false };
+    this.deviceChecks.set(serverId, state);
+    void this.runDeviceChecks(serverId, state);
+  }
+
+  private async runDeviceChecks(serverId: string, state: { again: boolean }): Promise<void> {
+    try {
+      do {
+        state.again = false;
+        const managed = this.clients.get(serverId);
+        if (!managed?.client.connected) return;
+        if (managed.resync || managed.resubscribedOpens !== managed.opens) return;
+        await this.checkDevices(managed);
+        // A stop or the server's removal forgets the run: it ends here.
+      } while (state.again && this.deviceChecks.get(serverId) === state);
+    } catch (err) {
+      this.log.warn({ err, serverId }, "device check failed");
+    } finally {
+      if (this.deviceChecks.get(serverId) === state) this.deviceChecks.delete(serverId);
+    }
+  }
+
+  /**
+   * The device check on one socket. Reads the server's wipe date (`getInfo`);
+   * 0 means the server sent none, and nothing is compared. The first date seen
+   * is only stored. A date that differs from the stored one makes the check
+   * due (`wiped`), as does a re-pair (`deviceCheckPending`, `repaired`). When
+   * due, each stored device except cameras is requested: `EntityNotFoundError`
+   * removes it, any other error keeps it and leaves the check owed. Only when
+   * every device answered is the pending flag cleared and the new wipe date
+   * stored: a check cut short must run again, and a changed date stored
+   * before its check completed would hide the wipe from the next connect.
+   *
+   * Abandoned (owing what it owed) when a new socket opens, the server is
+   * removed, or Conduit stops or resets.
+   */
+  private async checkDevices(managed: ManagedClient): Promise<void> {
+    const serverId = managed.server.id;
+    const opens = managed.opens;
+    const stopEpoch = this.stopEpoch;
+    const resetEpoch = this.resetEpoch;
+    const removals = this.removalCount(serverId);
+    const abandonedBy = (): string | undefined => {
+      if (this.stopEpoch !== stopEpoch) return "Conduit stopped";
+      if (this.resetEpoch !== resetEpoch) return "Conduit reset";
+      if (this.removalCount(serverId) !== removals) return "server removed";
+      if (managed.opens !== opens || this.clients.get(serverId) !== managed) {
+        return "new connection";
+      }
+      return undefined;
+    };
+
+    let info: ServerInfo;
+    try {
+      info = await managed.client.getInfo();
+    } catch (err) {
+      this.log.warn({ err, serverId }, "device check: getInfo failed; left for the next connect");
+      return;
+    }
+    let why = abandonedBy();
+    if (why) {
+      this.log.info({ serverId, why }, "device check abandoned");
+      return;
+    }
+    const server = this.store.getServer(serverId);
+    if (!server) return;
+    // 0 (or absent): the server sent no wipe date, so there is nothing to compare.
+    const wipeTime = info.wipeTime > 0 ? info.wipeTime : undefined;
+    const wiped =
+      wipeTime !== undefined && server.wipeTime !== undefined && wipeTime !== server.wipeTime;
+    const cause: DeviceClearCause | undefined = wiped
+      ? "wiped"
+      : server.deviceCheckPending
+        ? "repaired"
+        : undefined;
+    if (!cause) {
+      // The first wipe date seen is only recorded: with nothing to compare it
+      // to, a missing device may as well be a raid's.
+      if (wipeTime !== undefined && server.wipeTime === undefined) {
+        await this.changeServer(serverId, (s) => {
+          s.wipeTime = wipeTime;
+        });
+        this.log.info({ serverId, wipeTime }, "server wipe date recorded");
+      }
+      return;
+    }
+
+    // Cameras are addressed by an identifier, not an entity id the server can
+    // answer for, so there is no asking whether one still exists.
+    const devices = this.store.listEntities(serverId).filter((e) => e.entityType !== "camera");
+    this.log.info(
+      {
+        serverId,
+        cause,
+        devices: devices.length,
+        ...(wiped ? { wipeTime, previousWipeTime: server.wipeTime } : {}),
+      },
+      "device check started",
+    );
+    const removed: PairedEntity[] = [];
+    let checked = 0;
+    let failed = 0;
+    for (const device of devices) {
+      why = abandonedBy();
+      if (why) break;
+      // The operator may have removed it meanwhile.
+      if (!this.store.getEntity(serverId, device.entityId)) continue;
+      checked += 1;
+      try {
+        await managed.client.getEntityInfo(device.entityId);
+      } catch (err) {
+        why = abandonedBy();
+        if (why) break;
+        if (err instanceof EntityNotFoundError) {
+          await this.forgetEntity(serverId, device.entityId, cause);
+          removed.push(device);
+        } else {
+          failed += 1;
+          this.log.warn(
+            { err, serverId, entityId: device.entityId },
+            "device check: getEntityInfo failed; device kept",
+          );
+        }
+      }
+    }
+    why ??= abandonedBy();
+    if (!why && failed === 0) {
+      await this.changeServer(serverId, (s) => {
+        delete s.deviceCheckPending;
+        if (wipeTime !== undefined) s.wipeTime = wipeTime;
+      });
+    }
+    const counts = { serverId, cause, checked, removed: removed.length, failed };
+    if (why) this.log.info({ ...counts, why }, "device check abandoned");
+    else if (failed > 0) this.log.info(counts, "device check incomplete: owed at the next connect");
+    else this.log.info(counts, "device check done");
+    // Devices already removed are named even when the check stopped early
+    // (each one's own entityRemoved said a check would), unless the server
+    // itself is gone.
+    const current = this.store.getServer(serverId);
+    if (removed.length > 0 && current) {
+      this.emitEvent("devicesCleared", {
+        serverId,
+        serverName: current.name,
+        cause,
+        devices: removed.map((e) => ({
+          entityId: e.entityId,
+          entityType: e.entityType,
+          ...(e.label !== undefined ? { label: e.label } : {}),
+        })),
+      });
+    }
+  }
+
+  /** Read a server afresh, change it, and store it; nothing when it is gone. */
+  private async changeServer(
+    serverId: string,
+    change: (server: PairedServer) => void,
+  ): Promise<void> {
+    const server = this.store.getServer(serverId);
+    if (!server) return;
+    change(server);
+    await this.store.upsertServer(server);
+  }
+
   /**
    * Disconnect and forget a server's client (its interest and auto-revert
    * timers go with it); the next {@link connectServer} builds a fresh one.
@@ -4064,6 +4420,10 @@ export class BotCore extends EventEmitter {
   }
 
   private async onServerPairing(n: PairingNotification): Promise<void> {
+    // A pairing that lands while its server is being removed waits for the
+    // removal, then pairs it afresh as a new server (a pairing never removes).
+    const removing = this.removing.get(n.id);
+    if (removing) await removing.catch(() => {});
     const existing = this.store.getServer(n.id);
     const server: PairedServer = {
       id: n.id,
@@ -4078,6 +4438,11 @@ export class BotCore extends EventEmitter {
       statusPanelMessageId: existing?.statusPanelMessageId,
       teamPanelMessageId: existing?.teamPanelMessageId,
       switchGroups: existing?.switchGroups,
+      wipeTime: existing?.wipeTime,
+      // A re-pair is one of the two moments devices the server no longer has
+      // are cleared (see checkDevices); owed until a check completes, so one
+      // cut short by a drop or a restart runs again at the next connect.
+      deviceCheckPending: existing ? true : undefined,
     };
     await this.store.upsertServer(server);
     // A new server's first connect (the host connects on serverPaired) is the
@@ -4095,7 +4460,11 @@ export class BotCore extends EventEmitter {
       existing !== undefined &&
       (existing.playerId !== server.playerId || existing.playerToken !== server.playerToken);
     if (credentialsChanged) await this.dropClient(server.id, "re-paired with new credentials");
-    this.emitEvent("serverPaired", server);
+    this.emitEvent("serverPaired", server, { repaired: existing !== undefined });
+    // A re-pair with unchanged credentials opens no new socket, so no
+    // re-subscription pass would come to run the check: run it now if the
+    // server is connected and no pass is running (else that pass's end runs it).
+    if (existing) this.requestDeviceCheck(server.id);
   }
 
   private async onEntityPairing(n: PairingNotification): Promise<void> {
@@ -4197,6 +4566,12 @@ export class BotCore extends EventEmitter {
       this.emitEvent("teamChat", { serverId: server.id, message });
     });
     client.on("connected", () => {
+      // Only the server's current client: one dropped (re-paired with new
+      // credentials, or its server removed) must not report the server back.
+      if (this.clients.get(server.id) !== managed) {
+        this.log.debug({ serverId: server.id }, "rust+ connected on a dropped client: ignored");
+        return;
+      }
       // After the client dropped a silent line, an open socket proves nothing
       // (that one opened too, then said nothing): stay `reconnecting`, its
       // grace still running, until the server sends a frame. The re-requests
@@ -4335,7 +4710,8 @@ const ALARM_PUSH_DECISION_TEXT: Record<AlarmPushDecision, string> = {
   hiddenAfterFrame: "hidden: a frame followed it on the watched line",
   shownAfterDrop: "shown: the line dropped while it was held",
   shownAfterBackstop: "shown: no frame came while it was held",
-  droppedUnresolved: "dropped unresolved: Conduit stopped or was reset while it was held",
+  droppedUnresolved:
+    "dropped unresolved: Conduit stopped or was reset, or its server was removed, while it was held",
 };
 
 /** The text and timings of an alarm push, as {@link AlarmPushShown} carries them. */

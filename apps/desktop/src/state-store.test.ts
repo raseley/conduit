@@ -106,6 +106,28 @@ describe("PersistentStateStore", { timeout: REAL_FS_TIMEOUT_MS }, () => {
     expect((await s2.getPersistentIds()).sort()).toEqual(["id1", "id2", "id3"]);
   });
 
+  it("round-trips a server's wipe date and owed device check across a reload", async () => {
+    const s1 = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+    await s1.load();
+    const checked: PairedServer = { ...makeServer("srv-a"), wipeTime: 1_733_400_000 };
+    const owed: PairedServer = {
+      ...makeServer("srv-b"),
+      wipeTime: 1_733_500_000,
+      deviceCheckPending: true,
+    };
+    await s1.upsertServer(checked);
+    await s1.upsertServer(owed);
+    await s1.upsertServer(makeServer("srv-c"));
+
+    const s2 = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+    await s2.load();
+    expect(s2.getServer("srv-a")).toEqual(checked);
+    expect(s2.getServer("srv-b")).toEqual(owed);
+    // A server that has neither (as in state files that predate them) reads without them.
+    expect(s2.getServer("srv-c")).not.toHaveProperty("wipeTime");
+    expect(s2.getServer("srv-c")).not.toHaveProperty("deviceCheckPending");
+  });
+
   it("round-trips the push recovery record (bot-core's bookkeeping) across a reload", async () => {
     const s1 = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
     await s1.load();

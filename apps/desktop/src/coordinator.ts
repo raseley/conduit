@@ -810,11 +810,19 @@ export class Coordinator {
       this.log.info({ health: level, previous }, "coordinator: push health changed");
       this.emitStatus();
     });
-    this.core.on("serverPaired", (server) => {
-      // Connect a server paired while we run (the wizard's pair step, or an
-      // in-game re-pair); otherwise it would sit idle until the next start.
-      // connectServer is idempotent for one already connected.
+    this.core.on("serverPaired", (server, { repaired }) => {
+      this.log.info({ serverId: server.id, repaired }, "coordinator: server paired");
+      // Connect a server paired while we run (the wizard's pair step, a new
+      // server paired in game beside the others, or an in-game re-pair);
+      // otherwise it would sit idle until the next start. connectServer is
+      // idempotent for one already connected.
       void this.connectPairedServer(server.id).then(() => this.emitStatus());
+    });
+    // A removed server is gone from listServers: re-emit so its tray row goes.
+    // bot-core sends no status change for it once it is removed.
+    this.core.on("serverRemoved", ({ server }) => {
+      this.log.info({ serverId: server.id }, "coordinator: server removed");
+      this.emitStatus();
     });
   }
 
