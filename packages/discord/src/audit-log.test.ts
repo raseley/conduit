@@ -23,6 +23,10 @@ import {
   formatOutage,
   auditPushBack,
   auditPushOffline,
+  auditServerRemoved,
+  auditDevicesCleared,
+  AUDIT_LINE_MAX,
+  PAIRED_OTHERS_NAMED,
 } from "./audit-log.js";
 
 // A fixed local-time instant so timestamp assertions are deterministic.
@@ -142,6 +146,9 @@ describe("audit-log formatters", () => {
       "[14:03:05] 🔴 Rusty offline",
     );
     expect(auditServerPaired({ time: t, name: "Rusty" })).toBe("[14:03:05] 🛰 Server paired: Rusty");
+    expect(auditServerPaired({ time: t, name: "Rusty", others: [] })).toBe(
+      "[14:03:05] 🛰 Server paired: Rusty",
+    );
     expect(auditEntityPaired({ time: t, label: "Front Door", entityType: "switch" })).toBe(
       "[14:03:05] ➕ Device paired: Front Door (switch)",
     );
@@ -318,5 +325,103 @@ describe("alarm push and alarm watch formatting", () => {
     expect(auditPushBack(base)).toBe(
       "[14:03:05] 🟢 Push notifications back after 29 min. Pairings, death notices and Rust+ alarm notifications sent meanwhile may arrive late.",
     );
+  });
+});
+
+describe("server names on lines, while several servers are held", () => {
+  it("leads with the server, escaped, its mass mentions broken", () => {
+    const line = auditEntityChange({
+      time: t,
+      label: "Door",
+      entityType: "alarm",
+      value: true,
+      serverName: "@everyone *Rust*",
+    });
+    expect(line).toBe('[14:03:05] 🔀 _@​everyone \\*Rust\\*_ · "Door" → ON');
+  });
+
+  it("names who removed a server, when anyone did, and what stops", () => {
+    expect(auditServerRemoved({ time: t, name: "Old", userId: "U1", alarms: 1 })).toBe(
+      "[14:03:05] 🗑️ **Old** removed by <@U1>: its panels are gone and its alarm is no longer watched.",
+    );
+    expect(auditServerRemoved({ time: t, name: "Old", alarms: 0 })).toBe(
+      "[14:03:05] 🗑️ **Old** removed: its panels are gone.",
+    );
+  });
+});
+
+describe("auditDevicesCleared", () => {
+  /** A device with a label near the longest a user can give, which escaping lengthens. */
+  const device = (i: number) => ({
+    entityId: 1000 + i,
+    entityType: "storageMonitor",
+    label: `Main *TC* upkeep box _${i}_ by the north gate and the airlock`,
+  });
+
+  it("names every device in one line when they fit", () => {
+    expect(
+      auditDevicesCleared({
+        time: t,
+        serverName: "Rusty",
+        cause: "wiped",
+        devices: [device(1), device(2)],
+      }),
+    ).toEqual([
+      "[14:03:05] 🧹 **Rusty** was wiped: Main \\*TC\\* upkeep box \\_1\\_ by the north gate and the airlock (storage monitor) and " +
+        "Main \\*TC\\* upkeep box \\_2\\_ by the north gate and the airlock (storage monitor) no longer exist there and were removed.",
+    ]);
+  });
+
+  it("splits a wipe of many devices into lines Discord accepts, naming each device once, in order", () => {
+    const devices = Array.from({ length: 40 }, (_, i) => device(i + 1));
+
+    const lines = auditDevicesCleared({ time: t, serverName: "Rusty", cause: "wiped", devices });
+
+    expect(lines.length).toBeGreaterThan(1);
+    for (const line of lines) {
+      expect(line.length).toBeLessThanOrEqual(AUDIT_LINE_MAX);
+      expect(line).toMatch(/^\[14:03:05\] 🧹 \*\*Rusty\*\* was wiped: .* removed\.$/);
+    }
+    const named = lines.join("\n").match(/upkeep box \\_\d+\\_/g) ?? [];
+    expect(named).toEqual(devices.map((_, i) => `upkeep box \\_${i + 1}\\_`));
+  });
+
+  it("cuts a line whose one name cannot fit, rather than lose it", () => {
+    const [line, ...more] = auditDevicesCleared({
+      time: t,
+      serverName: "R".repeat(3000),
+      cause: "repaired",
+      devices: [device(1)],
+    });
+
+    expect(more).toEqual([]);
+    expect(line!.length).toBe(AUDIT_LINE_MAX);
+    expect(line!.endsWith("…")).toBe(true);
+  });
+});
+
+describe("auditServerPaired beside other servers", () => {
+  const POINTER =
+    "to remove a server you've left, use ⚙ Settings → **Remove this server** on its panel.";
+
+  it("names the others, escaped, and points to a server's ⚙ Settings", () => {
+    expect(auditServerPaired({ time: t, name: "New *Wipe*", others: ["Old"] })).toBe(
+      `[14:03:05] 🔗 Paired with **New \\*Wipe\\***. Conduit is still watching **Old** too; ${POINTER}`,
+    );
+    expect(auditServerPaired({ time: t, name: "New", others: ["A", "B", "C"] })).toBe(
+      `[14:03:05] 🔗 Paired with **New**. Conduit is still watching **A**, **B** and **C** too; ${POINTER}`,
+    );
+  });
+
+  it("names the first few of many and counts the rest, under Discord's limit", () => {
+    const others = Array.from({ length: 40 }, (_, i) => `${"_".repeat(300)} ${i}`);
+
+    const line = auditServerPaired({ time: t, name: "*".repeat(300), others });
+
+    expect(line.length).toBeLessThan(AUDIT_LINE_MAX);
+    expect(line).toContain(` and ${40 - PAIRED_OTHERS_NAMED} more too; `);
+    expect(line.endsWith(POINTER)).toBe(true);
+    // Each name shown is cut short: the new one, and the first few others.
+    expect(line.match(/…\*\*/g)).toHaveLength(1 + PAIRED_OTHERS_NAMED);
   });
 });

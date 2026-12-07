@@ -111,6 +111,13 @@ describe("permissions", () => {
     expect(requiredCapabilityFor("switch", "off")).toBe("user");
     expect(requiredCapabilityFor("mystery", "thing")).toBe("admin");
   });
+
+  it("a server's settings and its removal are an admin's; its Refresh a user's", () => {
+    expect(requiredCapabilityFor("server", "refresh")).toBe("user");
+    for (const action of ["settings", "remove-ask", "remove-confirm", "remove-cancel"]) {
+      expect(requiredCapabilityFor("server", action)).toBe("admin");
+    }
+  });
 });
 
 describe("adoptNamedRoles", () => {

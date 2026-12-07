@@ -1276,8 +1276,30 @@ describe("Coordinator", () => {
     await coordinator.start();
     expect(core.connectServer).not.toHaveBeenCalled();
 
-    core.emit("serverPaired", { id: "srv-new", name: "New Server" });
+    core.emit("serverPaired", { id: "srv-new", name: "New Server" }, { repaired: false });
     await vi.waitFor(() => expect(core.connectServer).toHaveBeenCalledWith("srv-new"));
+  });
+
+  it("a removed server's tray row goes when bot-core reports it removed", async () => {
+    const store = bootstrappedStore("2099-01-01T00:00:00.000Z");
+    const core = new FakeCore();
+    const old = { id: "srv-old", name: "Old Server" };
+    core.servers = [old, { id: "srv-new", name: "New Server" }];
+    const { coordinator } = makeCoordinator({ store, core });
+    await coordinator.start();
+    const snaps: StatusSnapshot[] = [];
+    coordinator.onStatus((s) => snaps.push(s));
+    expect(snaps.at(-1)!.rows.map((r) => r.id)).toContain("server:srv-old");
+
+    // What bot-core's removeServer does: forget it, then report it, with no
+    // status change for it.
+    core.servers = [{ id: "srv-new", name: "New Server" }];
+    core.emit("serverRemoved", { server: old, entities: [] });
+
+    expect(snaps).toHaveLength(2);
+    const ids = snaps.at(-1)!.rows.map((r) => r.id);
+    expect(ids).not.toContain("server:srv-old");
+    expect(ids).toContain("server:srv-new");
   });
 
   it("survives a failed connect for a newly paired server", async () => {
@@ -1287,7 +1309,7 @@ describe("Coordinator", () => {
     const { coordinator } = makeCoordinator({ store, core });
     await coordinator.start();
 
-    core.emit("serverPaired", { id: "srv-new", name: "New Server" });
+    core.emit("serverPaired", { id: "srv-new", name: "New Server" }, { repaired: false });
     await vi.waitFor(() => expect(core.connectServer).toHaveBeenCalledTimes(1));
     // The rejection is caught and logged; nothing escapes as an unhandled rejection.
     await new Promise((r) => setTimeout(r, 0));

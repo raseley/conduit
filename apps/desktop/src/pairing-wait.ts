@@ -12,7 +12,10 @@ import type { WizardEvent } from "./wizard-machine.js";
 export interface PairingWaitCore {
   getPushHealth(): PushHealth;
   beginPairing(): Promise<{ paired: boolean }>;
-  on(event: "serverPaired", listener: (server: PairedServer) => void): unknown;
+  on(
+    event: "serverPaired",
+    listener: (server: PairedServer, info: { repaired: boolean }) => void,
+  ): unknown;
   on(event: "pushHealthChanged", listener: (health: PushHealth) => void): unknown;
   off(event: string, listener: (...args: any[]) => void): unknown;
 }
@@ -70,8 +73,11 @@ export class PairingWait {
     const onPush = (health: PushHealth): void => {
       this.apply({ type: "pair.push", listening: health.level === "listening" });
     };
-    const onPaired = (server: PairedServer): void => {
+    // Any pairing finishes the step, a re-pair of a server already held
+    // included: the wizard asks for a pairing, and one arrived.
+    const onPaired = (server: PairedServer, { repaired }: { repaired: boolean }): void => {
       wait.detach();
+      this.log.info?.({ serverId: server.id, repaired }, "wizard: server paired");
       this.apply({ type: "pair.received", serverName: server.name });
     };
     const wait: Wait = {

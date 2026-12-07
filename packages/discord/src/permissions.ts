@@ -156,6 +156,12 @@ const ACTION_CAPABILITY: Record<string, RequiredCapability> = {
   "camera:remove-cancel": "admin",
   // server status
   "server:refresh": "user",
+  // a server as a whole: its settings and removing it (Remove this server)
+  // are an admin's
+  "server:settings": "admin",
+  "server:remove-ask": "admin",
+  "server:remove-confirm": "admin",
+  "server:remove-cancel": "admin",
   // setup hub (all admin)
   "setup:channel": "admin",
   "setup:adminRoles": "admin",

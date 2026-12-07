@@ -30,6 +30,10 @@ export type CustomIdDomain =
   | "alarm"
   | "monitor"
   | "camera"
+  /**
+   * A paired server as a whole: its Refresh and ⚙ Settings on the Server
+   * message, and removing it from those settings (Remove this server).
+   */
   | "server"
   | "setup"
   | "pairing";

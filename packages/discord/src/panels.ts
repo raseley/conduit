@@ -446,6 +446,104 @@ export function buildGroupNoticePanel(text: string): ContainerBuilder {
     .addTextDisplayComponents(new TextDisplayBuilder().setContent(text));
 }
 
+// ── A server as a whole (ephemeral): its settings, and removing it ───────────
+
+/** "its 2 alarms", "its alarm": what stops being watched when a server goes. */
+function itsAlarms(alarms: number): string {
+  return alarms === 1 ? "its alarm" : `its ${alarms} alarms`;
+}
+
+/**
+ * A server's own settings, opened ephemerally from the Server message's
+ * ⚙ Settings (admins): for now, **Remove this server**, which asks for a
+ * confirmation first. The one place a server is removed.
+ */
+export function buildServerSettingsPanel(args: {
+  serverHandle: string;
+  name: string;
+  /** How many alarms it has: they stop being watched when it is removed. */
+  alarms: number;
+}): ContainerBuilder {
+  const what =
+    args.alarms > 0
+      ? `stops watching ${itsAlarms(args.alarms)} and deletes its panels`
+      : "deletes its panels";
+  return new ContainerBuilder()
+    .setAccentColor(ACCENT)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `## 🛰 ${escapeMarkdown(trimText(args.name, SERVER_NAME_MAX))}`,
+      ),
+      new TextDisplayBuilder().setContent("⚙ Settings"),
+    )
+    .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `-# Remove a server you've left: Conduit ${what}. Pair it again in game to bring it back.`,
+      ),
+    )
+    .addActionRowComponents(
+      new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setCustomId(
+            // Not `remove`, as a device's is: an earlier build's pairing prompt
+            // put `server:remove` buttons in the log channel, and a click on
+            // one left there must do nothing.
+            buildCustomId({ domain: "server", action: "remove-ask", server: args.serverHandle }),
+          )
+          .setLabel("Remove this server")
+          .setEmoji("🗑")
+          .setStyle(ButtonStyle.Danger),
+      ),
+    );
+}
+
+/**
+ * Remove a server? A deliberate second click, naming what goes: its panels,
+ * and the alarms that stop being watched. Shown in place of the server's
+ * settings, by Remove this server.
+ */
+export function buildServerRemoveConfirmPanel(args: {
+  serverHandle: string;
+  name: string;
+  alarms: number;
+}): ContainerBuilder {
+  const id = (action: string) =>
+    buildCustomId({ domain: "server", action, server: args.serverHandle });
+  const name = escapeMarkdown(trimText(args.name, SERVER_NAME_MAX));
+  const alarms =
+    args.alarms > 0
+      ? ` and ${itsAlarms(args.alarms)} ${args.alarms === 1 ? "is" : "are"} no longer watched`
+      : "";
+  return new ContainerBuilder()
+    .setAccentColor(ACCENT_DOWN)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `🗑 **Remove ${name}?** Its panels are deleted${alarms}. You can pair it again in game later.`,
+      ),
+    )
+    .addActionRowComponents(
+      new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setCustomId(id("remove-confirm"))
+          .setLabel("Remove")
+          .setEmoji("🗑")
+          .setStyle(ButtonStyle.Danger),
+        new ButtonBuilder()
+          .setCustomId(id("remove-cancel"))
+          .setLabel("Cancel")
+          .setStyle(ButtonStyle.Secondary),
+      ),
+    );
+}
+
+/** A one-line ephemeral notice in place of a server's settings or its confirmation. */
+export function buildServerNoticePanel(text: string): ContainerBuilder {
+  return new ContainerBuilder()
+    .setAccentColor(ACCENT_IDLE)
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(text));
+}
+
 // ── Smart alarm panel ─────────────────────────────────────────────────────────
 
 /** Pushover severity options for the per-alarm select (incl. "off"). */
@@ -1215,6 +1313,12 @@ export interface CameraRowState {
 export interface ServerLayoutState {
   serverHandle: string;
   name: string;
+  /**
+   * Conduit holds two or more servers: each device-type heading names this
+   * one ("Switches · Rusty"), so groups side by side in the channel can be
+   * told apart. With one server the headings read as they always have.
+   */
+  nameHeadings?: boolean;
   /** The connection, as bot-core reports it. */
   status: ServerConnectionStatus;
   /** When the connection was last live (ms epoch); shown while offline. */
@@ -1313,6 +1417,11 @@ export function layoutServer(
   const live = state.status === "connected";
   const accent = groupAccent(state.status);
   const { serverHandle } = state;
+  // After the page label ("Switches 1/2 · Rusty"); counted with the rest of
+  // the heading in the message's text budget.
+  const where = state.nameHeadings
+    ? ` · ${escapeMarkdown(trimText(state.name, SERVER_NAME_MAX))}`
+    : "";
 
   const addPages = <Row extends object>(
     kind: Exclude<PanelKind, "server">,
@@ -1334,7 +1443,7 @@ export function layoutServer(
 
   addPages("switches", state.switches, SWITCH_ROW_COMPONENTS, (rows, pageLabel, level) =>
     typeMessage({
-      heading: `### 🔌 Switches${pageLabel}`,
+      heading: `### 🔌 Switches${pageLabel}${where}`,
       accent,
       banner,
       rows: rows.map((row) => switchesRow(row, serverHandle, state.status, level)),
@@ -1343,7 +1452,7 @@ export function layoutServer(
   );
   addPages("alarms", state.alarms, ALARM_ROW_COMPONENTS, (rows, pageLabel, level) =>
     typeMessage({
-      heading: `### 🔔 Alarms${pageLabel}`,
+      heading: `### 🔔 Alarms${pageLabel}${where}`,
       // A sounding alarm turns its message red; while the server is not
       // connected no alarm's state is known.
       accent: live && rows.some((r) => r.firing) ? ACCENT_DOWN : accent,
@@ -1354,7 +1463,7 @@ export function layoutServer(
   );
   addPages("storage", state.monitors, SECTION_ROW_COMPONENTS, (rows, pageLabel, level) =>
     typeMessage({
-      heading: `### 📦 Storage${pageLabel}`,
+      heading: `### 📦 Storage${pageLabel}${where}`,
       accent,
       banner,
       rows: rows.map((row) =>
@@ -1379,7 +1488,7 @@ export function layoutServer(
   );
   addPages("cameras", state.cameras, SECTION_ROW_COMPONENTS, (rows, pageLabel, level) =>
     typeMessage({
-      heading: `### 📷 Cameras${pageLabel}`,
+      heading: `### 📷 Cameras${pageLabel}${where}`,
       accent,
       banner,
       rows: rows.map((row) =>
@@ -1663,7 +1772,20 @@ function serverMessage(
       new TextDisplayBuilder().setContent(teamLine(team, state.connectedSteamId, level.team)),
     );
   }
-  return container;
+  // The server's own settings (Remove this server), for an admin: a button
+  // rather than a select, since it costs two components (its row and itself)
+  // and the Server message has no rows to page, so it always fits. Never
+  // disabled: removing a server works whatever its connection.
+  return container.addActionRowComponents(
+    new ActionRowBuilder<ButtonBuilder>().addComponents(
+      rowButton({
+        id: buildCustomId({ domain: "server", action: "settings", server: state.serverHandle }),
+        label: "Settings",
+        emoji: "⚙",
+        disabled: false,
+      }),
+    ),
+  );
 }
 
 /** The Server message's status line, by connection. */
