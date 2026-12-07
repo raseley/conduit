@@ -522,26 +522,59 @@ function deviceKind(entityType: string): string {
 }
 
 /**
+ * The most characters Discord accepts in a message's content. It refuses a
+ * longer one outright (50035), so the whole line would be lost.
+ */
+export const AUDIT_LINE_MAX = 2000;
+
+/**
  * A device check removed devices the server says no longer exist (bot-core's
  * `devicesCleared`): after the server was re-paired, or at the first connect
  * after its map was wiped. Names each device and its kind, labels escaped.
+ *
+ * Returns one line, or several when the names do not fit in one message: a
+ * wipe can remove every device a clan paired, and each removed device must
+ * still be named somewhere (its own removal writes no line). Each line is a
+ * whole sentence about the devices it names, in order, within
+ * {@link AUDIT_LINE_MAX}.
  */
 export function auditDevicesCleared(args: {
   time: Date;
   serverName: string;
   cause: "repaired" | "wiped";
   devices: readonly { entityId: number; entityType: string; label?: string }[];
-}): string {
+}): string[] {
   const names = args.devices.map((d) => {
     const label = d.label ?? `${deviceKind(d.entityType)} ${d.entityId}`;
     return `${escapeMarkdown(label)} (${deviceKind(d.entityType)})`;
   });
   const what = args.cause === "wiped" ? "was wiped" : "was re-paired";
-  const one = names.length === 1;
-  return (
-    `${formatTimestamp(args.time)} 🧹 **${escapeMarkdown(args.serverName)}** ${what}: ` +
-    `${andList(names)} no longer ${one ? "exists" : "exist"} there and ${one ? "was" : "were"} removed.`
-  );
+  const head = `${formatTimestamp(args.time)} 🧹 **${escapeMarkdown(args.serverName)}** ${what}: `;
+  const sentence = (part: readonly string[]): string => {
+    const one = part.length === 1;
+    return `${head}${andList(part)} no longer ${one ? "exists" : "exist"} there and ${one ? "was" : "were"} removed.`;
+  };
+  const lines: string[] = [];
+  let part: string[] = [];
+  for (const name of names) {
+    if (part.length > 0 && sentence([...part, name]).length > AUDIT_LINE_MAX) {
+      lines.push(sentence(part));
+      part = [];
+    }
+    part.push(name);
+  }
+  if (part.length > 0 || lines.length === 0) lines.push(sentence(part));
+  // A single name too long for a line (an unusually long server name) is cut
+  // rather than lose the line.
+  return lines.map((line) => clip(line, AUDIT_LINE_MAX));
+}
+
+/** `text` cut to `max` UTF-16 units with an ellipsis, never splitting a surrogate pair. */
+function clip(text: string, max: number): string {
+  if (text.length <= max) return text;
+  let cut = text.slice(0, max - 1);
+  if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1);
+  return `${cut}…`;
 }
 
 /** "A", "A and B", "A, B and C". */

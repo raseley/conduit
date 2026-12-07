@@ -1446,10 +1446,32 @@ export class DiscordAdapter {
     return this.panelIds.get(server.id) ?? server.panelMessageIds;
   }
 
-  /** Remember and persist a server's Conduit Panel message ids. */
+  /**
+   * Remember and persist a server's Conduit Panel message ids. They are
+   * remembered first: a server removed while its panel work was running
+   * (between that work's awaits) has a removal queued behind it, which reads
+   * them here to delete the messages just posted. bot-core then refuses to
+   * store them for a server it no longer holds, which is expected and not a
+   * failure of the panel work, so the server's other callers (an entity's
+   * removal or pairing, a rebuild of every panel) go on.
+   */
   private async storePanelIds(serverId: string, ids: ServerPanelIds): Promise<void> {
     this.panelIds.set(serverId, ids);
-    await this.panelStore.setServerPanelIds(serverId, ids);
+    await this.unlessRemoved(serverId, () => this.panelStore.setServerPanelIds(serverId, ids));
+  }
+
+  /**
+   * Run a write to a server's persisted panel ids, and let a refusal pass when
+   * the server was removed meanwhile (bot-core throws for a server it no
+   * longer holds). Any other failure, for a server still held, is thrown.
+   */
+  private async unlessRemoved(serverId: string, write: () => Promise<void>): Promise<void> {
+    try {
+      await write();
+    } catch (err) {
+      if (this.core.listServers().some((s) => s.id === serverId)) throw err;
+      this.log.info({ serverId }, "panel: ids not stored, the server was removed meanwhile");
+    }
   }
 
   /**
@@ -1710,7 +1732,9 @@ export class DiscordAdapter {
     }
     if (!found) return 0;
     if (legacy.status || legacy.team || legacy.entityIds.length > 0) {
-      await this.panelStore.clearLegacyPanelIds(server.id, legacy);
+      await this.unlessRemoved(server.id, () =>
+        this.panelStore.clearLegacyPanelIds(server.id, legacy),
+      );
     }
     this.log.info({ serverId: server.id, migrated }, "panel: deleted the old per-device panels");
     return migrated;
@@ -1734,6 +1758,10 @@ export class DiscordAdapter {
     }
     const posted: string[] = [];
     for (const server of this.core.listServers()) {
+      // The list is read once, and each server's repost awaits Discord, so a
+      // server later in it may have been removed by the time its turn comes:
+      // it is skipped (its removal, queued behind this, deletes what it had).
+      if (!this.core.listServers().some((s) => s.id === server.id)) continue;
       this.handles.register(server.id);
       for (const entity of this.core.listEntities(server.id)) {
         await this.registerInterestAndSeed(entity, "rebuild");
@@ -5228,18 +5256,18 @@ export class DiscordAdapter {
   }
 
   /**
-   * A device check removed devices the server says no longer exist: one line
-   * naming each (their rows went with each one's `entityRemoved`).
+   * A device check removed devices the server says no longer exist: a line
+   * naming each (their rows went with each one's `entityRemoved`), split into
+   * as many lines as Discord's message length needs, sent in order.
    */
   private async onDevicesCleared(cleared: DevicesCleared): Promise<void> {
-    await this.writeAudit(
-      auditDevicesCleared({
-        time: this.now(),
-        serverName: cleared.serverName,
-        cause: cleared.cause,
-        devices: cleared.devices,
-      }),
-    );
+    const lines = auditDevicesCleared({
+      time: this.now(),
+      serverName: cleared.serverName,
+      cause: cleared.cause,
+      devices: cleared.devices,
+    });
+    for (const line of lines) await this.writeAudit(line);
   }
 
   /**
@@ -5275,11 +5303,22 @@ export class DiscordAdapter {
    * button for each (at most five). Only while another server is held, and
    * only with a logging channel (Forget this server works without one).
    * Posted once, never repeated; not kept. Best-effort, like every log line.
+   * Never in the control channel, which the logging channel may also be: there
+   * it would sit between panel groups, and the orphan sweep deletes any
+   * untracked Conduit message carrying buttons, so it would vanish at the next
+   * start or rebuild. Forget this server works there instead.
    */
   private async postServerPrompt(server: PairedServer): Promise<void> {
-    const channelId = this.core.getConfig().loggingChannelId;
+    const { loggingChannelId: channelId, controlChannelId } = this.core.getConfig();
     const others = this.core.listServers().filter((s) => s.id !== server.id);
     if (!channelId || others.length === 0) return;
+    if (channelId === controlChannelId) {
+      this.log.info(
+        { serverId: server.id, others: others.length },
+        "server prompt not posted: the logging channel is the control channel",
+      );
+      return;
+    }
     const prompt = buildServerPrompt({
       time: this.now(),
       newName: server.name,

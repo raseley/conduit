@@ -22,6 +22,7 @@ import {
   CameraUnavailableError,
   InMemoryStateStore,
   SERVER_OFFLINE_GRACE_MS,
+  StateError,
 } from "@conduit/bot-core";
 import type {
   AlarmPushShown,
@@ -619,13 +620,15 @@ function makeTimers() {
  * fake core's state, as the desktop's bot-core-backed store does, so later
  * operations read the ids earlier ones stored.
  */
-function makePanelStore(writeThrough?: CoreState) {
+function makePanelStore(writeThrough?: CoreState, rejectUnknown = false) {
   const calls: { method: keyof PanelStore; args: unknown[] }[] = [];
   const store: PanelStore = {
     setServerPanelIds: async (...args) => {
       calls.push({ method: "setServerPanelIds", args });
       const [serverId, ids] = args;
       const server = writeThrough?.servers.find((s) => s.id === serverId);
+      // As bot-core does, for a server it no longer holds.
+      if (rejectUnknown && !server) throw new StateError(`Unknown server: ${serverId}`);
       if (server) server.panelMessageIds = ids;
     },
     clearLegacyPanelIds: async (...args) => {
@@ -710,6 +713,8 @@ function makeHarness(
     botAvatar?: () => Promise<Uint8Array | undefined>;
     /** Persist panel ids into `state`, as the desktop's real panel store does. */
     writeThrough?: boolean;
+    /** With `writeThrough`, refuse ids for a server `state` no longer holds, as bot-core does. */
+    rejectUnknownServer?: boolean;
     /** Give the fake client its bot user (the orphan sweep needs its id). */
     botUser?: boolean;
     onPostError?: (info: PostErrorInfo) => void;
@@ -725,7 +730,7 @@ function makeHarness(
   const chan = makeChannel(opts.existingMessages);
   const client = new FakeClient(chan.channel);
   if (opts.botUser) client.user = { id: BOT_USER_ID, avatar: "set", setAvatar: vi.fn() };
-  const store = makePanelStore(opts.writeThrough ? state : undefined);
+  const store = makePanelStore(opts.writeThrough ? state : undefined, opts.rejectUnknownServer);
   let clientsCreated = 0;
   const adapter = new DiscordAdapter({
     core: core as never,
@@ -6596,9 +6601,10 @@ describe("adapter: several servers", () => {
     };
   }
 
-  async function twoServers() {
+  async function twoServers(opts: Parameters<typeof makeHarness>[1] = {}) {
     const h = makeHarness(twoServerState(), {
       existingMessages: [...POSTED_MESSAGES, ...OTHER_MESSAGES],
+      ...opts,
     });
     await h.start();
     return h;
@@ -6681,6 +6687,18 @@ describe("adapter: several servers", () => {
       expect(prompt!.allowedMentions).toEqual({ parse: [] });
       expect(prompt!.flags).toBe(MessageFlags.SuppressNotifications);
       expect(h.log.messages("info")).toContain("server prompt posted");
+    });
+
+    it("posts none when the logging channel is the control channel, where the sweep would delete it", async () => {
+      const h = await oneServer({ loggingChannelId: "control-chan" });
+
+      pairNew(h);
+      await h.settle();
+
+      expect(prompts(h)).toEqual([]);
+      expect(h.log.messages("info")).toContain(
+        "server prompt not posted: the logging channel is the control channel",
+      );
     });
 
     it("posts none for a re-pair, for the only server, or without a logging channel", async () => {
@@ -6932,6 +6950,65 @@ describe("adapter: several servers", () => {
       expect(h.chan.lines()).toHaveLength(1);
       expect(h.chan.sent).toHaveLength(1);
     });
+
+    /** Panel messages (not log lines) sent so far. */
+    function panelPosts(h: Harness): string[] {
+      return h.chan.sent
+        .filter((s) => typeof (s.payload as { content?: unknown }).content !== "string")
+        .map((s) => s.id);
+    }
+
+    it("a server removed while its panel is being posted: the posted messages are deleted, and nothing fails", async () => {
+      const h = await twoServers({ writeThrough: true, rejectUnknownServer: true });
+      const monitor = makeEntity(24, "storageMonitor", { serverId: OTHER_ID, label: "Loot" });
+      h.state.entities.push(monitor);
+
+      // Its first storage monitor reposts its group; the removal lands mid-post.
+      const release = h.chan.holdSends();
+      h.core.emit("entityPaired", monitor);
+      await flush();
+      await flush();
+      await h.core.removeServer(OTHER_ID);
+      release();
+      await h.settle();
+
+      const posted = panelPosts(h);
+      expect(posted).toHaveLength(4);
+      for (const id of posted) expect(h.chan.live()).not.toContain(id);
+      expect(h.log.messages("info")).toContain(
+        "panel: ids not stored, the server was removed meanwhile",
+      );
+    });
+
+    it("Rebuild panels goes on past a server removed meanwhile, and still sweeps orphans", async () => {
+      const h = await twoServers({ writeThrough: true, rejectUnknownServer: true, botUser: true });
+      const click = makeClick(h.id("setup", "repost"), { roles: ["ADMIN"] });
+
+      // The first server is removed while its panel is being posted afresh.
+      const release = h.chan.holdSends();
+      const rebuilt = h.adapter.dispatch(click.interaction);
+      await flush();
+      await flush();
+      await h.core.removeServer(SERVER_ID);
+      release();
+      await rebuilt;
+      await h.settle();
+
+      expect(click.order()).toEqual(["deferUpdate"]);
+      // The server after it was reposted, and the sweep read the channel.
+      const other = h.state.servers.find((s) => s.id === OTHER_ID)!.panelMessageIds!;
+      expect(other).not.toEqual(OTHER_IDS);
+      for (const id of [other.server!, ...other.switches!, ...other.alarms!]) {
+        expect(h.chan.live()).toContain(id);
+      }
+      expect(h.chan.historyFetches.length).toBeGreaterThan(0);
+      // The removed server's fresh panels went with it.
+      for (const id of panelPosts(h)) {
+        if (![other.server, ...other.switches!, ...other.alarms!].includes(id)) {
+          expect(h.chan.live()).not.toContain(id);
+        }
+      }
+    });
   });
 
   describe("server names when several are held", () => {
@@ -7052,6 +7129,33 @@ describe("adapter: several servers", () => {
       ]);
       // Their rows went: each was the last of its type.
       expect(h.chan.deleted).toEqual(["sw-1", "al-1"]);
+    });
+
+    it("names many devices over several lines, each short enough for Discord, in order", async () => {
+      const h = await oneServer();
+      const devices = Array.from({ length: 40 }, (_, i) => ({
+        entityId: 500 + i,
+        entityType: "storageMonitor",
+        label: `Main TC upkeep box ${i + 1} by the north gate and the airlock`,
+      }));
+
+      h.core.emit("devicesCleared", {
+        serverId: SERVER_ID,
+        serverName: "Server srv-1",
+        cause: "wiped",
+        devices,
+      });
+      await h.settle();
+
+      const lines = h.chan.lines();
+      expect(lines.length).toBeGreaterThan(1);
+      for (const line of lines) {
+        expect(line.length).toBeLessThanOrEqual(2000);
+        expect(line.startsWith("[14:03:05] 🧹 **Server srv-1** was wiped: ")).toBe(true);
+      }
+      expect(lines.join("\n").match(/upkeep box \d+ /g)).toEqual(
+        devices.map((_, i) => `upkeep box ${i + 1} `),
+      );
     });
 
     it("says re-paired, and words one device in the singular", async () => {

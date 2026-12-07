@@ -301,7 +301,8 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   for the next `ShardReady`/`ShardResume` after the wake (or `ASLEEP_LINE_WAIT_MS` with
   the gateway still connected), and late alarm push lines arriving meanwhile post after it.
   Several servers: a new server's pairing, while another is held, posts one prompt in the
-  logging channel (`server-prompt.ts`, never repeated or kept) with a Remove button per other
+  logging channel (`server-prompt.ts`, never repeated or kept, and none when the logging
+  channel is the control channel, whose orphan sweep would delete it) with a Remove button per other
   server, and the Server message's ⚙ Settings offers **Forget this server**; both are
   admin-only (with the Setup hub's Administrator bypass), confirm ephemerally, and on
   `serverRemoved` that server's panels are deleted in the panel queue (others are not

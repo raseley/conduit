@@ -24,6 +24,8 @@ import {
   auditPushBack,
   auditPushOffline,
   auditServerRemoved,
+  auditDevicesCleared,
+  AUDIT_LINE_MAX,
 } from "./audit-log.js";
 
 // A fixed local-time instant so timestamp assertions are deterministic.
@@ -341,5 +343,55 @@ describe("server names on lines, while several servers are held", () => {
     expect(auditServerRemoved({ time: t, name: "Old", alarms: 0 })).toBe(
       "[14:03:05] 🗑️ **Old** removed: its panels are gone.",
     );
+  });
+});
+
+describe("auditDevicesCleared", () => {
+  /** A device with a label near the longest a user can give, which escaping lengthens. */
+  const device = (i: number) => ({
+    entityId: 1000 + i,
+    entityType: "storageMonitor",
+    label: `Main *TC* upkeep box _${i}_ by the north gate and the airlock`,
+  });
+
+  it("names every device in one line when they fit", () => {
+    expect(
+      auditDevicesCleared({
+        time: t,
+        serverName: "Rusty",
+        cause: "wiped",
+        devices: [device(1), device(2)],
+      }),
+    ).toEqual([
+      "[14:03:05] 🧹 **Rusty** was wiped: Main \\*TC\\* upkeep box \\_1\\_ by the north gate and the airlock (storage monitor) and " +
+        "Main \\*TC\\* upkeep box \\_2\\_ by the north gate and the airlock (storage monitor) no longer exist there and were removed.",
+    ]);
+  });
+
+  it("splits a wipe of many devices into lines Discord accepts, naming each device once, in order", () => {
+    const devices = Array.from({ length: 40 }, (_, i) => device(i + 1));
+
+    const lines = auditDevicesCleared({ time: t, serverName: "Rusty", cause: "wiped", devices });
+
+    expect(lines.length).toBeGreaterThan(1);
+    for (const line of lines) {
+      expect(line.length).toBeLessThanOrEqual(AUDIT_LINE_MAX);
+      expect(line).toMatch(/^\[14:03:05\] 🧹 \*\*Rusty\*\* was wiped: .* removed\.$/);
+    }
+    const named = lines.join("\n").match(/upkeep box \\_\d+\\_/g) ?? [];
+    expect(named).toEqual(devices.map((_, i) => `upkeep box \\_${i + 1}\\_`));
+  });
+
+  it("cuts a line whose one name cannot fit, rather than lose it", () => {
+    const [line, ...more] = auditDevicesCleared({
+      time: t,
+      serverName: "R".repeat(3000),
+      cause: "repaired",
+      devices: [device(1)],
+    });
+
+    expect(more).toEqual([]);
+    expect(line!.length).toBe(AUDIT_LINE_MAX);
+    expect(line!.endsWith("…")).toBe(true);
   });
 });
