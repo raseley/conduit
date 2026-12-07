@@ -10,6 +10,53 @@ their Rust server's smart devices. It ships as a **single double-clickable Windo
 Electron app** that walks a non-technical user through pairing/registration to a live
 control interface, with Discord as the primary control surface.
 
+## Product priorities
+
+These settle the judgment calls that no rule further down covers. The first two are ranked:
+the account comes first, because losing it loses every alarm, and raid alarms come second.
+The rest are not ranked.
+
+1. **Be an ordinary client to Google and Facepunch.** Conduit uses their undocumented
+   services with the user's own Steam account and push registration, and either can refuse
+   them; a refused account delivers no alarm at all. Before adding a request, a header, a
+   faster retry or a poll, ask whether Chrome's push client or the Rust+ app would send it:
+   send what they send and nothing more (fcm's `push/http.ts` avoids `fetch` for that),
+   honour `Retry-After` and the server's rate costs, and back off. A faster alarm is never
+   worth a risk to the account.
+2. **Raid alarms matter most, and they arrive at once.** An alert that comes late is as good
+   as missed, so nothing may sit between the server reporting an alarm and its Discord line
+   and Pushover call: no debounce, no batching, no waiting behind slower work. Within the
+   first priority, a trade-off that touches alarm delivery is settled in its favour.
+
+- **Fail safe: when in doubt, show it.** A duplicate or unnamed alert costs a glance; a
+  hidden one can cost a base. What Conduit cannot judge (an unknown server, a time it has no
+  record of) is shown, and something is hidden only by a rule plain enough to tell the user
+  ("the game connection was up, so it already alerted you"), never behind logic nobody can
+  explain. This is about what to show once input is decoded; malformed input still fails
+  closed (Conventions).
+- **Each alarm alert stands alone.** Alarm alerts are never grouped, throttled, summarised
+  or matched to one another: a raid alarm pulses once per explosion, so every firing is
+  news. An alarm that stays on is an edge case; do not design for it.
+- **One source per status, shown the same way everywhere.** A status is worked out in one
+  place (server connection and push health in bot-core), and the tray, the panels and
+  `#conduit-log` only render it. A surface that keeps its own copy or its own rule will
+  sooner or later contradict the others.
+- **Nothing is removed on a guess.** A server or device that stops answering may be raided,
+  wiped or only offline, and one that vanishes unexplained reads as a Conduit fault. So a
+  pairing never removes anything, silence never expires anything, and removal is the
+  operator's confirmed act. Automatic clean-up needs the server's own word that the thing
+  no longer exists, at a moment a raid cannot explain, and every removal gets a
+  `#conduit-log` line naming what went.
+- **Add a label only when it tells things apart.** With one server paired, its name on every
+  heading and line is noise, so it appears only while two or more are held. Whatever a
+  second server needs must leave the one-server case reading as it did.
+- **Plain words.** Every message, button and tray line says in plain words what happened
+  and whether anyone needs to do anything, and names the cause when it knows it.
+- **Prefer the rule that needs no machinery.** Every timer, persisted field, retry loop and
+  dependency has to be tested, explained and kept working as Discord, Rust+ and Google
+  change. A simple rule with a rare, documented gap (an alert posted twice just after a
+  reconnect) beats a mechanism that closes it.
+
 ## Commands
 
 pnpm workspace (pnpm 9, Node ≥22.12). Run from repo root unless noted. Node 25+ no longer
@@ -42,6 +89,13 @@ whole fresh-checkout → running Electron path (prereqs, deps, electron binary, 
 build, launch). Secrets (Steam, Discord bot token, server pairing) are entered in the
 in-app wizard, not on the command line. Package a real `.exe` with
 `pnpm --filter @conduit/desktop dist` (electron-builder).
+
+Testing by hand against a real Rust server is described in `CONTRIBUTING.md`, "Testing by
+hand against a real Rust server": a second Discord bot in a test Discord server, a separate
+data folder (`CONDUIT_DATA_DIR`, from source only), stopping every other Conduit first, and
+a program-scoped firewall rule to take the game server connection down. Never test on the
+operator's real bot, Discord server or data folder. What the live checks saw Google,
+Facepunch and the game server do is recorded, with dates, in `docs/protocol-notes.md`.
 
 The root `package.json`'s `pnpm.overrides` lifts `minimatch` under `app-builder-lib` and
 `@electron/universal` (electron-builder's packaging code, a dev dependency that is not in
@@ -254,7 +308,10 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   It holds **several servers**, and a pairing never removes one: `removeServer` (the
   operator's word, from Discord) drops its client, timers and devices and emits
   `serverRemoved` with a snapshot; `serverPaired` says whether the server was already held
-  (`{ repaired }`). Devices the server says no longer exist are removed by the **device
+  (`{ repaired }`). Replacing the old server on a new pairing, or expiring one that has gone
+  quiet, would silently stop alarms someone still relies on: a group that moves servers
+  keeps both for a day or two, undecided whether to defend the old base, so removal is only
+  ever the operator's act. Devices the server says no longer exist are removed by the **device
   check**, at two moments only: after a re-pair (`deviceCheckPending`), or at a connect that
   sees the server's wipe date (`wipeTime`) changed. It runs after each re-subscription pass,
   never removes on a plain reconnect (a device lost in a raid also answers not found), skips

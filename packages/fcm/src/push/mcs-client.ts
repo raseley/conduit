@@ -572,6 +572,13 @@ export class McsClient implements PushConnection {
     this.report();
     if (this.isStale(epoch)) return;
 
+    // A check-in before every connect, as push-receiver did. Chromium checks
+    // in only periodically and logs in on its stored ids in between, so this
+    // is the largest remaining difference from how Chrome behaves. Kept: it is
+    // what Google has always seen from these devices, and it is where a
+    // rejected device shows (a bad security token is refused here, with a 401,
+    // before any login). Dropping or spacing out the check-in changes how
+    // Conduit looks to Google, so it is a decision of its own, not a tidy-up.
     const controller = new AbortController();
     this.checkinAbort = controller;
     checkIn({

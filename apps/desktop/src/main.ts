@@ -963,7 +963,7 @@ function toWizardServer(guild: DiscordGuild): WizardServer {
   return server;
 }
 
-/** Resolve the app data directory (`%APPDATA%/Conduit`). */
+/** Resolve the app data directory (`%APPDATA%\@conduit\desktop`, after the package `name`). */
 function resolveDataDir(): string {
   try {
     return app.getPath("userData");

@@ -3101,6 +3101,12 @@ export class BotCore extends EventEmitter {
    * armed auto-revert timer. The symmetric inverse of {@link onEntityPairing}.
    * Emits `entityRemoved` so the adapter can take it off the panel. No-ops if
    * the entity is unknown.
+   *
+   * The game server goes on pushing a removed alarm's firings, and each shows
+   * as an unnamed alarm push while its server is not watched (always, once the
+   * server has no paired alarm left). Left as it is: Rust+ subscribes the Steam
+   * account to an alarm, not Conduit's device, so switching it off here
+   * (`setSubscription`) would silence the operator's phone too.
    */
   async removeEntity(serverId: string, entityId: number): Promise<void> {
     await this.forgetEntity(serverId, entityId);
@@ -4044,6 +4050,10 @@ export class BotCore extends EventEmitter {
   // operator's devices. Only a device the server says no longer exists goes; a
   // device whose request fails any other way is kept, and the check is owed
   // again at the next connect.
+  //
+  // Seen live: a map wipe changes the wipe date (`AppInfo.wipeTime`) and keeps
+  // the server id and player token working, with every device from before it
+  // answering not found; a restart without a wipe leaves the date unchanged.
 
   /**
    * Run the device check for a server, or, while one is running, run it again

@@ -121,6 +121,34 @@ export interface RegistrationIdentity {
  *
  * What identifies Rust+ (package name, signing certificate, Firebase project
  * values, sender id) lives in `constants.ts`, not here.
+ *
+ * Refreshing the values. Chrome: `checkin.chromeVersion` and `login.id` move
+ * together. The version history API named at `chromeVersion` lists the
+ * releases being served now, each with the `fraction` of the Mac stable
+ * channel that gets it. Take the version with the largest fraction, once a new
+ * milestone holds most of the channel and not while it is at a few percent.
+ *
+ * Rust+ and the phone (the UNVERIFIED values): read them from a phone with
+ * Rust+ installed, over USB debugging, with Android's platform-tools (`adb`)
+ * and build-tools (`aapt`):
+ * - `adb shell dumpsys package com.facepunch.rust.companion` prints
+ *   `versionCode`, `versionName` and `targetSdk` (`register3.appVersion`,
+ *   `appVersionName`, `targetSdk`);
+ * - `adb shell pm path com.facepunch.rust.companion` prints where the APK is;
+ *   `adb pull` that `base.apk`, and `aapt dump badging` on it gives the same
+ *   values from the APK itself;
+ * - `adb shell dumpsys package com.google.android.gms` prints Google Play
+ *   services' `versionCode` (`register3.gmsVersion`), for that phone's variant;
+ * - `adb shell getprop ro.build.id` prints the build id in `userAgent`, which
+ *   fits this identity only if the phone is the model named there.
+ *
+ * With each change, update the value's source comment and date, drop
+ * UNVERIFIED where a source now confirms it, and update `identity.test.ts`,
+ * which names the values. The byte-for-byte fixture tests use
+ * `fixtures/identity.ts` and do not change. Then check a fresh registration, a
+ * pairing and an alarm push against a real server (CONTRIBUTING.md, "Testing
+ * by hand against a real Rust server"): only Google's answer shows whether the
+ * new values are accepted.
  */
 export const DEFAULT_IDENTITY: PushIdentity = Object.freeze({
   checkin: Object.freeze({

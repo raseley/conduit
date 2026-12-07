@@ -48,6 +48,11 @@ with Steam, and your Discord bot's token. Here is what it does with them.
   read them. The rest (settings, server names, devices and panel ids) is kept unencrypted
   in a plain file next to them, in Conduit's folder under `%APPDATA%`. Windows protects that
   folder like the rest of your user files.
+- **Your push registration stays with Facepunch.** Setting Conduit up registers it, like a
+  phone, to receive Rust+ notifications for your Steam account. "Reset configuration" deletes
+  Conduit's copy, so the old registration can no longer be used, but no way is known to
+  remove it from your account, so it stays listed there. The same goes for each time
+  Conduit has to register again because Google stopped accepting the old one.
 - **No secrets in logs.** Conduit's log file and its "Copy diagnostics" report leave out
   tokens and keys.
 - **Open source.** The code is all here to read, and you can

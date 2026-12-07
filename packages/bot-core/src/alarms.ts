@@ -25,7 +25,8 @@ import type { AlarmNotificationLevel, PairedEntity, PushoverSeverity } from "./t
  * two behind Google's, so a fresh push can read as sent slightly in the future
  * (a negative lateness, which is fresh). Two minutes is far above that skew
  * and the usual delivery time (well under a second), and far below how long a
- * held push waits (until Conduit is back).
+ * held push usually waits (until Conduit is back, or an hour at most: Google
+ * drops a Rust+ push it has held that long).
  */
 export const ALARM_PUSH_LATE_MS = 2 * 60_000;
 

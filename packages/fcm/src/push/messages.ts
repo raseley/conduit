@@ -332,8 +332,9 @@ export interface DataMessageStanza {
   sent?: string;
   /**
    * `queued`: how long Google held it before this flush, in seconds per
-   * mcs.proto. Absent on every live push seen so far (none had been held), so
-   * the unit is not yet confirmed against the live service.
+   * mcs.proto. Absent on every live push seen (December 2026), including ones
+   * Google had held for minutes and delivered at login, so the unit is
+   * unconfirmed and a held push is told from a fresh one by `sent` alone.
    */
   queued?: number;
   /**
