@@ -1,6 +1,6 @@
 {
   "name": "@conduit/fcm",
-  "version": "2026.11.0",
+  "version": "2026.12.0",
   "license": "MIT",
   "private": true,
   "description": "Google push delivery + Rust+ pairing, on its own push client.",

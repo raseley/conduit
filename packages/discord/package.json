@@ -1,6 +1,6 @@
 {
   "name": "@conduit/discord",
-  "version": "2026.11.0",
+  "version": "2026.12.0",
   "license": "MIT",
   "private": true,
   "description": "discord.js adapter: the primary user surface (Components V2 panels).",
