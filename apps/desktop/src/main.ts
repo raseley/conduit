@@ -53,13 +53,17 @@ import {
   leaveStartOnLoginAlone,
   prepareDataDir,
 } from "./data-dir.js";
-import { applyStartOnLogin, isHiddenLaunch } from "./start-on-login.js";
+import {
+  applyStartOnLogin,
+  isHiddenLaunch,
+  startOnLoginDisabledInWindows,
+} from "./start-on-login.js";
 import {
   createStatusWindow,
   createWizardWindow,
   showStatusNearTray,
 } from "./windows/app-windows.js";
-import { ConduitTray, type TrayLevel } from "./windows/tray.js";
+import { ConduitTray, trayMenuState, type TrayLevel } from "./windows/tray.js";
 import { openSteamLoginWindow } from "./windows/steam-window.js";
 import {
   IPC_OPEN_EXTERNAL,
@@ -235,7 +239,7 @@ export class DesktopApp {
           botAvatar: async () => new Uint8Array(await fs.readFile(BOT_AVATAR_PATH)),
         }),
       // The coordinator mirrors the start-on-login preference into the OS login
-      // item: at startup, when it is toggled from the Setup hub, and on reset.
+      // item: at startup, when it is set from the tray menu, and on reset.
       // A test instance on its own data folder only logs it: the login item is
       // one entry for the whole Windows account, the normal Conduit's.
       applyStartOnLogin: this.dataDirOverridden
@@ -358,8 +362,11 @@ export class DesktopApp {
           this.log.info?.({ ok: result.ok, action }, "tray: steam sign-in again finished");
         });
       },
+      (enabled) => this.setStartOnLogin(enabled),
       // "Conduit (test)" on an overridden data folder, to tell two trays apart.
       instanceName(this.dataDirOverridden),
+      // Unticks "Start on login" while Task Manager has the entry disabled.
+      startOnLoginDisabledInWindows,
     );
     this.tray.create();
     // The "go online" status is emitted during coordinator.start(), before the
@@ -370,12 +377,36 @@ export class DesktopApp {
 
   /** The tray icon's colour, its tooltip naming the worst row, and its menu. */
   private showTrayStatus(snap: StatusSnapshot): void {
-    this.tray?.setStatus(snap.overall as TrayLevel, snap.overallCaption, {
-      offerRetry: snap.pushAction === "retry",
-      // Greyed out, not hidden, while the saved data could not be loaded: a
-      // sign-in would be saved over the files that could not be read.
-      signInAvailable: !this.coordinator.startFailed,
-    });
+    this.tray?.setStatus(
+      snap.overall as TrayLevel,
+      snap.overallCaption,
+      trayMenuState(snap, {
+        startFailed: this.coordinator.startFailed,
+        // A test instance hides "Start on login": it leaves the Windows login
+        // item, one entry for the whole account, to the normal Conduit.
+        testInstance: this.dataDirOverridden,
+      }),
+    );
+  }
+
+  /**
+   * The tray's "Start on login" checkbox was clicked: save `enabled`, the value
+   * it now shows. On success bot-core's `startOnLoginChanged` updates the OS
+   * login item and the tray. On failure the store puts the previous value back
+   * (unless another write overtook the save and kept the change, which bot-core
+   * then announces as a success) and the coordinator sends the tray a fresh
+   * status with what is stored; the tray builds its menu afresh each time it
+   * opens, so a tick Electron flipped and the store refused is gone.
+   */
+  private setStartOnLogin(enabled: boolean): void {
+    void this.coordinator.setStartOnLogin(enabled).then(
+      () => {
+        this.log.info?.({ enabled }, "tray: start on login saved");
+      },
+      (err: unknown) => {
+        this.log.warn?.({ err, enabled }, "tray: saving start on login failed");
+      },
+    );
   }
 
   /**

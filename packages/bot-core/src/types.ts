@@ -253,8 +253,8 @@ export interface AppConfig {
    */
   loggingChannelId?: string;
   /**
-   * Launch the app when the operator signs in to the OS. Toggled from the
-   * Discord Setup hub via `BotCore.setStartOnLogin`; the desktop host mirrors it
+   * Launch the app when the operator signs in to the OS. Set from the desktop
+   * app's tray menu via `BotCore.setStartOnLogin`; the desktop host mirrors it
    * into the OS login item.
    */
   startOnLogin: boolean;

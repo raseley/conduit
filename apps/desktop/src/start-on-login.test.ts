@@ -1,9 +1,15 @@
 import { describe, it, expect } from "vitest";
 
-import { HIDDEN_FLAG, isHiddenLaunch, loginItemOptions } from "./start-on-login.js";
+import {
+  HIDDEN_FLAG,
+  approvalToWrite,
+  isDisabledInWindows,
+  isHiddenLaunch,
+  loginItemOptions,
+} from "./start-on-login.js";
 
 /**
- * Only the pure option builder and argv check are tested here; the
+ * Only the pure helpers (option builder, argv check, Task Manager's switch) are tested here; the
  * `app.setLoginItemSettings` / `getLoginItemSettings` calls are thin Electron glue.
  */
 describe("loginItemOptions", () => {
@@ -96,5 +102,30 @@ describe("isHiddenLaunch", () => {
   it("is false for a normal launch", () => {
     expect(isHiddenLaunch(["Conduit.exe"])).toBe(false);
     expect(isHiddenLaunch(["electron.exe", "C:\\src\\apps\\desktop"])).toBe(false);
+  });
+});
+
+describe("isDisabledInWindows", () => {
+  it("is true when Task Manager marks Conduit's entry Disabled", () => {
+    expect(isDisabledInWindows([{ name: "Conduit", enabled: false }])).toBe(true);
+  });
+
+  it("is false for an enabled entry, another app's disabled one, none, or no list", () => {
+    expect(isDisabledInWindows([{ name: "Conduit", enabled: true }])).toBe(false);
+    expect(isDisabledInWindows([{ name: "Other", enabled: false }])).toBe(false);
+    expect(isDisabledInWindows([])).toBe(false);
+    expect(isDisabledInWindows(undefined)).toBe(false);
+  });
+});
+
+describe("approvalToWrite", () => {
+  it("turns the entry on in Task Manager for a change made in Conduit", () => {
+    expect(approvalToWrite(true, true)).toBe(true);
+    expect(approvalToWrite(true, false)).toBe(true);
+  });
+
+  it("keeps what Windows has on a re-apply", () => {
+    expect(approvalToWrite(false, true)).toBe(false);
+    expect(approvalToWrite(false, false)).toBe(true);
   });
 });

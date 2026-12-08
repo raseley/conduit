@@ -11,7 +11,8 @@
  *    once at a time and never alongside a `stop()` or `resetAll()`);
  *  - it schedules the credential-refresh check (bot-core saves the result);
  *  - it mirrors the start-on-login preference into the OS login item, at startup
- *    and whenever bot-core reports it changed (the Setup hub toggle);
+ *    and whenever bot-core reports it changed (the tray menu's "Start on login"
+ *    checkbox, through `setStartOnLogin`);
  *  - it follows the PC's sleep (`onSuspend`/`onResume`) and on wake has
  *    bot-core reconnect every server and the push listener, at once and not
  *    behind a `bringOnline`, `stop()` or `resetAll()` in flight;
@@ -213,8 +214,13 @@ export interface CoordinatorDeps {
    * Applies the start-on-login preference to the OS login item. Injected so this
    * module stays electron-free; production passes `applyStartOnLogin` from
    * `start-on-login.ts`. Defaults to a no-op.
+   *
+   * `approve` says whether to turn the entry on in Windows' own startup list
+   * (Task Manager, Settings > Startup apps) as well. It is true only for a change
+   * the user just made in Conduit; the re-apply at start-up and on reset passes
+   * false, so a "Disabled" set in Task Manager stays as the user left it.
    */
-  applyStartOnLogin?: (enabled: boolean) => void;
+  applyStartOnLogin?: (enabled: boolean, opts: { approve: boolean }) => void;
   logger?: Logger;
   /** Current time source (for the token caption + scheduler). */
   now?: () => number;
@@ -235,7 +241,7 @@ export class Coordinator {
   private readonly core: BotCore;
   private readonly panelStore: PanelStore;
   private readonly createDiscordAdapter: CoordinatorDeps["createDiscordAdapter"];
-  private readonly applyStartOnLogin: (enabled: boolean) => void;
+  private readonly applyStartOnLogin: NonNullable<CoordinatorDeps["applyStartOnLogin"]>;
   private readonly log: Logger;
   private readonly now: () => number;
   private readonly timers: CoordinatorTimers;
@@ -370,8 +376,9 @@ export class Coordinator {
     this.started = true;
 
     if (!(await this.startCore())) return;
-    // Reflect the persisted preference into the OS (state is loaded by now).
-    this.reflectStartOnLogin(this.store.getConfig().startOnLogin);
+    // Reflect the persisted preference into the OS (state is loaded by now),
+    // keeping whatever Task Manager says about the entry.
+    this.reflectStartOnLogin(this.store.getConfig().startOnLogin, { approve: false });
 
     this.scheduler = new RefreshScheduler(this.refreshDeps());
     this.scheduler.start();
@@ -768,7 +775,7 @@ export class Coordinator {
     }
     // The wiped config no longer asks to start on login; take the OS login item
     // back with it, or a reset app would keep launching itself at sign-in.
-    this.reflectStartOnLogin(this.store.getConfig().startOnLogin);
+    this.reflectStartOnLogin(this.store.getConfig().startOnLogin, { approve: false });
 
     // 4. Re-arm the refresh scheduler so the app matches its fresh-launch idle
     // state (the scheduler reads creds lazily from the store, so it no-ops until
@@ -862,6 +869,7 @@ export class Coordinator {
       rows,
       tokenCaption: this.tokenCaption(),
       steamSignInNeeded: this.steamRenewal !== undefined,
+      startOnLogin: this.core.getConfig().startOnLogin,
     };
     // Google rejects the push registration and someone must act: the status
     // window offers the fix, as it does the Steam sign-in.
@@ -885,6 +893,28 @@ export class Coordinator {
     this.steamRenewal = undefined;
     this.emitStatus();
     this.log.info({}, "coordinator: steam sign-in renewed");
+  }
+
+  /**
+   * Save the start-on-login preference as `enabled` (the tray menu's "Start on
+   * login" checkbox, which passes the value it now shows, never a toggle of the
+   * stored one). bot-core persists it and emits `startOnLoginChanged`, on which
+   * the OS login item and the tray follow ({@link wireStartOnLogin}). Throws
+   * whatever bot-core threw, or a `StartFailedError`, before bot-core is asked,
+   * while the saved data could not be loaded. A failed save emits a status
+   * first, read afresh from bot-core, so the tray shows what is stored and not
+   * a status sent while the save was pending: the store has put the previous
+   * value back, unless another write overtook the save and kept the change, and
+   * bot-core then announced it, so the login item follows it too.
+   */
+  async setStartOnLogin(enabled: boolean): Promise<void> {
+    this.refuseWhileStartFailed("start on login");
+    try {
+      await this.core.setStartOnLogin(enabled);
+    } catch (err) {
+      this.emitStatus();
+      throw err;
+    }
   }
 
   /**
@@ -982,16 +1012,20 @@ export class Coordinator {
 
   /**
    * Apply the start-on-login preference whenever it is changed at runtime.
-   * bot-core persists the flag (toggled from the Discord Setup hub) and emits
-   * `startOnLoginChanged`; registering the OS login item happens here.
+   * bot-core persists the flag (set from the tray menu, {@link setStartOnLogin})
+   * and emits `startOnLoginChanged`; registering the OS login item happens here,
+   * and the tray is told so its checkbox shows the stored value.
    */
   private wireStartOnLogin(): void {
     this.core.on("authRenewalNeeded", (notice) => {
       this.steamRenewal = notice;
       this.emitStatus();
     });
+    // The preference changes only from the tray's checkbox, the user's own act
+    // in Conduit, so it also turns the entry back on in Task Manager.
     this.core.on("startOnLoginChanged", ({ enabled }) => {
-      this.reflectStartOnLogin(enabled);
+      this.reflectStartOnLogin(enabled, { approve: true });
+      this.emitStatus();
     });
   }
 
@@ -1000,10 +1034,13 @@ export class Coordinator {
    * The line says only that it was handed on: what the seam did with it is the
    * seam's to say (a test instance's leaves the Windows entry alone and logs that).
    */
-  private reflectStartOnLogin(enabled: boolean): void {
+  private reflectStartOnLogin(enabled: boolean, opts: { approve: boolean }): void {
     try {
-      this.applyStartOnLogin(enabled);
-      this.log.info({ enabled }, "coordinator: passed on the start-on-login preference");
+      this.applyStartOnLogin(enabled, opts);
+      this.log.info(
+        { enabled, approve: opts.approve },
+        "coordinator: passed on the start-on-login preference",
+      );
     } catch (err) {
       this.log.warn({ err, enabled }, "coordinator: applying start-on-login failed");
     }

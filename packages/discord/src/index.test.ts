@@ -345,7 +345,6 @@ function makeFakeCore(state: FakeCoreState) {
     removeEntity,
     getCameraFrame,
     addCamera,
-    setStartOnLogin: vi.fn().mockResolvedValue(undefined),
     // bot-core is an EventEmitter: the adapter subscribes on start() and
     // unsubscribes on stop().
     on: vi.fn(),

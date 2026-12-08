@@ -156,6 +156,11 @@ export interface StatusSnapshot {
    * the same IPC call, with the button's action.
    */
   pushAction?: "steam" | "retry";
+  /**
+   * The stored start-on-login preference, for the tray menu's checkbox.
+   * Undefined while the saved data could not be loaded: it was never read.
+   */
+  startOnLogin?: boolean;
 }
 
 /** Outcome of {@link ConduitBridge.renewSteamSignIn}. Never carries a token or URL. */
