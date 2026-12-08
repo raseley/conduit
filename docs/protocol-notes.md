@@ -97,6 +97,18 @@ exactly that.
   is the time of the last wipe: it held steady across restarts, reconnects and removing the
   server and pairing it again, and moved to a new value when the map was wiped.
 
+## Electron's safeStorage on Windows
+
+Not one of the three services, but also undocumented where Conduit depends on it. Seen once,
+on 8 December 2026, with Electron 45.5.0 on Windows 11, run from source on a test data folder:
+
+- **The async methods read what the synchronous ones wrote.** A `credentials.bin` written by
+  `encryptString` (a build from before the switch) loaded with `decryptStringAsync`: the
+  paired server, its player token and the Steam sign-in all worked, with no migration.
+- **`shouldReEncrypt` was not reported** for that file, so the store's one-time rewrite did
+  not run. A file the async methods then wrote loaded again after a restart.
+- **The async methods print no deprecation warning**, at launch or on a save that encrypts.
+
 ## Recorded beside the code
 
 These came from the same runs and sit where the code relies on them:
