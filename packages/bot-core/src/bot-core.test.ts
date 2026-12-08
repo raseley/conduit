@@ -6596,6 +6596,281 @@ describe("BotCore alarm watch notices with the push notices", () => {
   });
 });
 
+describe("BotCore owed alarm server offline lines", () => {
+  /** Server `id` drops and its grace runs out: offline, with its ⚠️ line owed. */
+  async function offlineAlarmServer(seed: Seed = {}) {
+    const h = await alarmWatchCore(seed);
+    h.pushUp();
+    await h.core.connectServer("a");
+    const dropAt = h.now();
+    h.serverDrop();
+    h.serverGraceOver();
+    return { ...h, dropAt };
+  }
+
+  it("is owed from the moment an alarm server goes offline, as the event said it", async () => {
+    const h = await offlineAlarmServer();
+    expect(h.watch).toHaveLength(1);
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([h.watch[0]]);
+    // Asked again without a post: still owed.
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([h.watch[0]]);
+  });
+
+  it("is never owed for a server without alarms", async () => {
+    const h = await offlineAlarmServer({ entities: [makeEntity("a", 3)] });
+    expect(h.core.getServerStatus("a").status).toBe("offline");
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([]);
+  });
+
+  it("pairing a first alarm on a server already offline owes no line: one offline line per outage", async () => {
+    const h = await offlineAlarmServer({ entities: [makeEntity("a", 3)] });
+    h.fcm.emit("entityPairing", makePairing({ type: "entity", entityId: 8, entityType: 2 }));
+    await settle();
+    expect(h.core.isAlarmServer("a")).toBe(true);
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([]);
+    // Pairing kept, as always.
+    expect(h.core.listEntities("a").map((e) => e.entityId)).toEqual([3, 8]);
+  });
+
+  it("is worded from the push connection when it is read: push drops and comes back while it waits", async () => {
+    const h = await offlineAlarmServer();
+    expect(h.watch[0]).toMatchObject({ pushDown: false });
+
+    h.advance(10_000);
+    const pushDownAt = h.now();
+    h.pushDrop();
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([
+      {
+        kind: "serverOffline",
+        serverId: "a",
+        serverName: "Server a",
+        since: h.dropAt,
+        pushDown: true,
+        pushDownSince: pushDownAt,
+        ping: true,
+      },
+    ]);
+
+    h.pushUp();
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([
+      {
+        kind: "serverOffline",
+        serverId: "a",
+        serverName: "Server a",
+        since: h.dropAt,
+        pushDown: false,
+        ping: true,
+      },
+    ]);
+  });
+
+  it("keeps the start-up wording of a server never connected this session", async () => {
+    const h = await alarmWatchCore();
+    h.pushUp();
+    const startedAt = h.now();
+    h.clientFactory.mockImplementationOnce((options: ClientOptions) => {
+      const client = new FakeClient(options);
+      h.clients.push(client);
+      client.connect.mockRejectedValue(new ConnectionError("unreachable"));
+      return client as never;
+    });
+    await expect(h.core.connectServer("a")).rejects.toThrow("unreachable");
+    h.serverGraceOver();
+    h.advance(5 * 60_000);
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([
+      expect.objectContaining({ since: startedAt, firstConnect: "startUp", pushDown: false }),
+    ]);
+  });
+
+  it("a recorded post settles it, whether it said push was up or down", async () => {
+    const up = await offlineAlarmServer();
+    up.core.recordAlarmWatchPosted(up.core.getDueAlarmWatchNotices()[0]!);
+    expect(up.core.getDueAlarmWatchNotices()).toEqual([]);
+
+    const down = await offlineAlarmServer();
+    down.pushDrop();
+    const late = down.core.getDueAlarmWatchNotices()[0]!;
+    expect(late).toMatchObject({ pushDown: true });
+    down.core.recordAlarmWatchPosted(late);
+    expect(down.core.getDueAlarmWatchNotices()).toEqual([]);
+    // The line said push is down too: the server is flagged, so push coming
+    // back names it.
+    down.pushUp();
+    expect(down.core.getDuePushNotice()).toMatchObject({
+      kind: "back",
+      alarmServers: [{ serverId: "a", serverName: "Server a" }],
+    });
+  });
+
+  it("push coming back after a posted line does not make it owed again", async () => {
+    const h = await offlineAlarmServer();
+    h.pushDrop();
+    h.core.recordAlarmWatchPosted(h.core.getDueAlarmWatchNotices()[0]!);
+    h.pushUp();
+    const back = h.core.getDuePushNotice()!;
+    expect(back).toMatchObject({ kind: "back" });
+    await h.core.recordPushNoticePosted(back, { channelId: "log" });
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([]);
+  });
+
+  /**
+   * Whether a ⚠️ line settled earlier left a mark behind: server "a" (no
+   * alarm now, offline after a drop or a failed connect that owed it no
+   * line) gets its first alarm paired mid-outage. One offline line per
+   * outage: that owes none, unless an old outage's mark outlived it.
+   */
+  async function pairFirstAlarmMidOutage(h: Awaited<ReturnType<typeof offlineAlarmServer>>) {
+    expect(h.core.getServerStatus("a").status).toBe("offline");
+    expect(h.core.isAlarmServer("a")).toBe(false);
+    h.fcm.emit("entityPairing", makePairing({ type: "entity", entityId: 8, entityType: 2 }));
+    await settle();
+    expect(h.core.isAlarmServer("a")).toBe(true);
+  }
+
+  /** Server "a"'s next connect fails, and its grace runs out: offline. */
+  async function failedConnect(h: Awaited<ReturnType<typeof offlineAlarmServer>>) {
+    h.clientFactory.mockImplementationOnce((options: ClientOptions) => {
+      const client = new FakeClient(options);
+      h.clients.push(client);
+      client.connect.mockRejectedValue(new ConnectionError("unreachable"));
+      return client as never;
+    });
+    await expect(h.core.connectServer("a")).rejects.toThrow("unreachable");
+    h.serverGraceOver();
+  }
+
+  it("the server coming back settles it: a late line is not posted", async () => {
+    const h = await offlineAlarmServer();
+    // Its alarm goes while the line is still owed; the server comes back.
+    await h.core.removeEntity("a", 7);
+    h.serverBack();
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([]);
+
+    // The next outage owes no line (no alarm when it began), and a first
+    // alarm paired during it does not bring back the old outage's.
+    h.serverDrop();
+    h.serverGraceOver();
+    await pairFirstAlarmMidOutage(h);
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([]);
+  });
+
+  it("the next outage does not inherit it before its own grace runs out", async () => {
+    const h = await offlineAlarmServer();
+    h.serverBack();
+    h.serverDrop();
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([]);
+    h.serverGraceOver();
+    expect(h.core.getDueAlarmWatchNotices()).toHaveLength(1);
+  });
+
+  it("removing the server settles it, and it is not due while the removal runs", async () => {
+    const h = await offlineAlarmServer();
+    const removing = deferred();
+    const realRemove = h.store.removeServer.bind(h.store);
+    vi.spyOn(h.store, "removeServer").mockImplementationOnce(async (id) => {
+      await removing.promise;
+      await realRemove(id);
+    });
+
+    const removal = h.core.removeServer("a");
+    await settle();
+    expect(h.store.getServer("a")).toBeDefined();
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([]);
+    removing.resolve();
+    await removal;
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([]);
+
+    // Paired again (as a new server, without its devices), it cannot connect,
+    // and a first alarm is paired during that outage: nothing from before.
+    h.fcm.emit("serverPairing", makePairing());
+    await settle();
+    await failedConnect(h);
+    await pairFirstAlarmMidOutage(h);
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([]);
+  });
+
+  it("a stop settles it", async () => {
+    const h = await offlineAlarmServer();
+    await h.core.removeEntity("a", 7);
+    await h.core.stop();
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([]);
+
+    // Started again, the server cannot connect, and a first alarm is paired
+    // during that outage: the line owed before the stop is not.
+    await h.core.start();
+    await failedConnect(h);
+    await pairFirstAlarmMidOutage(h);
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([]);
+  });
+
+  it("a reset settles it", async () => {
+    const h = await offlineAlarmServer();
+    await h.core.reset();
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([]);
+
+    // The same server paired again after the wipe, still offline, and a first
+    // alarm paired: the line owed before the reset is not.
+    h.fcm.emit("serverPairing", makePairing());
+    await settle();
+    await pairFirstAlarmMidOutage(h);
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([]);
+  });
+
+  it("a pinging push offline notice that named the server settles it; a silent one does not", async () => {
+    const h = await alarmWatchCore({
+      servers: [makeServer("a"), makeServer("b")],
+      entities: [alarmEntity("a", 7), alarmEntity("b", 8)],
+    });
+    h.pushUp();
+    await h.core.connectServer("a");
+    await h.core.connectServer("b");
+
+    // "a" goes offline and its line does not go out; push drops and its
+    // pinging notice names it.
+    h.serverDrop("a");
+    h.serverGraceOver();
+    h.pushDrop();
+    h.graceOver();
+    const pinging = h.core.getDuePushNotice()!;
+    expect(pinging).toMatchObject({
+      kind: "offline",
+      alarmServers: [{ serverId: "a", serverName: "Server a" }],
+      ping: true,
+    });
+    await h.core.recordPushNoticePosted(pinging, { channelId: "log" });
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([]);
+    h.pushUp();
+    await h.core.recordPushNoticePosted(h.core.getDuePushNotice()!, { channelId: "log" });
+
+    // Within 15 minutes "b" goes offline, its line unposted; the next push
+    // notice names it without a ping, so its own pinging line stays owed.
+    h.serverDrop("b");
+    h.serverGraceOver();
+    h.pushDrop();
+    h.graceOver();
+    const silent = h.core.getDuePushNotice()!;
+    expect(silent).toMatchObject({
+      kind: "offline",
+      alarmServers: expect.arrayContaining([{ serverId: "b", serverName: "Server b" }]),
+      ping: false,
+    });
+    await h.core.recordPushNoticePosted(silent, { channelId: "log" });
+    expect(h.core.getDueAlarmWatchNotices()).toEqual([
+      expect.objectContaining({ kind: "serverOffline", serverId: "b", pushDown: true, ping: true }),
+    ]);
+  });
+
+  it("stays owed across a wake from sleep while the server is still offline", async () => {
+    const h = await offlineAlarmServer();
+    const before = h.core.getDueAlarmWatchNotices();
+    h.advance(60 * 60_000);
+    h.core.resumeFromSleep({ suspendedAt: h.dropAt + 2 * 60_000 });
+    expect(h.watch.at(-1)).toMatchObject({ kind: "asleep" });
+    expect(h.core.getServerStatus("a").status).toBe("offline");
+    expect(h.core.getDueAlarmWatchNotices()).toEqual(before);
+  });
+});
+
 // ── removing a server ────────────────────────────────────────────────────────
 
 describe("BotCore removeServer", () => {

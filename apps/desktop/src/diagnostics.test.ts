@@ -10,7 +10,7 @@ function baseInput(overrides: Partial<DiagnosticsInput> = {}): DiagnosticsInput 
     platform: { electron: "33.4.11", node: "22.0.0", os: "Windows 10", arch: "x64" },
     status: {
       overall: "idle",
-      overallCaption: "Discord gateway: reconnecting…",
+      overallCaption: "Discord: reconnecting…",
       rows: [
         {
           id: "fcm",
@@ -18,7 +18,7 @@ function baseInput(overrides: Partial<DiagnosticsInput> = {}): DiagnosticsInput 
           label: "Push notifications (pairings, death notices & alarm backup)",
           caption: "listening",
         },
-        { id: "discord", level: "idle", label: "Discord gateway", caption: "reconnecting…" },
+        { id: "discord", level: "idle", label: "Discord", caption: "reconnecting…" },
       ],
       tokenCaption: "Steam token renews in 9 days",
     },

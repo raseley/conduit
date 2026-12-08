@@ -50,6 +50,7 @@ export {
   isLatePush,
   strongestPushoverSeverity,
   type AlarmPushShown,
+  type AlarmServerOfflineNotice,
   type AlarmServerRef,
   type AlarmWatchNotice,
 } from "./alarms.js";

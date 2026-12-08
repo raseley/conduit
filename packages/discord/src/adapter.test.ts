@@ -26,6 +26,7 @@ import {
 } from "@conduit/bot-core";
 import type {
   AlarmPushShown,
+  AlarmServerOfflineNotice,
   AlarmWatchNotice,
   AppConfig,
   PairedEntity,
@@ -44,8 +45,8 @@ import {
   EDIT_CAP_REBUILD_INTERVAL_MS,
   type DispatchableInteraction,
   type Logger,
-  type PostErrorInfo,
 } from "./adapter.js";
+import { DISCORD_GATEWAY_GRACE_MS, type DiscordHealth } from "./health.js";
 import { buildCustomId, type CustomIdDomain } from "./customId.js";
 import {
   CAMERA_PLAYER_ONLINE_MESSAGE,
@@ -279,7 +280,11 @@ class FakeCore extends EventEmitter {
     const previous = this.getServerStatus(serverId).status;
     this.serverStatus.set(serverId, next);
     this.state.connected = this.state.connected.filter((id) => id !== serverId);
-    if (next.status === "connected") this.state.connected.push(serverId);
+    if (next.status === "connected") {
+      this.state.connected.push(serverId);
+      // As bot-core: a server back owes no ⚠️ line.
+      this.owedAlarmLines.delete(serverId);
+    }
     this.emit("serverStatusChanged", { serverId, previous, ...next });
   }
   isPushoverConfigured = (): boolean =>
@@ -314,7 +319,22 @@ class FakeCore extends EventEmitter {
   readonly alarmWatchRecorded: AlarmWatchNotice[] = [];
   recordAlarmWatchPosted = (notice: AlarmWatchNotice): void => {
     this.alarmWatchRecorded.push(notice);
+    if (notice.kind === "serverOffline") this.owedAlarmLines.delete(notice.serverId);
   };
+  /**
+   * The ⚠️ lines owed, by server, as bot-core keeps them: owed when its
+   * `serverOffline` is emitted, until recorded or the server is back. A test
+   * rewords one by replacing it here (bot-core builds each at the read).
+   */
+  readonly owedAlarmLines = new Map<string, AlarmServerOfflineNotice>();
+  getDueAlarmWatchNotices = (): AlarmServerOfflineNotice[] => [...this.owedAlarmLines.values()];
+  override emit(event: string | symbol, ...args: unknown[]): boolean {
+    const notice = args[0] as AlarmWatchNotice | undefined;
+    if (event === "alarmWatch" && notice?.kind === "serverOffline") {
+      this.owedAlarmLines.set(notice.serverId, notice);
+    }
+    return super.emit(event, ...args);
+  }
 
   /** Per-entity `toggleEntity` failures (one member of a group failing). */
   readonly toggleFailures = new Map<number, unknown>();
@@ -571,9 +591,20 @@ class FakeClient extends EventEmitter {
     this.guilds.cache.set(guildId, { roles: { cache } });
   }
 
+  /** Channels served by id (see {@link addChannel}); any other id gets the default channel. */
+  private readonly channelsById = new Map<string, unknown>();
+
   constructor(channel: unknown) {
     super();
-    this.channels = { cache: { get: () => channel }, fetch: async () => channel };
+    this.channels = {
+      cache: { get: (id: string) => this.channelsById.get(id) ?? channel },
+      fetch: async (id: string) => this.channelsById.get(id) ?? channel,
+    };
+  }
+
+  /** Serve `channel` for `id`, so one channel can fail while another works. */
+  addChannel(id: string, channel: unknown): void {
+    this.channelsById.set(id, channel);
   }
 
   async login(token: string): Promise<string> {
@@ -717,7 +748,8 @@ function makeHarness(
     rejectUnknownServer?: boolean;
     /** Give the fake client its bot user (the orphan sweep needs its id). */
     botUser?: boolean;
-    onPostError?: (info: PostErrorInfo) => void;
+    /** Replaces the harness's own health hook, which records each health in `healths`. */
+    onHealthChanged?: (health: DiscordHealth) => void;
     /** Run the periodic status refresh at this interval (off by default). */
     statusRefreshIntervalMs?: number;
     /** The adapter's clock; defaults to {@link FIXED_NOW}. */
@@ -732,6 +764,8 @@ function makeHarness(
   if (opts.botUser) client.user = { id: BOT_USER_ID, avatar: "set", setAvatar: vi.fn() };
   const store = makePanelStore(opts.writeThrough ? state : undefined, opts.rejectUnknownServer);
   let clientsCreated = 0;
+  /** Every health the adapter reported, in order. */
+  const healths: DiscordHealth[] = [];
   const adapter = new DiscordAdapter({
     core: core as never,
     token: "bot-token",
@@ -746,7 +780,7 @@ function makeHarness(
     readyTimeoutMs: READY_TIMEOUT_MS,
     now: opts.now ?? (() => FIXED_NOW),
     botAvatar: opts.botAvatar,
-    onPostError: opts.onPostError,
+    onHealthChanged: opts.onHealthChanged ?? ((health) => healths.push(health)),
   });
 
   /** Build one of our customIds, registering handles for the given ids. */
@@ -802,6 +836,9 @@ function makeHarness(
     id,
     start,
     settle,
+    healths,
+    /** The health last reported. */
+    health: (): DiscordHealth | undefined => healths.at(-1),
     clientsCreated: () => clientsCreated,
   };
 }
@@ -3856,13 +3893,9 @@ describe("adapter: panel bookkeeping", () => {
       [50001, "Missing Access"],
       [50013, "Missing Permissions"],
     ])(
-      "%i %s keeps every stored id, reposts nothing, and warns and reports once",
+      "%i %s keeps every stored id, reposts nothing, warns once and reports the channel",
       async (code, text) => {
-        const errors: PostErrorInfo[] = [];
-        const h = makeHarness(postedState(), {
-          existingMessages: POSTED_MESSAGES,
-          onPostError: (info) => errors.push(info),
-        });
+        const h = makeHarness(postedState(), { existingMessages: POSTED_MESSAGES });
         await h.start();
         for (const id of POSTED_MESSAGES) h.chan.failFetch(id, discordError(code, text));
 
@@ -3876,8 +3909,8 @@ describe("adapter: panel bookkeeping", () => {
         expect(
           h.log.fields("warn", "panel channel unreachable; keeping stored panel ids"),
         ).toHaveLength(1);
-        expect(errors).toEqual([
-          expect.objectContaining({ channelId: "control-chan", code, permission: code !== 10003 }),
+        expect(h.health()?.refusedChannels).toEqual([
+          { channelId: "control-chan", role: "control", code },
         ]);
       },
     );
@@ -4069,14 +4102,12 @@ describe("adapter: panel edit budget", () => {
   async function startedHarness(
     opts: {
       overrides?: Partial<CoreState>;
-      onPostError?: (info: PostErrorInfo) => void;
       now?: () => Date;
     } = {},
   ) {
     const h = makeHarness(postedState(opts.overrides), {
       existingMessages: POSTED_MESSAGES,
       statusRefreshIntervalMs: INTERVAL,
-      onPostError: opts.onPostError,
       now: opts.now,
     });
     await h.start();
@@ -4200,17 +4231,12 @@ describe("adapter: panel edit budget", () => {
     const capError = () =>
       discordError(30046, "Maximum number of edits to messages older than 1 hour reached.");
 
-    /** A harness whose clock the test moves, recording what the host is told. */
+    /** A harness whose clock the test moves. */
     async function cappedHarness() {
       let clock = FIXED_NOW.getTime();
-      const reported: PostErrorInfo[] = [];
-      const h = await startedHarness({
-        onPostError: (info) => reported.push(info),
-        now: () => new Date(clock),
-      });
+      const h = await startedHarness({ now: () => new Date(clock) });
       return {
         h,
-        reported,
         advance: (ms: number) => {
           clock += ms;
         },
@@ -4231,7 +4257,7 @@ describe("adapter: panel edit budget", () => {
     }
 
     it("rebuilds every panel, in order, once, instead of pausing the refused one", async () => {
-      const { h, reported } = await cappedHarness();
+      const { h } = await cappedHarness();
 
       await capOn(h, "server-1", BOB);
 
@@ -4244,15 +4270,8 @@ describe("adapter: panel edit budget", () => {
       expect(h.chan.sent.map((s) => heading(s.payload))).toEqual(HEADINGS);
       // Drawn from current state: the change the refused edit carried is on it.
       expect(JSON.stringify(h.chan.sent[0]!.payload)).toContain("Bob");
-      expect(reported).toEqual([
-        expect.objectContaining({
-          channelId: "control-chan",
-          code: 30046,
-          permission: false,
-          editCap: true,
-          panelsRebuilt: true,
-        }),
-      ]);
+      // Nothing is left stale and nobody must act: the health does not show it.
+      expect(h.healths.some((health) => health.editsPaused)).toBe(false);
 
       // The fresh panels take edits again, in place.
       h.core.team = BOB_AND_ANN;
@@ -4286,10 +4305,10 @@ describe("adapter: panel edit budget", () => {
     });
 
     it("pauses the panel instead when a second 30046 comes within the hour", async () => {
-      const { h, reported, advance } = await cappedHarness();
+      const { h, advance } = await cappedHarness();
+      h.client.emit(Events.ShardReady, 0);
       await capOn(h, "server-1", BOB);
       h.chan.reset();
-      reported.length = 0;
 
       advance(EDIT_CAP_REBUILD_INTERVAL_MS - 1);
       await capOn(h, "posted-0", BOB_AND_ANN);
@@ -4299,20 +4318,28 @@ describe("adapter: panel edit budget", () => {
       expect(h.log.messages("info").filter((m) => m === REBUILT)).toHaveLength(1);
       expect(h.log.messages("error")).toEqual([PAUSED]);
       expect(h.timers.pendingMs()).toContain(EDIT_CAP_BACKOFF_MS);
-      expect(reported).toEqual([
-        expect.objectContaining({ code: 30046, permission: false, editCap: true }),
-      ]);
-      expect(reported[0]!.panelsRebuilt).toBeUndefined();
+      expect(h.health()).toMatchObject({
+        editsPaused: true,
+        level: "degraded",
+        caption: "panels update less often · Discord is limiting edits for now",
+      });
 
-      // Discord would take edits again; the panel still waits out its pause.
+      // Discord would take edits again; the panel still waits out its pause,
+      // and a write elsewhere succeeding does not end it.
       h.chan.clearFailures();
       await tick(h);
       expect(h.chan.edits).toEqual([]);
+      h.state.config.loggingChannelId = "log-chan";
+      h.core.emit("playerDeath", { name: "Bob" });
+      await h.settle();
+      expect(h.chan.lines()).toHaveLength(1);
+      expect(h.health()?.editsPaused).toBe(true);
 
       // The pause ends: the newest panel goes out, once.
       h.timers.fire(EDIT_CAP_BACKOFF_MS);
       await flush();
       expect(h.chan.editsTo("posted-0")).toEqual([expect.stringContaining("Ann")]);
+      expect(h.health()?.editsPaused).toBe(false);
     });
 
     it("rebuilds again once the hour has passed", async () => {
@@ -4488,6 +4515,7 @@ describe("adapter: reconnecting before offline", () => {
       const adapter = new DiscordAdapter({
         core,
         token: "bot-token",
+        onHealthChanged: () => {},
         timers: timers.provider,
         clientFactory: () => client as never,
         statusRefreshIntervalMs: 0,
@@ -4530,6 +4558,7 @@ describe("adapter: reconnecting before offline", () => {
       const adapter = new DiscordAdapter({
         core,
         token: "bot-token",
+        onHealthChanged: () => {},
         timers: timers.provider,
         clientFactory: () => client as never,
         statusRefreshIntervalMs: 0,
@@ -5003,11 +5032,24 @@ describe("adapter: alarm pushes and alarm watching", () => {
   const SERVER = "Server srv-1";
 
   /** Started, with the gateway ready (ShardReady). */
-  async function alarmHarness(opts: { config?: Partial<AppConfig>; ready?: boolean } = {}) {
+  async function alarmHarness(
+    opts: {
+      config?: Partial<AppConfig>;
+      ready?: boolean;
+      now?: () => Date;
+      statusRefreshIntervalMs?: number;
+      onHealthChanged?: (health: DiscordHealth) => void;
+    } = {},
+  ) {
     const state = postedState({
       config: makeConfig({ loggingChannelId: "log-chan", ...opts.config }),
     });
-    const h = makeHarness(state, { existingMessages: POSTED_MESSAGES });
+    const h = makeHarness(state, {
+      existingMessages: POSTED_MESSAGES,
+      now: opts.now,
+      statusRefreshIntervalMs: opts.statusRefreshIntervalMs,
+      onHealthChanged: opts.onHealthChanged,
+    });
     await h.start();
     if (opts.ready !== false) {
       h.client.emit(Events.ShardReady, 0);
@@ -5050,8 +5092,8 @@ describe("adapter: alarm pushes and alarm watching", () => {
   });
 
   const offline = (
-    overrides: Partial<AlarmWatchNotice & { kind: "serverOffline" }> = {},
-  ): AlarmWatchNotice => ({
+    overrides: Partial<AlarmServerOfflineNotice> = {},
+  ): AlarmServerOfflineNotice => ({
     kind: "serverOffline",
     serverId: SERVER_ID,
     serverName: SERVER,
@@ -5154,7 +5196,7 @@ describe("adapter: alarm pushes and alarm watching", () => {
     it("an alarm server already down at start-up says since Conduit started", async () => {
       const h = await alarmHarness();
       h.core.emit("alarmWatch", offline({ firstConnect: "startUp" }));
-      h.core.emit("alarmWatch", offline({ firstConnect: "pairing" }));
+      h.core.emit("alarmWatch", offline({ serverId: "srv-2", firstConnect: "pairing" }));
       await h.settle();
       expect(h.chan.lines()).toEqual([
         expect.stringContaining(
@@ -5187,17 +5229,188 @@ describe("adapter: alarm pushes and alarm watching", () => {
       expect(payload?.allowedMentions).toEqual({ parse: [] });
     });
 
-    it("drops a line whose post failed: not recorded, not retried at the next ready", async () => {
-      const h = await alarmHarness();
-      h.chan.failSends(discordError(50013, "Missing Permissions"));
-      h.core.emit("alarmWatch", offline({ pushDown: true }));
-      await h.settle();
-      expect(h.core.alarmWatchRecorded).toEqual([]);
+    describe("a ⚠️ line that failed to post stays owed", () => {
+      const unavailable = () => discordError(undefined, "Service Unavailable");
+      const warnings = (h: ReturnType<typeof makeHarness>) =>
+        h.chan.lines().filter((line) => line.includes("⚠️"));
 
-      h.chan.failSends(undefined);
-      h.client.emit(Events.ShardResume, 0, 1);
-      await h.settle();
-      expect(h.chan.lines()).toEqual([]);
+      it("is posted at the next gateway ready while the server is still offline, worded from push as it is then", async () => {
+        let clock = FIXED_NOW.getTime();
+        const h = await alarmHarness({ now: () => new Date(clock) });
+        h.chan.failSends(unavailable());
+        h.core.emit("alarmWatch", offline({ pushDown: true, pushDownSince: SENT - 60_000 }));
+        await h.settle();
+        expect(h.chan.lines()).toEqual([]);
+        expect(h.core.alarmWatchRecorded).toEqual([]);
+
+        // Discord drops; meanwhile push comes back, so bot-core now builds the
+        // line saying alarm pushes will be posted.
+        h.client.emit(Events.ShardDisconnect, {}, 0);
+        const rebuilt = offline({ pushDown: false });
+        h.core.owedAlarmLines.set(SERVER_ID, rebuilt);
+        h.chan.failSends(undefined);
+        clock += 5 * 60_000;
+        h.client.emit(Events.ShardResume, 0, 1);
+        await h.settle();
+
+        // Stamped when it went out; "offline since" keeps when the outage began.
+        expect(h.chan.lines()).toEqual([
+          `<@&ADMIN> [14:08:05] ⚠️ _${SERVER}_ offline since ${t(SENT)}: its alarms aren't being watched. Any Rust+ alarm notification for it will be posted here, without the alarm's name. Keep Rust+ notifications on your phone.`,
+        ]);
+        expect(payloads(h)[0]?.allowedMentions).toEqual({ parse: [], roles: ["ADMIN"] });
+        expect(h.core.alarmWatchRecorded).toEqual([rebuilt]);
+      });
+
+      it("is not posted once the server is back", async () => {
+        const h = await alarmHarness();
+        h.chan.failSends(unavailable());
+        h.core.emit("alarmWatch", offline());
+        await h.settle();
+
+        h.core.setServerStatus(SERVER_ID, { status: "connected" });
+        h.chan.failSends(undefined);
+        h.client.emit(Events.ShardResume, 0, 1);
+        await h.settle();
+        expect(warnings(h)).toEqual([]);
+        expect(h.core.alarmWatchRecorded).toEqual([]);
+      });
+
+      it("is posted on the periodic tick when the gateway never dropped", async () => {
+        const h = await alarmHarness({ statusRefreshIntervalMs: 60_000 });
+        h.chan.failSends(unavailable());
+        h.core.emit("alarmWatch", offline());
+        await h.settle();
+        expect(h.chan.lines()).toEqual([]);
+
+        h.chan.failSends(undefined);
+        h.timers.fire(60_000);
+        await h.settle();
+        expect(warnings(h)).toHaveLength(1);
+        expect(h.core.alarmWatchRecorded).toHaveLength(1);
+
+        // Posted: the next tick has nothing to post.
+        h.timers.fire(60_000);
+        await h.settle();
+        expect(warnings(h)).toHaveLength(1);
+      });
+
+      it("posts once when a ready arrives while its first post is still in flight", async () => {
+        const h = await alarmHarness();
+        const release = h.chan.holdSends();
+        h.core.emit("alarmWatch", offline());
+        await flush();
+        h.client.emit(Events.ShardResume, 0, 1);
+        release();
+        await h.settle();
+        expect(warnings(h)).toHaveLength(1);
+        expect(h.core.alarmWatchRecorded).toHaveLength(1);
+      });
+
+      it("posts once for two readies in a row", async () => {
+        const h = await alarmHarness();
+        h.chan.failSends(unavailable());
+        h.core.emit("alarmWatch", offline());
+        await h.settle();
+
+        h.chan.failSends(undefined);
+        h.client.emit(Events.ShardResume, 0, 1);
+        h.client.emit(Events.ShardReady, 0);
+        await h.settle();
+        expect(warnings(h)).toHaveLength(1);
+      });
+
+      it("one owed from before the adapter started is posted at its first ready", async () => {
+        const state = postedState({ config: makeConfig({ loggingChannelId: "log-chan" }) });
+        const h = makeHarness(state, { existingMessages: POSTED_MESSAGES });
+        h.core.owedAlarmLines.set(SERVER_ID, offline());
+        await h.start();
+        expect(h.chan.lines()).toEqual([]);
+
+        h.client.emit(Events.ShardReady, 0);
+        await h.settle();
+        expect(warnings(h)).toHaveLength(1);
+        expect(h.core.alarmWatchRecorded).toHaveLength(1);
+      });
+
+      it("asks what is due again before each post: one settled or reworded meanwhile is posted as it is now", async () => {
+        const h = await alarmHarness();
+        const two = { serverId: "srv-2", serverName: "Server srv-2" };
+        const three = { serverId: "srv-3", serverName: "Server srv-3" };
+        h.chan.failSends(unavailable());
+        h.core.emit("alarmWatch", offline());
+        h.core.emit("alarmWatch", offline(two));
+        h.core.emit("alarmWatch", offline({ ...three, pushDown: true, pushDownSince: SENT }));
+        await h.settle();
+        expect(h.chan.lines()).toEqual([]);
+
+        // Discord is back; while the first line is posting, bot-core settles
+        // srv-2's (it came back, or its removal began) and push comes back,
+        // so srv-3's line is now worded with push up.
+        h.chan.failSends(undefined);
+        const release = h.chan.holdSends();
+        h.client.emit(Events.ShardResume, 0, 1);
+        await flush();
+        h.core.owedAlarmLines.delete("srv-2");
+        const reworded = offline(three);
+        h.core.owedAlarmLines.set("srv-3", reworded);
+        release();
+        await h.settle();
+
+        expect(warnings(h)).toEqual([
+          expect.stringContaining(`_${SERVER}_ offline since`),
+          expect.stringContaining("_Server srv-3_ offline since"),
+        ]);
+        expect(warnings(h)[1]).toContain("will be posted here");
+        expect(h.core.alarmWatchRecorded).toEqual([offline(), reworded]);
+      });
+
+      it("holds back the push notices behind it, so none overtakes it", async () => {
+        const h = await alarmHarness();
+        // The ⚠️ line goes to the logging channel, which fails; the push
+        // notice would go to the control channel, which works.
+        const logChan = makeChannel();
+        h.client.addChannel("log-chan", logChan.channel);
+        logChan.failSends(unavailable());
+        h.core.emit("alarmWatch", offline());
+        h.core.setDuePushNotice({
+          kind: "back",
+          since: SENT,
+          backAt: SENT + 60_000,
+          channelId: "control-chan",
+        });
+        await h.settle();
+        expect(h.chan.lines()).toEqual([]);
+        expect(h.core.pushNoticesRecorded).toEqual([]);
+
+        logChan.failSends(undefined);
+        h.client.emit(Events.ShardResume, 0, 1);
+        await h.settle();
+        expect(logChan.lines()).toEqual([expect.stringContaining("⚠️")]);
+        expect(h.chan.lines()).toEqual([expect.stringContaining("🟢 Push notifications back")]);
+        expect(h.core.alarmWatchRecorded).toHaveLength(1);
+        expect(h.core.pushNoticesRecorded).toHaveLength(1);
+      });
+
+      it("a throwing health hook does not make a posted line read as unposted", async () => {
+        const h = await alarmHarness({
+          onHealthChanged: () => {
+            throw new Error("host broke");
+          },
+        });
+        h.chan.failSends(unavailable());
+        h.core.emit("alarmWatch", offline());
+        await h.settle();
+        h.chan.failSends(undefined);
+        h.client.emit(Events.ShardResume, 0, 1);
+        await h.settle();
+        expect(warnings(h)).toHaveLength(1);
+        expect(h.core.alarmWatchRecorded).toHaveLength(1);
+
+        h.client.emit(Events.ShardResume, 0, 1);
+        await h.settle();
+        expect(warnings(h)).toHaveLength(1);
+        expect(h.log.messages("warn")).toContain("reporting the discord health failed");
+      });
     });
 
     it("a server back is a silent line saying when its alarms weren't watched", async () => {
@@ -5217,6 +5430,46 @@ describe("adapter: alarm pushes and alarm watching", () => {
       ]);
       expect(payloads(h)[0]?.flags).toBe(MessageFlags.SuppressNotifications);
       // Only a ⚠️ line has anything for bot-core to record.
+      expect(h.core.alarmWatchRecorded).toEqual([]);
+    });
+
+    it("a ✅, 💤, plain status or alarm push line that failed to post is dropped, not retried", async () => {
+      const h = await alarmHarness({ statusRefreshIntervalMs: 60_000 });
+      h.chan.failSends(discordError(undefined, "Service Unavailable"));
+      h.core.emit("alarmWatch", {
+        kind: "serverBack",
+        serverId: SERVER_ID,
+        serverName: SERVER,
+        since: SENT,
+        backAt: SENT + 60_000,
+        ping: false,
+      });
+      h.core.emit("alarmPushShown", fresh({ level: "active" }));
+      h.core.emit("alarmPushShown", fresh({ late: true, level: "silent" }));
+      h.core.emit("serverStatusChanged", {
+        serverId: SERVER_ID,
+        status: "offline",
+        previous: "reconnecting",
+      });
+      h.core.emit("alarmWatch", {
+        kind: "asleep",
+        suspendedAt: SENT,
+        resumedAt: SENT,
+        ping: false,
+      });
+      await h.settle();
+      // The 💤 line goes out (and fails) at the next ready.
+      h.client.emit(Events.ShardResume, 0, 1);
+      await h.settle();
+      expect(h.chan.lines()).toEqual([]);
+
+      // Discord works again: the next ready and tick post none of them.
+      h.chan.failSends(undefined);
+      h.client.emit(Events.ShardResume, 0, 1);
+      await h.settle();
+      h.timers.fire(60_000);
+      await h.settle();
+      expect(h.chan.lines()).toEqual([]);
       expect(h.core.alarmWatchRecorded).toEqual([]);
     });
 
@@ -5499,6 +5752,271 @@ describe("adapter: alarm pushes and alarm watching", () => {
       expect(payloads(h)[1]?.flags).toBe(MessageFlags.SuppressNotifications);
       expect(h.core.pushNoticesRecorded.map((r) => r.notice)).toEqual([plain]);
     });
+  });
+});
+
+describe("adapter: Discord health", () => {
+  const unavailable = () => discordError(undefined, "Service Unavailable");
+  const denied = () => discordError(50013, "Missing Permissions");
+
+  /** Started, the gateway ready, with a logging channel of its own (`logChan`, named #conduit-log). */
+  async function healthHarness(opts: { statusRefreshIntervalMs?: number } = {}) {
+    const state = postedState({ config: makeConfig({ loggingChannelId: "log-chan" }) });
+    const h = makeHarness(state, {
+      existingMessages: POSTED_MESSAGES,
+      statusRefreshIntervalMs: opts.statusRefreshIntervalMs,
+    });
+    const logChan = makeChannel();
+    Object.assign(logChan.channel, { name: "conduit-log" });
+    h.client.addChannel("log-chan", logChan.channel);
+    await h.start();
+    h.client.emit(Events.ShardReady, 0);
+    await h.settle();
+    h.chan.reset();
+    return { ...h, logChan };
+  }
+
+  /** Post a line to the logging channel. */
+  async function logLine(h: Awaited<ReturnType<typeof healthHarness>>): Promise<void> {
+    h.core.emit("playerDeath", { name: "Bob" });
+    await h.settle();
+  }
+
+  it("is connecting until the first ready, then connected, and reported only when it changes", async () => {
+    const h = makeHarness(postedState(), { existingMessages: POSTED_MESSAGES });
+    await h.start();
+    expect(h.health()).toMatchObject({ gateway: "connecting", level: "degraded" });
+
+    h.client.emit(Events.ShardReady, 0);
+    expect(h.health()).toMatchObject({ gateway: "ready", level: "ok", caption: "connected" });
+    const reported = h.healths.length;
+    await h.adapter.reconstructPanels();
+    expect(h.healths).toHaveLength(reported);
+  });
+
+  it("a failed send says the last message didn't send, until a write succeeds", async () => {
+    const h = await healthHarness();
+    h.logChan.failSends(unavailable());
+    await logLine(h);
+    expect(h.health()).toMatchObject({
+      level: "degraded",
+      caption: "connected, but the last message didn't send",
+      lastSendFailed: true,
+      refusedChannels: [],
+    });
+
+    // Any write that succeeds clears it, here a panel edit in the control channel.
+    await h.adapter.reconstructPanels();
+    expect(h.health()).toMatchObject({ level: "ok", caption: "connected", lastSendFailed: false });
+  });
+
+  it("a passing failure is forgotten at the next gateway ready", async () => {
+    const h = await healthHarness();
+    h.logChan.failSends(unavailable());
+    await logLine(h);
+    h.client.emit(Events.ShardResume, 0, 1);
+    expect(h.health()).toMatchObject({ level: "ok", lastSendFailed: false });
+  });
+
+  it("a channel refusing posts stays in the health until a write to that same channel succeeds", async () => {
+    const h = await healthHarness();
+    h.logChan.failSends(denied());
+    await logLine(h);
+    const refused = {
+      level: "degraded",
+      caption: "can't post in #conduit-log · check the bot's permissions there",
+      refusedChannels: [
+        { channelId: "log-chan", role: "logging", name: "conduit-log", code: 50013 },
+      ],
+    };
+    expect(h.health()).toMatchObject(refused);
+
+    // The control channel works, and the gateway comes back: still refused.
+    await h.adapter.reconstructPanels();
+    h.client.emit(Events.ShardResume, 0, 1);
+    expect(h.health()).toMatchObject(refused);
+
+    h.logChan.failSends(undefined);
+    await logLine(h);
+    expect(h.health()).toMatchObject({ level: "ok", caption: "connected", refusedChannels: [] });
+  });
+
+  it("a channel no longer configured does not count", async () => {
+    const h = await healthHarness({ statusRefreshIntervalMs: 60_000 });
+    h.logChan.failSends(denied());
+    await logLine(h);
+    expect(h.health()?.refusedChannels).toHaveLength(1);
+
+    h.state.config.loggingChannelId = "log-2";
+    h.timers.fire(60_000);
+    await h.settle();
+    expect(h.health()).toMatchObject({ level: "ok", refusedChannels: [] });
+  });
+
+  it("a channel that cannot be fetched reaches the health", async () => {
+    const h = await healthHarness();
+    h.client.channels.cache.get = () => undefined;
+    let fetchError: unknown = discordError(10003, "Unknown Channel");
+    h.client.channels.fetch = async () => {
+      throw fetchError;
+    };
+    await logLine(h);
+    expect(h.health()).toMatchObject({
+      caption: "can't post in the log channel · check the bot's permissions there",
+      refusedChannels: [{ channelId: "log-chan", role: "logging", code: 10003 }],
+    });
+
+    // A fetch that fails for a passing reason is a failed send.
+    h.state.config.loggingChannelId = "log-2";
+    fetchError = unavailable();
+    await logLine(h);
+    expect(h.health()).toMatchObject({ refusedChannels: [], lastSendFailed: true });
+  });
+
+  it("a gateway drop is amber for its grace, then red, and connected again at the ready", async () => {
+    const h = await healthHarness();
+    h.client.emit(Events.ShardDisconnect, {}, 0);
+    h.client.emit(Events.ShardReconnecting, 0);
+    expect(h.health()).toMatchObject({
+      gateway: "reconnecting",
+      gatewaySince: FIXED_NOW.getTime(),
+      level: "degraded",
+      caption: "reconnecting…",
+    });
+
+    h.timers.fire(DISCORD_GATEWAY_GRACE_MS);
+    expect(h.health()).toMatchObject({
+      gateway: "unreachable",
+      level: "down",
+      caption: "can't reach Discord · retrying",
+    });
+
+    h.client.emit(Events.ShardResume, 0, 1);
+    expect(h.health()).toMatchObject({ gateway: "ready", level: "ok", caption: "connected" });
+    expect(h.health()?.gatewaySince).toBeUndefined();
+    expect(h.timers.pendingMs()).not.toContain(DISCORD_GATEWAY_GRACE_MS);
+  });
+
+  it("Discord closing the gateway for good says what to do, without a grace or a retry", async () => {
+    const h = await healthHarness();
+    // discord.js emits ShardDisconnect only for close codes it does not
+    // reconnect after; 4004 is the bot token reset in the Developer Portal.
+    h.client.emit(Events.ShardDisconnect, { code: 4004 }, 0);
+    const refused = {
+      gateway: "closed",
+      closeCode: 4004,
+      level: "down",
+      caption: "Discord refused the bot token · set up the bot again",
+    };
+    expect(h.health()).toMatchObject(refused);
+    expect(h.timers.pendingMs()).not.toContain(DISCORD_GATEWAY_GRACE_MS);
+
+    // Nothing else changes it into "reconnecting" or "can't reach Discord".
+    h.client.emit(Events.ShardReconnecting, 0);
+    expect(h.health()).toMatchObject(refused);
+
+    const intents = await healthHarness();
+    intents.client.emit(Events.ShardDisconnect, { code: 4014 }, 0);
+    expect(intents.health()).toMatchObject({
+      gateway: "closed",
+      level: "down",
+      caption: expect.stringMatching(/^Discord refused the Server Members intent · /),
+    });
+  });
+
+  it("a channel discord.js resolves to nothing (its server not loaded yet) is a failed send, not a refusal", async () => {
+    const h = await healthHarness();
+    h.client.channels.cache.get = () => undefined;
+    h.client.channels.fetch = async () => null;
+    await logLine(h);
+    expect(h.health()).toMatchObject({
+      refusedChannels: [],
+      lastSendFailed: true,
+      caption: "connected, but the last message didn't send",
+    });
+
+    // A panel write that resolves nothing likewise.
+    h.client.emit(Events.ShardResume, 0, 1);
+    await h.adapter.reconstructPanels();
+    expect(h.health()).toMatchObject({ refusedChannels: [], lastSendFailed: true });
+  });
+
+  it("a channel that resolves but cannot hold messages refuses posts", async () => {
+    const h = await healthHarness();
+    h.client.addChannel("log-chan", { name: "a-category" });
+    await logLine(h);
+    expect(h.health()).toMatchObject({
+      refusedChannels: [{ channelId: "log-chan", role: "logging", name: "a-category" }],
+    });
+  });
+
+  it("a stop reports nothing more and disarms the grace", async () => {
+    const h = await healthHarness();
+    h.client.emit(Events.ShardDisconnect, {}, 0);
+    const reported = h.healths.length;
+    await h.adapter.stop();
+    expect(h.timers.pendingMs()).not.toContain(DISCORD_GATEWAY_GRACE_MS);
+    expect(h.healths).toHaveLength(reported);
+  });
+});
+
+describe("adapter: panels of servers that are not connected", () => {
+  const timeout = () => discordError(undefined, "Service Unavailable");
+
+  async function droppedHarness(opts: { statusRefreshIntervalMs?: number } = {}) {
+    const h = makeHarness(postedState(), {
+      existingMessages: POSTED_MESSAGES,
+      statusRefreshIntervalMs: opts.statusRefreshIntervalMs,
+    });
+    await h.start();
+    h.client.emit(Events.ShardReady, 0);
+    await h.settle();
+    // Discord drops, and the server goes offline meanwhile: its panel edits fail.
+    h.client.emit(Events.ShardDisconnect, {}, 0);
+    for (const id of POSTED_MESSAGES) h.chan.failEdit(id, timeout());
+    h.core.setServerStatus(SERVER_ID, { status: "offline", lastSeenAt: FIXED_NOW.getTime() });
+    await h.settle();
+    expect(h.chan.edits).toEqual([]);
+    h.chan.clearFailures();
+    h.chan.reset();
+    return h;
+  }
+
+  it("are redrawn at the gateway ready after their edits failed", async () => {
+    const h = await droppedHarness();
+    h.client.emit(Events.ShardResume, 0, 1);
+    await h.settle();
+    expect(h.chan.editsTo("server-1").at(-1)).toContain("🔴 Offline");
+    expect(h.chan.edits.map((e) => e.id).sort()).toEqual([...POSTED_MESSAGES].sort());
+
+    // Up to date now: the next ready costs no edit.
+    h.chan.reset();
+    h.client.emit(Events.ShardResume, 0, 1);
+    await h.settle();
+    expect(h.chan.edits).toEqual([]);
+  });
+
+  it("are redrawn on the periodic tick when their last edit failed", async () => {
+    const h = await droppedHarness({ statusRefreshIntervalMs: 60_000 });
+    h.timers.fire(60_000);
+    await h.settle();
+    expect(h.chan.editsTo("server-1").at(-1)).toContain("🔴 Offline");
+
+    h.chan.reset();
+    h.timers.fire(60_000);
+    await h.settle();
+    expect(h.chan.edits).toEqual([]);
+  });
+
+  it("a connected server's panels get no extra edit at a ready", async () => {
+    const h = makeHarness(postedState(), { existingMessages: POSTED_MESSAGES });
+    await h.start();
+    h.client.emit(Events.ShardReady, 0);
+    await h.settle();
+    h.client.emit(Events.ShardDisconnect, {}, 0);
+    h.client.emit(Events.ShardResume, 0, 1);
+    await h.settle();
+    expect(h.chan.edits).toEqual([]);
   });
 });
 

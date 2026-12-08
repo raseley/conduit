@@ -9,7 +9,7 @@
  *
  * The host (the desktop app) does:
  * ```ts
- * const adapter = new DiscordAdapter({ core, token, logger, panelStore });
+ * const adapter = new DiscordAdapter({ core, token, logger, panelStore, onHealthChanged });
  * await adapter.start();
  * // …later…
  * await adapter.stop();
@@ -28,9 +28,16 @@ export {
   type DispatchOutcome,
   type ClientFactory,
   type Logger,
-  type PostErrorInfo,
   type ReconcileReport,
 } from "./adapter.js";
+
+export {
+  DISCORD_GATEWAY_GRACE_MS,
+  describeDiscordHealth,
+  type DiscordHealth,
+  type DiscordHealthParts,
+  type DiscordRefusedChannel,
+} from "./health.js";
 
 export {
   buildCustomId,
