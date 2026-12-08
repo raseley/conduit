@@ -352,9 +352,11 @@ function setup(
     makeClient?: (options: ClientOptions) => unknown;
     /** Adjust each {@link FakeClient} as it is built, before it connects. */
     configureClient?: (client: FakeClient) => void;
+    /** Build the store from the seed instead of a plain {@link InMemoryStateStore}. */
+    makeStore?: (seed: Seed) => InMemoryStateStore;
   } = {},
 ) {
-  const store = new InMemoryStateStore(seed);
+  const store = opts.makeStore ? opts.makeStore(seed) : new InMemoryStateStore(seed);
   const fcm = new FakeFcm();
   const clients: FakeClient[] = [];
   const clientFactory = vi.fn((options: ClientOptions) => {
@@ -897,6 +899,41 @@ describe("BotCore connectServer and entity interest", () => {
 
 // ── start-on-login preference ────────────────────────────────────────────────
 
+/**
+ * A store whose config writes reject without applying anything, as the
+ * `StateStore` contract has a failed write leave later reads.
+ */
+class RefusingConfigStore extends InMemoryStateStore {
+  constructor(
+    seed: Seed,
+    private readonly failure: Error,
+  ) {
+    super(seed);
+  }
+
+  override async setConfig(_config: AppConfig): Promise<void> {
+    throw this.failure;
+  }
+}
+
+/**
+ * A store whose config writes apply and then reject: what the `StateStore`
+ * contract allows when another write overtook the failing save and kept it.
+ */
+class OvertakenConfigStore extends InMemoryStateStore {
+  constructor(
+    seed: Seed,
+    private readonly failure: Error,
+  ) {
+    super(seed);
+  }
+
+  override async setConfig(config: AppConfig): Promise<void> {
+    await super.setConfig(config);
+    throw this.failure;
+  }
+}
+
 describe("BotCore start-on-login preference", () => {
   it.each([true, false])("persists %s and announces it to the host", async (enabled) => {
     const { core, store } = setup({
@@ -940,6 +977,39 @@ describe("BotCore start-on-login preference", () => {
     await core.setStartOnLogin(true);
 
     expect(persistedWhenAnnounced).toEqual([true]);
+  });
+
+  it("a save the store refuses is rethrown, announces nothing and leaves the stored value", async () => {
+    const failure = new Error("disk full");
+    const { core, store } = setup(
+      { config: { startOnLogin: false, roleCapabilities: { admin: ["A"], user: [] } } },
+      { makeStore: (seed) => new RefusingConfigStore(seed, failure) },
+    );
+    await core.start();
+    const announced: { enabled: boolean }[] = [];
+    core.on("startOnLoginChanged", (e) => announced.push(e));
+
+    await expect(core.setStartOnLogin(true)).rejects.toBe(failure);
+
+    expect(store.getConfig().startOnLogin).toBe(false);
+    expect(core.getConfig().startOnLogin).toBe(false);
+    expect(announced).toEqual([]);
+  });
+
+  it("a failed save whose change stayed stored is announced, so the login item follows it, then rethrown", async () => {
+    const failure = new Error("EPERM: rename");
+    const { core, store } = setup(
+      { config: { startOnLogin: false, roleCapabilities: { admin: ["A"], user: [] } } },
+      { makeStore: (seed) => new OvertakenConfigStore(seed, failure) },
+    );
+    await core.start();
+    const announced: { enabled: boolean }[] = [];
+    core.on("startOnLoginChanged", (e) => announced.push(e));
+
+    await expect(core.setStartOnLogin(true)).rejects.toBe(failure);
+
+    expect(store.getConfig().startOnLogin).toBe(true);
+    expect(announced).toEqual([{ enabled: true }]);
   });
 });
 
@@ -4303,9 +4373,15 @@ async function settle(): Promise<void> {
  * A started core over fakes with a movable clock, recording the push events.
  * The listener is armed by the runtime unless `arm` is false.
  */
-async function pushCore(seed: Seed = {}, opts: { arm?: boolean } = {}) {
+async function pushCore(
+  seed: Seed = {},
+  opts: { arm?: boolean; makeStore?: (seed: Seed) => InMemoryStateStore } = {},
+) {
   let clock = CLOCK_NOW;
-  const h = setup({ credentials: makeFreshCreds(), ...seed }, { now: () => clock });
+  const h = setup(
+    { credentials: makeFreshCreds(), ...seed },
+    { now: () => clock, makeStore: opts.makeStore },
+  );
   const health: PushHealthEvent[] = [];
   const notices: PushNotice[] = [];
   const recovered: { rejectedSince: number }[] = [];
@@ -4974,7 +5050,8 @@ describe("BotCore push recovery", () => {
   it("step 5, a failed write the store kept in memory: the retry still moves the listener to the new device", async () => {
     const h = await pushCore({ persistentIds: ["old-1"] });
     const write = h.store.setCredentials.bind(h.store);
-    // As PersistentStateStore does: the bundle lands in memory, then the save fails.
+    // As PersistentStateStore can when another write overtakes the failing save:
+    // the bundle stays in memory, and the save fails.
     vi.spyOn(h.store, "setCredentials").mockImplementationOnce(async (credentials) => {
       await write(credentials);
       throw new Error("EPERM: rename");
@@ -5300,18 +5377,249 @@ describe("BotCore push notices", () => {
     });
   });
 
-  it("a failure to save a posted notice is logged, never thrown, and the notice stays due", async () => {
+  it("a failure to save a posted notice is logged, never thrown, and the notice is not due again this session", async () => {
     const h = await pushCore();
     h.graceOver();
     const due = h.core.getDuePushNotice()!;
-    vi.spyOn(h.store, "setConfig").mockRejectedValueOnce(new Error("disk full"));
+    // The disk keeps refusing writes; the store leaves its record as it was.
+    const setConfig = vi.spyOn(h.store, "setConfig").mockRejectedValue(new Error("disk full"));
 
     await expect(h.core.recordPushNoticePosted(due, { channelId: "log" })).resolves.toBeUndefined();
 
     expect(h.logger.warned("saving a posted push notice failed")).toBe(true);
+    expect(h.store.getConfig().pushRecovery).toBeUndefined();
+    // Not posted (and pinged) again on every status tick.
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+    h.advance(PUSH_NOTICE_MIN_INTERVAL_MS);
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+
+    // Its closing line still comes, to the channel it went to.
+    setConfig.mockRestore();
+    h.login();
+    h.hold();
+    const back = h.core.getDuePushNotice();
+    expect(back).toMatchObject({ kind: "back", since: CLOCK_NOW, channelId: "log" });
+    await h.core.recordPushNoticePosted(back!, { channelId: "log" });
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+    expect(h.store.getConfig().pushRecovery).toBeUndefined();
+  });
+
+  it("a rejected notice whose save failed is carried by the next push-recovery save", async () => {
+    const h = await pushCore({
+      config: makeConfig({ pushRecovery: { lastAutoAttemptAt: CLOCK_NOW - 60_000 } }),
+    });
+    h.reject();
+    await h.dwellOver();
+    const rejected = h.core.getDuePushNotice()!;
+    expect(rejected).toMatchObject({ kind: "rejected" });
+    vi.spyOn(h.store, "setConfig").mockRejectedValueOnce(new Error("disk full"));
+
+    await h.core.recordPushNoticePosted(rejected, { channelId: "log" });
+    expect(h.store.getConfig().pushRecovery?.noticePosted).toBeUndefined();
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+
+    // Google takes the old device back: clearing the rejection time saves the
+    // notice record with it, so a restart would still close it.
+    h.login();
+    h.hold();
+    await settle();
+    expect(h.store.getConfig().pushRecovery?.noticePosted).toMatchObject({
+      kind: "rejected",
+      channelId: "log",
+    });
+    const recovered = h.core.getDuePushNotice()!;
+    expect(recovered).toMatchObject({ kind: "recovered", reregistered: false, channelId: "log" });
+  });
+
+  it("a back whose save failed is not due again, and the next outage's offline is", async () => {
+    const h = await pickyPushCore();
+    h.graceOver();
+    await h.core.recordPushNoticePosted(h.core.getDuePushNotice()!, { channelId: "log" });
+    expect(h.store.getConfig().pushRecovery?.noticePosted?.kind).toBe("offline");
+    h.login();
+    h.hold();
+    const back = h.core.getDuePushNotice()!;
+    expect(back).toMatchObject({ kind: "back", channelId: "log" });
+    h.store.refuses = () => true;
+
+    await h.core.recordPushNoticePosted(back, { channelId: "log" });
+
+    expect(h.logger.warned("saving a posted push notice failed")).toBe(true);
+    // The disk still holds the open offline notice; this session closed it.
+    expect(h.store.getConfig().pushRecovery?.noticePosted?.kind).toBe("offline");
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+
+    h.advance(PUSH_NOTICE_MIN_INTERVAL_MS);
+    const dropAt = h.now();
+    h.emit({ consecutiveFailures: 1, lastFailure: "network" });
+    h.graceOver();
+    expect(h.core.getDuePushNotice()).toEqual({
+      kind: "offline",
+      since: dropAt,
+      cause: "unreachable",
+    });
+  });
+
+  it("a recovered line whose save failed is not due again", async () => {
+    const h = await pickyPushCore({
+      config: makeConfig({
+        pushRecovery: {
+          noticePosted: { kind: "rejected", since: 1_000, cause: "google", channelId: "log" },
+          recoveredPending: { rejectedSince: 1_000 },
+        },
+      }),
+    });
+    h.login();
+    h.hold();
+    const recovered = h.core.getDuePushNotice()!;
+    expect(recovered).toMatchObject({ kind: "recovered", reregistered: true });
+    h.store.refuses = () => true;
+
+    await h.core.recordPushNoticePosted(recovered, { channelId: "log" });
+
+    expect(h.logger.warned("saving a posted push notice failed")).toBe(true);
+    expect(h.store.getConfig().pushRecovery?.recoveredPending).toEqual({ rejectedSince: 1_000 });
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+  });
+
+  it("a re-registration whose save failed keeps its line due, and the next push-recovery save writes it", async () => {
+    const h = await pickyPushCore();
+    h.store.refuses = (config) => config.pushRecovery?.recoveredPending !== undefined;
+    h.reject();
+    await h.dwellOver();
+
+    expect(h.recovered).toEqual([{ rejectedSince: CLOCK_NOW }]);
+    expect(h.logger.warned("push recovery: saving the re-registration failed")).toBe(true);
+    expect(h.store.getConfig().pushRecovery?.recoveredPending).toBeUndefined();
+    const due = { kind: "recovered", rejectedSince: CLOCK_NOW, reregistered: true } as const;
+    expect(h.core.getDuePushNotice()).toEqual(due);
+
+    // The new device's login holds: clearing the rejection time saves the line with it.
+    h.store.refuses = () => false;
+    h.login(2);
+    h.hold();
+    await settle();
+    expect(h.store.getConfig().pushRecovery).toEqual({
+      lastAutoAttemptAt: CLOCK_NOW + PUSH_RECOVERY_DWELL_MS,
+      recoveredPending: { rejectedSince: CLOCK_NOW },
+    });
     expect(h.core.getDuePushNotice()).toEqual(due);
   });
+
+  it("a reset after a failed save leaves nothing due", async () => {
+    const h = await pickyPushCore();
+    h.store.refuses = (config) => config.pushRecovery?.recoveredPending !== undefined;
+    h.reject();
+    await h.dwellOver();
+    expect(h.core.getDuePushNotice()).toMatchObject({ kind: "recovered" });
+
+    await h.core.reset();
+
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+  });
+
+  it("a posted notice's save that fails after a reset leaves the new setup's first offline due at once", async () => {
+    const h = await heldPushCore();
+    h.graceOver();
+    const offline = h.core.getDuePushNotice()!;
+    expect(offline).toMatchObject({ kind: "offline" });
+    const save = h.store.holdNext();
+    const posting = h.core.recordPushNoticePosted(offline, { channelId: "log" });
+
+    await h.core.reset();
+    save.reject(new Error("disk full"));
+    await posting;
+
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+    // Set up again: the 15-minute limit belongs to the wiped session, so the
+    // first outage on the new setup is told at once.
+    await h.core.registerCredentials({ onSteamLogin: async () => {} }, { discordBotToken: "bot" });
+    await h.core.startPushListener();
+    const dropAt = h.now();
+    h.emit({ consecutiveFailures: 1, lastFailure: "network" });
+    h.graceOver();
+    expect(h.core.getDuePushNotice()).toEqual({
+      kind: "offline",
+      since: dropAt,
+      cause: "unreachable",
+    });
+  });
+
+  it("an earlier save that succeeds after a later one failed does not bring a posted rejected notice back", async () => {
+    const h = await heldPushCore({
+      config: makeConfig({ pushRecovery: { lastAutoAttemptAt: CLOCK_NOW - 60_000 } }),
+    });
+    h.graceOver();
+    const offline = h.core.getDuePushNotice()!;
+    expect(offline).toMatchObject({ kind: "offline" });
+    const saveA = h.store.holdNext();
+    const postingOffline = h.core.recordPushNoticePosted(offline, { channelId: "log" });
+
+    h.reject();
+    await h.dwellOver();
+    const rejected = h.core.getDuePushNotice()!;
+    expect(rejected).toMatchObject({ kind: "rejected" });
+    h.store.refuses = () => true;
+    await h.core.recordPushNoticePosted(rejected, { channelId: "log" });
+    expect(h.logger.warned("saving a posted push notice failed")).toBe(true);
+
+    saveA.resolve();
+    await postingOffline;
+
+    // The disk holds the offline record; this session posted the rejected one,
+    // so it does not ping the admins again on the next tick.
+    expect(h.store.getConfig().pushRecovery?.noticePosted?.kind).toBe("offline");
+    expect(h.core.getDuePushNotice()).toBeUndefined();
+  });
 });
+
+/**
+ * A store that refuses the config writes {@link refuses} picks, applying
+ * nothing, as the `StateStore` contract has a failed write leave later reads.
+ */
+class PickyConfigStore extends InMemoryStateStore {
+  refuses: (config: AppConfig) => boolean = () => false;
+
+  override async setConfig(config: AppConfig): Promise<void> {
+    if (this.refuses(config)) throw new Error("disk full");
+    await super.setConfig(config);
+  }
+}
+
+/** {@link pushCore} over a {@link PickyConfigStore}. */
+async function pickyPushCore(seed: Seed = {}) {
+  const h = await pushCore(seed, { makeStore: (s) => new PickyConfigStore(s) });
+  return { ...h, store: h.store as PickyConfigStore };
+}
+
+/**
+ * A {@link PickyConfigStore} that can hold its next config save open: the
+ * write is read back at once, and the save settles when the test says. A held
+ * save that fails undoes nothing, as the `StateStore` contract allows once a
+ * later write has overtaken it (every test here overtakes it before it fails).
+ */
+class HeldConfigStore extends PickyConfigStore {
+  private held: ReturnType<typeof deferred<void>> | undefined;
+
+  /** Hold the next config save open until the returned handle settles it. */
+  holdNext(): ReturnType<typeof deferred<void>> {
+    this.held = deferred();
+    return this.held;
+  }
+
+  override async setConfig(config: AppConfig): Promise<void> {
+    const held = this.held;
+    this.held = undefined;
+    await super.setConfig(config);
+    if (held) await held.promise;
+  }
+}
+
+/** {@link pushCore} over a {@link HeldConfigStore}. */
+async function heldPushCore(seed: Seed = {}) {
+  const h = await pushCore(seed, { makeStore: (s) => new HeldConfigStore(s) });
+  return { ...h, store: h.store as HeldConfigStore };
+}
 
 describe("BotCore pairing result", () => {
   it("the wizard's default pairing wait is five minutes", () => {
@@ -6873,8 +7181,34 @@ describe("BotCore owed alarm server offline lines", () => {
 
 // ── removing a server ────────────────────────────────────────────────────────
 
+/** A store whose server removals reject without applying anything, as a failed save leaves it. */
+class RefusingRemoveStore extends InMemoryStateStore {
+  override async removeServer(_serverId: string): Promise<void> {
+    throw new Error("disk full");
+  }
+}
+
 describe("BotCore removeServer", () => {
   type StatusEvent = BotCoreEventMap["serverStatusChanged"][0];
+
+  it("a removal the store refuses is rethrown and announces nothing; the server stays held, offline", async () => {
+    const h = setup(
+      { servers: [makeServer("a"), makeServer("b")], credentials: makeStoredCreds() },
+      { makeStore: (seed) => new RefusingRemoveStore(seed) },
+    );
+    const removed: BotCoreEventMap["serverRemoved"][0][] = [];
+    h.core.on("serverRemoved", (e) => removed.push(e));
+    await h.core.start();
+    await h.core.connectServer("a");
+
+    await expect(h.core.removeServer("a")).rejects.toThrow("disk full");
+
+    expect(removed).toEqual([]);
+    expect(h.store.getServer("a")).toBeDefined();
+    // Only the store went back: the client is gone, so the server reads offline.
+    expect(h.clientFor("a").disconnect).toHaveBeenCalledOnce();
+    expect(h.core.getServerStatus("a")).toEqual({ status: "offline" });
+  });
 
   async function twoServers(seed: Seed = {}) {
     const h = setup({

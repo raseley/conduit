@@ -36,6 +36,22 @@ export function capPersistentIds(existing: Iterable<string>, ids: Iterable<strin
  * Async CRUD over the persisted data model (servers, entities, config,
  * credentials, FCM persistent-ids). All reads/writes are async so a real
  * backend can do I/O; the in-memory impl resolves synchronously.
+ *
+ * What a write promises the reads (every write method here, `clear` aside):
+ * - While a write is pending, reads already show it: bot-core's setters read the
+ *   whole config, change one field and write it back, and a setter that starts
+ *   while another's save is pending must see that change, or it would write the
+ *   old value back over it.
+ * - A write made on top of a pending one keeps it: if both succeed, both stay.
+ * - A write that rejects leaves later reads as they were before it, so nothing
+ *   shows a value that was never saved, and no later write saves it unasked. A
+ *   backend may keep the refused change when another write landed while the
+ *   failing one was pending (it cannot take the refused change out of the later
+ *   write without losing that one); the desktop's file store accepts that gap.
+ *   It may also keep what its backing store already holds of a write that
+ *   failed part way: reads then show what a restart would read.
+ *   Only the store is put back: what the caller did beside the write (bot-core
+ *   dropping a server's client before removing it, say) is not undone.
  */
 export interface StateStore {
   /** Rehydrate any in-memory caches from the backing store. Called by `BotCore.start`. */

@@ -35,6 +35,23 @@
  * as it was) and never falls back to plaintext; changes to non-secret state
  * still save.
  *
+ * ## A write that fails to save is taken back.
+ * A write changes memory at once (reads show it while its save is pending,
+ * which bot-core's read-change-write setters rely on) and then saves. When the
+ * save fails and no other write was made meanwhile, memory goes back to what
+ * was last saved, so nothing reads a value the files lack and no later save
+ * writes it unasked. When another write was made while the failing save was
+ * pending, the refused change stays: that write's save carries it, and taking
+ * it out would lose that write. That gap is accepted: it needs a second write
+ * within the failing save's moment, and that write's save to succeed (if it
+ * fails too, memory goes back to the last save). A save that fails after it
+ * wrote `state.json` (only the last `credentials.bin` write, which drops the
+ * secrets no longer used, failed) goes back only as far as the files did:
+ * memory then holds what a fresh load would read, the change with any secret
+ * it removed back in place. Only the store goes back: what the caller did
+ * beside the write (bot-core drops a server's client before removing the
+ * server) is not undone.
+ *
  * ## A file that cannot be read is never taken for an empty one.
  * `load()` treats only a missing file as "nothing saved yet". A `credentials.bin`
  * that cannot be opened or decrypted, or a `state.json` that cannot be opened or
@@ -310,6 +327,17 @@ export class PersistentStateStore implements StateStore {
   private persistedSecrets = JSON.stringify(emptySecrets());
   /** The `state.json` content as last written; `undefined` = not written by this instance. */
   private persistedState?: string;
+  /**
+   * The document and credentials as the files read back (last saved or
+   * loaded): where a write whose save failed puts memory back. Never mutated;
+   * copied on the way back.
+   */
+  private saved: { doc: StateDocument; credentials?: StoredCredentials } = { doc: emptyDocument() };
+  /**
+   * Counts every change to memory (each write, `clear`, `load`). A failed save
+   * puts memory back only if nothing changed it since its own write.
+   */
+  private revision = 0;
 
   constructor(opts: PersistentStateStoreOptions) {
     this.dataDir = opts.dataDir;
@@ -338,10 +366,12 @@ export class PersistentStateStore implements StateStore {
       // Only once both files were read: a load that fails removes nothing.
       await this.removeStaleTempFiles();
       this.loadFailure = undefined;
+      this.revision += 1;
       this.credentials = secrets.credentials;
       this.persistedSecrets = JSON.stringify(secrets);
       this.persistedState = undefined;
       this.doc = state ? documentOf(state, secrets) : emptyDocument();
+      this.saved = { doc: structuredClone(this.doc), credentials: this.credentials };
       if (!state) await this.save();
     } catch (err) {
       this.loadFailure = err;
@@ -408,6 +438,8 @@ export class PersistentStateStore implements StateStore {
    * writes are accepted again once both are gone.
    */
   async clear(): Promise<void> {
+    // A write whose save fails after this must not put its old document back.
+    this.revision += 1;
     this.doc = emptyDocument();
     this.credentials = undefined;
     // A save still in flight would otherwise land after the delete and bring
@@ -417,6 +449,7 @@ export class PersistentStateStore implements StateStore {
     await fs.rm(this.credentialsPath, { force: true });
     this.persistedSecrets = JSON.stringify(emptySecrets());
     this.persistedState = undefined;
+    this.saved = { doc: emptyDocument() };
     this.loadFailure = undefined;
   }
 
@@ -471,20 +504,22 @@ export class PersistentStateStore implements StateStore {
   }
 
   async upsertEntity(entity: PairedEntity): Promise<void> {
-    this.refuseAfterFailedLoad();
-    const key = entityKey(entity.serverId, entity.entityId);
-    const idx = this.doc.entities.findIndex((x) => entityKey(x.serverId, x.entityId) === key);
-    const copy = structuredClone(entity);
-    if (idx >= 0) this.doc.entities[idx] = copy;
-    else this.doc.entities.push(copy);
-    await this.save();
+    await this.commit(() => {
+      const key = entityKey(entity.serverId, entity.entityId);
+      const idx = this.doc.entities.findIndex((x) => entityKey(x.serverId, x.entityId) === key);
+      const copy = structuredClone(entity);
+      if (idx >= 0) this.doc.entities[idx] = copy;
+      else this.doc.entities.push(copy);
+    });
   }
 
   async removeEntity(serverId: string, entityId: number): Promise<void> {
-    this.refuseAfterFailedLoad();
-    const key = entityKey(serverId, entityId);
-    this.doc.entities = this.doc.entities.filter((x) => entityKey(x.serverId, x.entityId) !== key);
-    await this.save();
+    await this.commit(() => {
+      const key = entityKey(serverId, entityId);
+      this.doc.entities = this.doc.entities.filter(
+        (x) => entityKey(x.serverId, x.entityId) !== key,
+      );
+    });
   }
 
   // ── credentials (encrypted at rest) ─────────────────────────────────────────
@@ -506,15 +541,15 @@ export class PersistentStateStore implements StateStore {
   }
 
   async addPersistentIds(ids: string[]): Promise<void> {
-    this.refuseAfterFailedLoad();
-    this.doc.persistentIds = capPersistentIds(this.doc.persistentIds, ids);
-    await this.save();
+    await this.commit(() => {
+      this.doc.persistentIds = capPersistentIds(this.doc.persistentIds, ids);
+    });
   }
 
   async clearPersistentIds(): Promise<void> {
-    this.refuseAfterFailedLoad();
-    this.doc.persistentIds = [];
-    await this.save();
+    await this.commit(() => {
+      this.doc.persistentIds = [];
+    });
   }
 
   // ── internals ───────────────────────────────────────────────────────────────
@@ -528,23 +563,38 @@ export class PersistentStateStore implements StateStore {
   }
 
   /**
-   * Apply `change` to the in-memory state, then save. A change that touches a
-   * secret while the {@link SecretBox} is unavailable is undone and refused with
-   * {@link SecureStorageUnavailableError}, leaving memory as it was (as
-   * `setCredentials` always has): secrets are never written in plaintext.
+   * Apply `change` to the in-memory state, then save: the one way every write
+   * takes. A change that touches a secret while the {@link SecretBox} is
+   * unavailable is undone and refused with {@link SecureStorageUnavailableError},
+   * leaving memory as it was: secrets are never written in plaintext. A save
+   * that fails puts memory back to what was last saved, unless another change
+   * (a write, `clear`, `load`) was made since this one; see the module header.
    */
   private async commit(change: () => void): Promise<void> {
     this.refuseAfterFailedLoad();
-    const before = { doc: structuredClone(this.doc), credentials: this.credentials };
-    const secretsBefore = JSON.stringify(secretsOf(this.doc, this.credentials));
-    change();
-    const secretsAfter = JSON.stringify(secretsOf(this.doc, this.credentials));
-    if (secretsAfter !== secretsBefore && !this.secretBox.isAvailable()) {
-      this.doc = before.doc;
-      this.credentials = before.credentials;
-      throw new SecureStorageUnavailableError();
+    if (this.secretBox.isAvailable()) {
+      change();
+    } else {
+      // Only without the box can a change be refused, so only then is a copy kept.
+      const before = { doc: structuredClone(this.doc), credentials: this.credentials };
+      const secretsBefore = JSON.stringify(secretsOf(this.doc, this.credentials));
+      change();
+      if (JSON.stringify(secretsOf(this.doc, this.credentials)) !== secretsBefore) {
+        this.doc = before.doc;
+        this.credentials = before.credentials;
+        throw new SecureStorageUnavailableError();
+      }
     }
-    await this.save();
+    const mine = ++this.revision;
+    try {
+      await this.save();
+    } catch (err) {
+      if (this.revision === mine) {
+        this.doc = structuredClone(this.saved.doc);
+        this.credentials = this.saved.credentials;
+      }
+      throw err;
+    }
   }
 
   /**
@@ -581,15 +631,23 @@ export class PersistentStateStore implements StateStore {
       await fs.mkdir(this.dataDir, { recursive: true });
     }
     const doc = structuredClone(this.doc);
-    const secrets = secretsOf(doc, this.credentials);
+    const credentials = this.credentials;
+    const secrets = secretsOf(doc, credentials);
     const previous = JSON.parse(this.persistedSecrets) as SecretsDocument;
-    await this.writeSecrets(unionSecrets(previous, secrets));
-    const state = JSON.stringify(stateFileOf(doc), null, 2);
+    const union = unionSecrets(previous, secrets);
+    await this.writeSecrets(union);
+    const stateFile = stateFileOf(doc);
+    const state = JSON.stringify(stateFile, null, 2);
     if (state !== this.persistedState) {
       await atomicWrite(this.statePath, state, this.rename);
       this.persistedState = state;
     }
+    // From here the files read back as this document with the union's secrets:
+    // if the last write fails, memory goes back only as far as the files did
+    // (a server removed stays removed; Pushover keys removed come back).
+    this.saved = { doc: documentOf(stateFile, union), credentials: union.credentials };
     await this.writeSecrets(secrets);
+    this.saved = { doc, credentials };
   }
 
   private async writeSecrets(secrets: SecretsDocument): Promise<void> {
