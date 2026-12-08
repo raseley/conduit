@@ -45,8 +45,8 @@ From there you can:
 - pick the **control channel** for the panels and the **logging channel** for the activity
   log (the wizard's #conduit and #conduit-log, or channels of your own);
 - choose the **Admin roles** and **User roles** (see below);
-- add cameras, post the panels afresh with **Rebuild panels**, set up **Pushover**, and turn
-  **Start on login** on or off. Other devices need nothing here: pair them in-game.
+- add cameras, post the panels afresh with **Rebuild panels**, and set up **Pushover**.
+  Other devices need nothing here: pair them in-game.
 
 Anyone with a Conduit role can run **`/conduit status`** for a quick status with links to
 the panels.
@@ -134,8 +134,8 @@ Conduit runs in the Windows system tray. The ring on its icon shows how things a
 - **Red:** a connection is down, or the Steam sign-in has expired.
 
 Click the icon to open the **Status** window. Right-click it for **Status…**,
-**Sign in with Steam again…** and **Quit Conduit**. Closing a window doesn't stop Conduit;
-use **Quit Conduit** for that.
+**Sign in with Steam again…**, **Start on login** and **Quit Conduit**. Closing a window
+doesn't stop Conduit; use **Quit Conduit** for that.
 
 ### The Status window
 
@@ -152,8 +152,14 @@ At the bottom:
 
 ### Start on login
 
-Turn **Start on login** on in the Setup hub and Conduit starts with Windows, straight into
-the tray. It is off by default.
+Right-click the tray icon and tick **Start on login**, and Conduit starts with Windows,
+straight into the tray. Click it again to turn it off. It is off by default. If Conduit
+can't save the change, the tick goes back to how it was.
+
+You can also turn it off in Task Manager (**Startup apps**) or in Windows Settings
+(**Apps** > **Startup**). Conduit leaves that as you set it, and the tick in its menu goes
+away while Windows has it disabled. Turning it back on in either place works: in Task
+Manager, or by ticking **Start on login** again, which turns it back on in Windows too.
 
 ### When the Steam sign-in expires
 
@@ -185,7 +191,7 @@ intent back on, or use **Reset configuration** and run setup again with the new 
 **The tray icon is red and the Status window shows only a "Saved data" row.** Conduit
 could not read the files it keeps its settings and sign-ins in, so it started nothing and
 changed nothing. **Sign in with Steam again…** is greyed out in the tray menu meanwhile,
-since a new sign-in would be saved over those files. This happens when the files were
+since a new sign-in would be saved over those files, and **Start on login** is not shown. This happens when the files were
 copied from another PC or Windows account, or were damaged. If the row says to restart Conduit, quit it from the tray and
 start it again first. Otherwise choose **Reset configuration** and run setup again. The
 panels already in your Discord server stay where they are; Conduit removes them once it is

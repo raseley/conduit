@@ -87,6 +87,14 @@ class FakeCore extends EventEmitter {
     this.emit("pushHealthChanged", { ...next, previous });
   }
   recoverPush = vi.fn().mockResolvedValue(undefined);
+  /** The stored start-on-login preference (bot-core's config). */
+  startOnLogin = false;
+  getConfig = vi.fn(() => ({ ...defaultAppConfig(), startOnLogin: this.startOnLogin }));
+  /** Save the preference and emit `startOnLoginChanged`, as bot-core does. */
+  setStartOnLogin = vi.fn(async (enabled: boolean): Promise<void> => {
+    this.startOnLogin = enabled;
+    this.emit("startOnLoginChanged", { enabled });
+  });
 }
 
 /** A manual timer seam: timers fire only when a test fires them. */
@@ -221,7 +229,7 @@ function makeCoordinator(
     /** Builds the adapter for each `createDiscordAdapter` call (default: one shared stub). */
     createAdapter?: (token: string, onHealthChanged: HealthHook) => unknown;
     /** Overrides the recording start-on-login seam (e.g. one that throws). */
-    applyStartOnLogin?: (enabled: boolean) => void;
+    applyStartOnLogin?: (enabled: boolean, opts: { approve: boolean }) => void;
     /**
      * Wire the fake core's `reset` to wipe the store, as bot-core does (default).
      * Off, the fake core never touches the store.
@@ -251,9 +259,16 @@ function makeCoordinator(
     lastHealthHook(discordHealth(parts));
   /** Every value handed to the OS login-item seam, in order. */
   const loginItem: boolean[] = [];
+  /** The `approve` handed with each of those values (Task Manager's switch). */
+  const loginApproval: boolean[] = [];
   const clock = manualTimers();
   const coordinator = new Coordinator({
-    applyStartOnLogin: opts.applyStartOnLogin ?? ((enabled) => loginItem.push(enabled)),
+    applyStartOnLogin:
+      opts.applyStartOnLogin ??
+      ((enabled, { approve }) => {
+        loginItem.push(enabled);
+        loginApproval.push(approve);
+      }),
     store,
     core: core as never,
     panelStore: {
@@ -275,6 +290,7 @@ function makeCoordinator(
     createDiscordAdapter,
     reportHealth,
     loginItem,
+    loginApproval,
     clock,
   };
 }
@@ -1760,6 +1776,23 @@ describe("Coordinator", () => {
     expect(loginItem).toEqual([true]);
   });
 
+  // Task Manager's Startup apps switch is the user's too: the re-apply at
+  // start-up and on reset must not turn a Disabled entry back on, and only a
+  // change made in Conduit (announced by bot-core) does.
+  it("keeps Task Manager's switch on start and reset, and turns it on only for a change", async () => {
+    const store = new InMemoryStateStore({
+      config: { startOnLogin: true, roleCapabilities: { admin: [], user: [] } },
+    });
+    const { coordinator, core, loginItem, loginApproval } = makeCoordinator({ store });
+
+    await coordinator.start();
+    core.emit("startOnLoginChanged", { enabled: true });
+    await coordinator.resetAll();
+
+    expect(loginItem).toEqual([true, true, false]);
+    expect(loginApproval).toEqual([false, true, false]);
+  });
+
   it("survives the OS login-item seam throwing", async () => {
     const { coordinator, core } = makeCoordinator({
       applyStartOnLogin: () => {
@@ -1788,6 +1821,96 @@ describe("Coordinator", () => {
     // still exactly once.
     core.emit("startOnLoginChanged", { enabled: true });
     expect(loginItem).toEqual([true, false, true]);
+  });
+
+  it("saves the start-on-login value it is given through bot-core, not a toggle", async () => {
+    const { coordinator, core, loginItem } = makeCoordinator();
+    await coordinator.start();
+    loginItem.length = 0;
+
+    await coordinator.setStartOnLogin(true);
+    await coordinator.setStartOnLogin(true);
+    await coordinator.setStartOnLogin(false);
+
+    expect(core.setStartOnLogin.mock.calls).toEqual([[true], [true], [false]]);
+    expect(loginItem).toEqual([true, true, false]);
+  });
+
+  it("throws what bot-core threw when the preference cannot be saved", async () => {
+    const { coordinator, core } = makeCoordinator();
+    await coordinator.start();
+    const failure = new Error("disk full");
+    core.setStartOnLogin.mockRejectedValueOnce(failure);
+
+    await expect(coordinator.setStartOnLogin(true)).rejects.toBe(failure);
+  });
+
+  it("tells the tray the stored value again when the preference cannot be saved", async () => {
+    const { coordinator, core, loginItem } = makeCoordinator();
+    await coordinator.start();
+    loginItem.length = 0;
+    const snaps: StatusSnapshot[] = [];
+    coordinator.onStatus((snap) => snaps.push(snap));
+    snaps.length = 0;
+    // As the StateStore contract has it: reads show the write while it is
+    // pending (a status sent then carries it), and a rejected write puts the
+    // previous value back.
+    core.setStartOnLogin.mockImplementationOnce(async (enabled: boolean) => {
+      const previous = core.startOnLogin;
+      core.startOnLogin = enabled;
+      core.setPushHealth({ level: "connecting", since: 1 });
+      core.startOnLogin = previous;
+      throw new Error("disk full");
+    });
+
+    await expect(coordinator.setStartOnLogin(true)).rejects.toThrow("disk full");
+
+    // The store put the old value back, so the tray is told it again, and
+    // Windows is not touched.
+    expect(snaps.map((snap) => snap.startOnLogin)).toEqual([true, false]);
+    expect(coordinator.snapshot().startOnLogin).toBe(false);
+    expect(loginItem).toEqual([]);
+  });
+
+  it("follows a failed save whose change stayed stored, as bot-core announces it", async () => {
+    const { coordinator, core, loginItem } = makeCoordinator();
+    await coordinator.start();
+    loginItem.length = 0;
+    // As bot-core does when another write overtook the failing save and kept
+    // the change: it announces the value, then rethrows.
+    core.setStartOnLogin.mockImplementationOnce(async (enabled: boolean) => {
+      core.startOnLogin = enabled;
+      core.emit("startOnLoginChanged", { enabled });
+      throw new Error("EPERM: rename");
+    });
+
+    await expect(coordinator.setStartOnLogin(true)).rejects.toThrow("EPERM");
+
+    expect(loginItem).toEqual([true]);
+    expect(coordinator.snapshot().startOnLogin).toBe(true);
+  });
+
+  it("carries the stored start-on-login preference in the snapshot", async () => {
+    const { coordinator, core } = makeCoordinator();
+    await coordinator.start();
+    expect(coordinator.snapshot().startOnLogin).toBe(false);
+
+    core.startOnLogin = true;
+
+    expect(coordinator.snapshot().startOnLogin).toBe(true);
+  });
+
+  it("tells the tray when bot-core reports a start-on-login change", async () => {
+    const { coordinator, core } = makeCoordinator();
+    await coordinator.start();
+    const snaps: StatusSnapshot[] = [];
+    coordinator.onStatus((snap) => snaps.push(snap));
+    snaps.length = 0;
+
+    core.startOnLogin = true;
+    core.emit("startOnLoginChanged", { enabled: true });
+
+    expect(snaps.map((snap) => snap.startOnLogin)).toEqual([true]);
   });
 
   it("formats the Steam token caption from a known expiry", () => {
@@ -2036,7 +2159,12 @@ describe("Coordinator start with saved data that cannot be loaded", () => {
     coordinator.onStatus((snap) => snaps.push(snap));
     // Subscribing reads a snapshot from before the start: not what is tested.
     snaps.length = 0;
-    for (const read of [core.listServers, core.getServerStatus, core.getPushHealth]) {
+    for (const read of [
+      core.listServers,
+      core.getServerStatus,
+      core.getPushHealth,
+      core.getConfig,
+    ]) {
       read.mockClear();
     }
 
@@ -2062,6 +2190,9 @@ describe("Coordinator start with saved data that cannot be loaded", () => {
     expect(core.listServers).not.toHaveBeenCalled();
     expect(core.getServerStatus).not.toHaveBeenCalled();
     expect(core.getPushHealth).not.toHaveBeenCalled();
+    // The start-on-login preference was never read: the tray hides its checkbox.
+    expect(core.getConfig).not.toHaveBeenCalled();
+    expect(coordinator.snapshot().startOnLogin).toBeUndefined();
   });
 
   it.each<[string, unknown, StartFailureCause, string]>([
@@ -2141,6 +2272,20 @@ describe("Coordinator start with saved data that cannot be loaded", () => {
     expect(refusal).toMatchObject({ name: "StartFailedError", message: START_FAILED_MESSAGE });
     expect(onSteamLogin).not.toHaveBeenCalled();
     expect(core.renewCredentials).not.toHaveBeenCalled();
+    expect(warnings).toContain("coordinator: refused; the saved data could not be loaded");
+  });
+
+  it("refuses to save start on login before bot-core is asked", async () => {
+    const { coordinator, core, loginItem, warnings } = failedStart();
+    await coordinator.start();
+
+    await expect(coordinator.setStartOnLogin(true)).rejects.toMatchObject({
+      name: "StartFailedError",
+      message: START_FAILED_MESSAGE,
+    });
+
+    expect(core.setStartOnLogin).not.toHaveBeenCalled();
+    expect(loginItem).toEqual([]);
     expect(warnings).toContain("coordinator: refused; the saved data could not be loaded");
   });
 

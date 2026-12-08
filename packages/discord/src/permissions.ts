@@ -170,7 +170,6 @@ const ACTION_CAPABILITY: Record<string, RequiredCapability> = {
   "setup:cameraServer": "admin",
   "setup:cameraAdd": "admin",
   "setup:repost": "admin",
-  "setup:startOnLogin": "admin",
   "setup:pushover": "admin",
   // naming a device (the label modal every device's Rename opens)
   "pairing:label": "admin",

@@ -27,7 +27,7 @@ import {
 
 import { rasterizeMark, statusVariant, toBgra, type MarkLevel } from "../conduit-mark.js";
 import { APP_NAME } from "../constants.js";
-import type { SteamSlotAction } from "../ipc-contract.js";
+import type { StatusSnapshot, SteamSlotAction } from "../ipc-contract.js";
 
 /** The three status levels. */
 export type TrayLevel = MarkLevel;
@@ -64,13 +64,51 @@ export interface TrayMenuState {
    * be saved over the files that could not be read.
    */
   signInAvailable: boolean;
+  /**
+   * The stored start-on-login preference, which the "Start on login" checkbox
+   * shows. Undefined hides the item: the saved data could not be loaded (the
+   * preference was never read), or this is a test instance, which leaves the
+   * Windows login item, one entry for the whole account, alone.
+   */
+  startOnLogin: boolean | undefined;
 }
 
 /** What the tray menu's items do. */
 export interface TrayMenuActions {
   onShowStatus: () => void;
   onSignInAgain: (action: SteamSlotAction) => void;
+  /** "Start on login" was clicked: `enabled` is the value the checkbox now shows. */
+  onStartOnLogin: (enabled: boolean) => void;
   onQuit: () => void;
+}
+
+/**
+ * What the tray menu offers for `snap`. `startFailed`: the saved data could
+ * not be loaded; `testInstance`: run on its own data folder (`CONDUIT_DATA_DIR`).
+ */
+export function trayMenuState(
+  snap: StatusSnapshot,
+  opts: { startFailed: boolean; testInstance: boolean },
+): TrayMenuState {
+  return {
+    offerRetry: snap.pushAction === "retry",
+    // Greyed out, not hidden, while the saved data could not be loaded: a
+    // sign-in would be saved over the files that could not be read.
+    signInAvailable: !opts.startFailed,
+    startOnLogin: opts.startFailed || opts.testInstance ? undefined : snap.startOnLogin,
+  };
+}
+
+/**
+ * The "Start on login" checkbox's value: the stored preference, unticked while
+ * Windows marks the entry Disabled in Task Manager, so the tick says whether
+ * Conduit will start with Windows. Undefined (hidden) stays undefined. Pure.
+ */
+export function shownStartOnLogin(
+  stored: boolean | undefined,
+  disabledInWindows: boolean,
+): boolean | undefined {
+  return stored === true && disabledInWindows ? false : stored;
 }
 
 /** The tray's context menu for `state`. Pure, so the items' states are unit-tested. */
@@ -90,6 +128,16 @@ export function trayMenuTemplate(
       visible: state.offerRetry,
       click: () => actions.onSignInAgain("retry"),
     },
+    {
+      label: "Start on login",
+      type: "checkbox",
+      checked: state.startOnLogin === true,
+      visible: state.startOnLogin !== undefined,
+      // Electron has flipped `checked` by the time it calls this. Ticking it
+      // while Task Manager has the entry disabled saves the same preference and
+      // turns the entry back on there.
+      click: (item) => actions.onStartOnLogin(item.checked),
+    },
     { type: "separator" },
     { label: `Quit ${APP_NAME}`, click: () => actions.onQuit() },
   ];
@@ -100,7 +148,11 @@ export class ConduitTray {
   private tray?: Tray;
   private level: TrayLevel = "down";
   /** What the menu offers (see {@link TrayMenuState}). */
-  private menu: TrayMenuState = { offerRetry: false, signInAvailable: true };
+  private menu: TrayMenuState = {
+    offerRetry: false,
+    signInAvailable: true,
+    startOnLogin: undefined,
+  };
 
   constructor(
     private readonly onShowStatus: () => void,
@@ -111,16 +163,28 @@ export class ConduitTray {
      * notifications; main decides what each runs (`steamSlotRun`).
      */
     private readonly onSignInAgain: (action: SteamSlotAction) => void,
+    /** "Start on login" was clicked, with the value the checkbox now shows. */
+    private readonly onStartOnLogin: (enabled: boolean) => void,
     /** The name the tooltip starts with: the app's, or a test instance's marked one. */
     private readonly tooltipName: string = APP_NAME,
+    /**
+     * Whether Windows marks Conduit's entry Disabled in Task Manager, read each
+     * time the menu opens (`startOnLoginDisabledInWindows`).
+     */
+    private readonly disabledInWindows: () => boolean = () => false,
   ) {}
 
-  /** Create the tray (call once the app is ready). */
+  /**
+   * Create the tray (call once the app is ready). The menu is built each time
+   * it opens, not set once: Task Manager can change the entry at any moment,
+   * and Electron flips a checkbox as it is clicked, so a menu kept between
+   * openings could show a tick that a failed save or Task Manager has undone.
+   */
   create(): void {
     this.tray = new Tray(buildTrayIcon(this.level));
     this.tray.setToolTip(this.tooltipName);
     this.tray.on("click", () => this.onShowStatus());
-    this.rebuildMenu();
+    this.tray.on("right-click", () => this.popUpMenu());
   }
 
   /**
@@ -128,30 +192,34 @@ export class ConduitTray {
    * (`caption`, the snapshot's overall caption), and set what the menu offers
    * (`menu`: "Retry push notifications now" while Google rejects the push
    * registration; "Sign in with Steam again…" greyed out while the saved data
-   * could not be loaded).
+   * could not be loaded; "Start on login" checked as stored, or hidden).
    */
   setStatus(level: TrayLevel, caption: string, menu: TrayMenuState): void {
     this.level = level;
-    const menuChanged =
-      menu.offerRetry !== this.menu.offerRetry ||
-      menu.signInAvailable !== this.menu.signInAvailable;
     this.menu = { ...menu };
     if (!this.tray) return;
     this.tray.setImage(buildTrayIcon(level));
     this.tray.setToolTip(`${this.tooltipName} — ${caption}`);
-    if (menuChanged) this.rebuildMenu();
   }
 
-  private rebuildMenu(): void {
+  /** Build the menu from the last state and Windows' entry as it is now, and show it. */
+  private popUpMenu(): void {
     if (!this.tray) return;
+    // Windows is read only when the tick could change: the preference is on.
+    const stored = this.menu.startOnLogin;
+    const state: TrayMenuState = {
+      ...this.menu,
+      startOnLogin: shownStartOnLogin(stored, stored === true && this.disabledInWindows()),
+    };
     const menu = Menu.buildFromTemplate(
-      trayMenuTemplate(this.menu, {
+      trayMenuTemplate(state, {
         onShowStatus: () => this.onShowStatus(),
         onSignInAgain: (action) => this.onSignInAgain(action),
+        onStartOnLogin: (enabled) => this.onStartOnLogin(enabled),
         onQuit: () => this.onQuit(),
       }),
     );
-    this.tray.setContextMenu(menu);
+    this.tray.popUpContextMenu(menu);
   }
 
   destroy(): void {

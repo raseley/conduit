@@ -3610,7 +3610,7 @@ export class DiscordAdapter {
 
   // ── setup hub ────────────────────────────────────────────────────────────────
 
-  /** Build the Setup hub payload from current config (channels, roles, toggles). */
+  /** Build the Setup hub payload from current config (channels, roles, Pushover, push status). */
   private setupHubPayload(): PanelPayload {
     const config = this.core.getConfig();
     // Leave out a chosen role the server no longer has, when the cache can tell.
@@ -3623,7 +3623,6 @@ export class DiscordAdapter {
         loggingChannelId: config.loggingChannelId,
         adminRoleIds: existing(config.roleCapabilities.admin),
         userRoleIds: existing(config.roleCapabilities.user),
-        startOnLogin: config.startOnLogin,
         pushoverConfigured: this.core.isPushoverConfigured(),
         push: this.core.getPushHealth(),
       }),
@@ -3727,16 +3726,9 @@ export class DiscordAdapter {
         await this.repostAllPanels();
         return;
       }
-      case "startOnLogin": {
-        // Flip the persisted preference. bot-core announces the change and the
-        // desktop host applies it to the OS login item; the hub is re-rendered in
-        // place so the button label reflects the new value.
-        await this.core.setStartOnLogin(!this.core.getConfig().startOnLogin);
-        if (interaction.update) await interaction.update(this.setupHubPayload());
-        else await interaction.deferUpdate?.();
-        return;
-      }
       default:
+        // Includes a Setup hub posted before Start on login moved to the tray
+        // icon's menu: its old button's click is acknowledged and changes nothing.
         await interaction.deferUpdate?.();
     }
   }

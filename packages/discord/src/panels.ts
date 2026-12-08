@@ -1039,13 +1039,12 @@ export function buildSetupPanel(args: {
   /** The chosen admin and user roles, shown selected in their role selects. */
   adminRoleIds?: readonly string[];
   userRoleIds?: readonly string[];
-  startOnLogin: boolean;
   /** Whether global Pushover credentials are configured. */
   pushoverConfigured: boolean;
   /** The push listener's health, as bot-core reports it (read when the hub is built). */
   push: PushHealth;
 }): ContainerBuilder {
-  const { controlChannelId, loggingChannelId, startOnLogin, pushoverConfigured } = args;
+  const { controlChannelId, loggingChannelId, pushoverConfigured } = args;
   const roleSelect = (action: string, placeholder: string, ids: readonly string[] = []) => {
     const select = new RoleSelectMenuBuilder()
       .setCustomId(buildCustomId({ domain: "setup", action }))
@@ -1114,10 +1113,6 @@ export function buildSetupPanel(args: {
           .setCustomId(buildCustomId({ domain: "setup", action: "pushover" }))
           .setLabel("Pushover…")
           .setEmoji("📲")
-          .setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder()
-          .setCustomId(buildCustomId({ domain: "setup", action: "startOnLogin" }))
-          .setLabel(`Start on login: ${startOnLogin ? "ON" : "OFF"}`)
           .setStyle(ButtonStyle.Secondary),
       ),
     );

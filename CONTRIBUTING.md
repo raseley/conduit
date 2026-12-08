@@ -223,7 +223,7 @@ Conduit reads it only when it runs from source; the packaged app ignores it. Wit
 Conduit keeps its settings, credentials, log and single-instance lock in that folder, and
 leaves the Windows start-on-login entry alone. Without that, a test instance would apply its
 own preference at startup (off, in a fresh folder) and remove your normal Conduit's entry.
-The Setup hub's start-on-login button still saves the preference there but does nothing.
+For the same reason the test instance's tray menu has no Start on login item.
 
 - The value must be a full path with its drive (or a network share). A relative path,
   `C:folder`, `\folder`, a value of only spaces, or a folder Conduit cannot create stops it

@@ -378,10 +378,6 @@ class FakeCore extends EventEmitter {
     await this.invoke("setRoleCapabilities", [map], undefined);
     this.state.config.roleCapabilities = { admin: [...map.admin], user: [...map.user] };
   };
-  setStartOnLogin = async (enabled: boolean): Promise<void> => {
-    await this.invoke("setStartOnLogin", [enabled], undefined);
-    this.state.config.startOnLogin = enabled;
-  };
   getServerInfo = (serverId: string) =>
     this.invoke("getServerInfo", [serverId], { players: 12, maxPlayers: 100, queuedPlayers: 3 });
   /** What `getTeam` reports. */
@@ -1532,48 +1528,16 @@ describe("dispatcher: routing", () => {
     },
   );
 
-  it("setup:startOnLogin flips the persisted preference and re-renders the hub label", async () => {
+  it("a Start on login click from an old Setup hub is acknowledged and changes nothing", async () => {
     const h = makeHarness(deviceState());
-    expect(h.state.config.startOnLogin).toBe(false);
-
-    const enable = makeClick(h.id("setup", "startOnLogin"), { roles: ["ADMIN"] });
-    await h.adapter.dispatch(enable.interaction);
-
-    expect(h.core.callsTo("setStartOnLogin")).toEqual([[true]]);
-    expect(h.state.config.startOnLogin).toBe(true);
-    expect(enable.order()).toEqual(["update"]);
-    expect(JSON.stringify(enable.payloads("update")[0])).toContain("Start on login: ON");
-
-    const disable = makeClick(h.id("setup", "startOnLogin"), { roles: ["ADMIN"] });
-    await h.adapter.dispatch(disable.interaction);
-
-    expect(h.core.callsTo("setStartOnLogin")).toEqual([[true], [false]]);
-    expect(h.state.config.startOnLogin).toBe(false);
-    expect(JSON.stringify(disable.payloads("update")[0])).toContain("Start on login: OFF");
-  });
-
-  it("setup:startOnLogin is admin-only", async () => {
-    const h = makeHarness(deviceState());
-    const click = makeClick(h.id("setup", "startOnLogin"), { roles: ["USER"] });
-
-    const outcome = await h.adapter.dispatch(click.interaction);
-
-    expect(outcome.allowed).toBe(false);
-    expect(click.texts()).toEqual([DENIAL_MESSAGE]);
-    expect(h.core.callsTo("setStartOnLogin")).toEqual([]);
-    expect(h.state.config.startOnLogin).toBe(false);
-  });
-
-  it("setup:startOnLogin reports a failure and does not repaint a label it did not change", async () => {
-    const h = makeHarness(deviceState());
-    const err = namedError("StateError");
-    h.core.failWith("setStartOnLogin", err);
+    // Start on login is set from the tray icon's menu now; a hub posted before
+    // that still carries the button.
     const click = makeClick(h.id("setup", "startOnLogin"), { roles: ["ADMIN"] });
 
     await h.adapter.dispatch(click.interaction);
 
-    expect(click.order()).toEqual(["replyEphemeral"]);
-    expect(click.texts()).toEqual([friendlyError(err)]);
+    expect(click.order()).toEqual(["deferUpdate"]);
+    expect(h.core.calls).toEqual([]);
     expect(h.state.config.startOnLogin).toBe(false);
   });
 
@@ -1647,8 +1611,12 @@ describe("dispatcher: routing", () => {
 
   it("the Setup hub's button reads Rebuild panels and keeps the setup:repost custom id", async () => {
     const h = makeHarness(deviceState());
-    // Any re-render of the hub shows its buttons.
-    const click = makeClick(h.id("setup", "startOnLogin"), { roles: ["ADMIN"] });
+    // Any re-render of the hub shows its buttons; choosing a control channel is one.
+    const click = makeClick(h.id("setup", "channel"), {
+      roles: ["ADMIN"],
+      kind: "channelSelect",
+      values: ["chan-2"],
+    });
     await h.adapter.dispatch(click.interaction);
 
     const find = (node: unknown): Record<string, unknown> | undefined => {
@@ -1661,6 +1629,9 @@ describe("dispatcher: routing", () => {
     const hub = JSON.parse(JSON.stringify(click.payloads("update")[0]));
     expect(find(hub)).toEqual(expect.objectContaining({ label: "Rebuild panels" }));
     expect(JSON.stringify(hub)).not.toContain("Repost panels");
+    // Start on login is set from the tray icon's menu, not from the hub.
+    expect(JSON.stringify(hub)).not.toContain(h.id("setup", "startOnLogin"));
+    expect(JSON.stringify(hub)).not.toContain("Start on login");
   });
 
   it("setup:repost (Rebuild panels) deletes the server's panel and posts it afresh, in order", async () => {
@@ -2775,11 +2746,13 @@ describe("dispatcher: acknowledgement safety", () => {
       expected: ["deferUpdate"],
     },
     {
-      name: "setup:startOnLogin",
+      // Only on a Setup hub an older build posted: Start on login is in the tray
+      // icon's menu now.
+      name: "setup:startOnLogin (an old Setup hub's button)",
       domain: "setup",
       action: "startOnLogin",
       role: "ADMIN",
-      expected: ["update"],
+      expected: ["deferUpdate"],
     },
   ];
 

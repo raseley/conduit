@@ -286,9 +286,9 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   saves the bundle in one write on the credential queue (clearing the handled push ids only
   when `androidId`/`securityToken` changed) and restarts the listener on it
   (`pushRecovered`). A failure leaves the stored credentials unchanged and asks for action.
-  `recoverPush(opts)` runs the same flow by hand (the tray's "Try again now", or "Sign in
-  with Steam again" while the fix is a Steam sign-in), reusing a device a failed run kept
-  in this rejection (dropped when it ends); its
+  `recoverPush(opts)` runs the same flow by hand (the tray's "Retry push notifications
+  now", or "Sign in with Steam again" while the fix is a Steam sign-in), reusing a device a
+  failed run kept in this rejection (dropped when it ends); its
   `onSteamLogin` returns the Steam window's token straight to the registration, after the
   account check. **bot-core is the
   single writer of the stored credentials**: refresh, renewal, the wizard's first
@@ -422,7 +422,10 @@ binary:
   credentials, and clears its Steam row after a successful refresh or renewal, or on
   bot-core's `credentialsChanged` with a new Steam token), mirrors the start-on-login preference into the OS (at startup,
   on bot-core's `startOnLoginChanged`, and on reset — through the injected
-  `applyStartOnLogin` seam), tracks per-source health for the tray snapshot (game servers
+  `applyStartOnLogin` seam, with `approve: true` only on `startOnLoginChanged`, so the
+  re-apply at startup and on reset keeps a Task Manager "Disabled"; the tray's checkbox sets
+  it with `setStartOnLogin(enabled)`, the new value, never a toggle, and the snapshot's
+  `startOnLogin` is the stored preference, undefined while `startFailed`), tracks per-source health for the tray snapshot (game servers
   and push read from bot-core alone: `getServerStatus`, `getPushHealth`; the Discord row is
   the running adapter's `DiscordHealth`, level and caption as given, through the
   `onHealthChanged` the coordinator hands each adapter it creates (`createDiscordAdapter`'s
@@ -445,8 +448,8 @@ binary:
   error) does not throw: the coordinator logs it at `error`, starts nothing (no refresh
   scheduler, no start-on-login reflect, nothing online) and is `startFailed`. Its
   `snapshot()` is then one red "Saved data" row naming the cause and the fix, in place of
-  every other row and without asking bot-core; `renewSteamSignIn()` and `recoverPush()`
-  reject with `StartFailedError` before anything opens, `bringOnline` and `onResume` do
+  every other row and without asking bot-core; `renewSteamSignIn()`, `recoverPush()` and
+  `setStartOnLogin()` reject with `StartFailedError` before anything opens, `bringOnline` and `onResume` do
   nothing, and `isBootstrapped()` is false. The way out is `resetAll()`: it deletes the
   files that could not be read (the operator's confirmed act), then starts bot-core on the
   empty store and wires its events, so the wizard has a runtime to set up.
@@ -516,7 +519,7 @@ binary:
   be created, is `refused` with the error box's copy, and Conduit never falls back to the
   normal folder. While overridden, the coordinator gets `leaveStartOnLoginAlone` (a log
   line only) in place of the real `applyStartOnLogin`, since the login item is one entry
-  per Windows account; the tray tooltip reads "Conduit (test)" (`instanceName`), start-up
+  per Windows account, and the tray menu hides its Start on login checkbox; the tray tooltip reads "Conduit (test)" (`instanceName`), start-up
   logs one line, and the diagnostics carry a flag, never the folder's path.
 - **`conduit-mark.ts`** — the Conduit mark rasterized in code (a port of
   `assets/icon/render.mjs`, the generator of the shipped icon files; keep their geometry in
@@ -538,8 +541,13 @@ Besides `main.ts`, the modules that import `electron` are deliberately thin glue
 - **`windows/tray.ts`** — the tray icon (the Conduit mark, its ring and bar in the worst
   current status's color on the navy tile, drawn at 16 and 32px by `conduit-mark.ts`), its
   tooltip (the snapshot's overall caption) and its menu (Status…, Sign in with Steam
-  again…, greyed out while the saved data could not be loaded, Try again now while push is
-  rejected, Quit; built by the pure `trayMenuTemplate`). "Try again now" runs push recovery,
+  again…, greyed out while the saved data could not be loaded, Retry push notifications now
+  while push is rejected, the Start on login checkbox, Quit; built by the pure
+  `trayMenuTemplate`). The menu is built at each right-click (`popUpContextMenu`), never
+  set once, so a tick Electron flipped on a failed save does not survive, and Task Manager is
+  read afresh. The checkbox is ticked while the stored preference is on and Windows has not
+  disabled the entry in Task Manager (`shownStartOnLogin`), and is hidden while the saved
+  data could not be loaded and on a test instance (`CONDUIT_DATA_DIR`). "Retry push notifications now" runs push recovery,
   and so does "Sign in with Steam again" while push is rejected for want of a Steam
   sign-in; otherwise it renews the Steam sign-in (`steamSlotRun` in `steam-sign-in.ts`),
   all through `main.ts`'s one single-flight slot.
@@ -554,7 +562,11 @@ Besides `main.ts`, the modules that import `electron` are deliberately thin glue
   (run from source it must name the app directory, or the item launches bare Electron; run
   from the portable exe it must name that exe, `PORTABLE_EXECUTABLE_FILE`, not the temporary
   copy the wrapper unpacks and deletes), and `--hidden` (`isHiddenLaunch`) starts straight
-  into the tray.
+  into the tray. Windows' second switch, Task Manager's Startup apps Enabled/Disabled, is the
+  user's: `applyStartOnLogin(enabled, { approve })` always passes Electron's `enabled`
+  (which defaults to true and would re-enable the entry), keeping what Windows has unless
+  `approve`; `startOnLoginDisabledInWindows()` reads it for the tray's tick (pure helpers
+  `isDisabledInWindows`, `approvalToWrite`).
 
 **`renderer/`** holds the plain ESM JS/HTML/CSS for both windows (not TypeScript; copied
 verbatim into the build). It has no Node or Electron access and talks only to
