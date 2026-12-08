@@ -108,6 +108,9 @@ on 8 December 2026, with Electron 45.5.0 on Windows 11, run from source on a tes
 - **`shouldReEncrypt` was not reported** for that file, so the store's one-time rewrite did
   not run. A file the async methods then wrote loaded again after a restart.
 - **The async methods print no deprecation warning**, at launch or on a save that encrypts.
+- **The synchronous methods read what the async ones wrote.** The build from before the switch,
+  started again on the same folder, loaded the file the new build had written, so going back
+  to an older Conduit did not need a reset.
 
 ## Recorded beside the code
 
