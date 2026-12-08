@@ -535,7 +535,8 @@ Besides `main.ts`, the modules that import `electron` are deliberately thin glue
 - **`windows/tray.ts`** — the tray icon (the Conduit mark, its ring and bar in the worst
   current status's color on the navy tile, drawn at 16 and 32px by `conduit-mark.ts`), its
   tooltip (the snapshot's overall caption) and its menu (Status…, Sign in with Steam
-  again…, Try again now while push is rejected, Quit). "Try again now" runs push recovery,
+  again…, greyed out while the saved data could not be loaded, Try again now while push is
+  rejected, Quit; built by the pure `trayMenuTemplate`). "Try again now" runs push recovery,
   and so does "Sign in with Steam again" while push is rejected for want of a Steam
   sign-in; otherwise it renews the Steam sign-in (`steamSlotRun` in `steam-sign-in.ts`),
   all through `main.ts`'s one single-flight slot.

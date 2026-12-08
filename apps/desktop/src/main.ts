@@ -356,9 +356,6 @@ export class DesktopApp {
       (action) => {
         void this.renewSteamSignIn(action).then((result) => {
           this.log.info?.({ ok: result.ok, action }, "tray: steam sign-in again finished");
-          // Refused because the saved data could not be loaded: a menu click
-          // that did nothing would explain nothing, so show the row that does.
-          if (this.coordinator.startFailed) this.showStatusWindow();
         });
       },
       // "Conduit (test)" on an overridden data folder, to tell two trays apart.
@@ -373,11 +370,12 @@ export class DesktopApp {
 
   /** The tray icon's colour, its tooltip naming the worst row, and its menu. */
   private showTrayStatus(snap: StatusSnapshot): void {
-    this.tray?.setStatus(
-      snap.overall as TrayLevel,
-      snap.overallCaption,
-      snap.pushAction === "retry",
-    );
+    this.tray?.setStatus(snap.overall as TrayLevel, snap.overallCaption, {
+      offerRetry: snap.pushAction === "retry",
+      // Greyed out, not hidden, while the saved data could not be loaded: a
+      // sign-in would be saved over the files that could not be read.
+      signInAvailable: !this.coordinator.startFailed,
+    });
   }
 
   /**

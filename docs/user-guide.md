@@ -184,8 +184,9 @@ intent back on, or use **Reset configuration** and run setup again with the new 
 
 **The tray icon is red and the Status window shows only a "Saved data" row.** Conduit
 could not read the files it keeps its settings and sign-ins in, so it started nothing and
-changed nothing. This happens when the files were copied from another PC or Windows
-account, or were damaged. If the row says to restart Conduit, quit it from the tray and
+changed nothing. **Sign in with Steam again…** is greyed out in the tray menu meanwhile,
+since a new sign-in would be saved over those files. This happens when the files were
+copied from another PC or Windows account, or were damaged. If the row says to restart Conduit, quit it from the tray and
 start it again first. Otherwise choose **Reset configuration** and run setup again. The
 panels already in your Discord server stay where they are; Conduit removes them once it is
 set up again with the same bot and channel.
