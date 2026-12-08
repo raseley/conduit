@@ -406,8 +406,11 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
 ## Desktop app: thin Electron glue over electron-free logic
 
 `apps/desktop/src/main.ts` is **intentionally thin Electron glue** (windows, tray, IPC,
-`safeStorage`, `app.getPath`). All real logic lives in **electron-free modules** that
-unit-test without an Electron binary:
+`safeStorage`, `app.getPath`). Run from source, `runApp()` first applies a test instance's
+data folder (`CONDUIT_DATA_DIR`, see `data-dir.ts` below), before the single-instance lock
+and with no `await` before it, and shows an error box and quits when the variable cannot be
+used. All real logic lives in **electron-free modules** that unit-test without an Electron
+binary:
 
 - **`Coordinator`** (`coordinator.ts`) — the headless runtime that composes `StateStore` +
   `BotCore` + `DiscordAdapter`, owns the lifecycle (`start()` has bot-core arm the push
@@ -476,6 +479,19 @@ unit-test without an Electron binary:
   `LogRing` for the diagnostics tail. Its `redact.paths` safety net is **derived** from
   `@conduit/fcm`'s `SENSITIVE_KEYS`, never hand-listed.
 - **`constants.ts`** — app name, the Facepunch login host allow-list, fixed window sizes.
+- **`data-dir.ts`** — the data folder override for a test instance.
+  `dataDirOverride(env, isPackaged, pathApi)` reads `CONDUIT_DATA_DIR` only when run from
+  source (the packaged app ignores it, whatever it holds) and accepts only a full path,
+  returned normalised: a relative one, Windows' `C:folder` and driveless `\folder`, and a
+  value of only spaces are `invalid`. `prepareDataDir(host)` creates the folder and then
+  points Electron's `userData` at it (the single-instance lock follows `userData`, and
+  Electron refuses a missing folder); it is synchronous because `userData` must be set
+  before Electron is ready. It **fails closed**: an invalid value, or a folder that cannot
+  be created, is `refused` with the error box's copy, and Conduit never falls back to the
+  normal folder. While overridden, the coordinator gets `leaveStartOnLoginAlone` (a log
+  line only) in place of the real `applyStartOnLogin`, since the login item is one entry
+  per Windows account; the tray tooltip reads "Conduit (test)" (`instanceName`), start-up
+  logs one line, and the diagnostics carry a flag, never the folder's path.
 - **`conduit-mark.ts`** — the Conduit mark rasterized in code (a port of
   `assets/icon/render.mjs`, the generator of the shipped icon files; keep their geometry in
   step) for the status-colored tray icon. **`asset-paths.ts`** — where the shipped icon files

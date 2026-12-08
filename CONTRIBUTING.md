@@ -205,12 +205,14 @@ Get-CimInstance Win32_Process |
   nothing and only brings the first one's window forward, so you would be looking at the
   old build.
 
+A test instance on its own data folder (below) does start beside another Conduit, because
+the single-instance lock goes with the folder. Stop the others all the same: the first
+reason holds whichever folders they use.
+
 ### A separate data folder
 
-> `CONDUIT_DATA_DIR` lands in the change after the one that added this section. Until then,
-> a run from source uses the normal data folder, `%APPDATA%\@conduit\desktop`.
-
-Set `CONDUIT_DATA_DIR` in the PowerShell window you launch from. The app inherits it:
+Set `CONDUIT_DATA_DIR` to a full folder path in the PowerShell window you launch from. The
+app inherits it, and creates the folder if it is missing:
 
 ```powershell
 $env:CONDUIT_DATA_DIR = Join-Path $env:LOCALAPPDATA "ConduitTest"
@@ -223,8 +225,19 @@ leaves the Windows start-on-login entry alone. Without that, a test instance wou
 own preference at startup (off, in a fresh folder) and remove your normal Conduit's entry.
 The Setup hub's start-on-login button still saves the preference there but does nothing.
 
+- The value must be a full path with its drive (or a network share). A relative path,
+  `C:folder`, `\folder`, a value of only spaces, or a folder Conduit cannot create stops it
+  with an error box before anything starts. It never falls back to the normal data folder
+  while the variable is set.
+- The test instance's tray tooltip starts with "Conduit (test)", each start writes a "data
+  folder overridden" line to its log, and its Copy diagnostics says "data folder:
+  overridden".
 - The variable lasts as long as that PowerShell window. A launch without it uses the default
-  data folder, which is your normal Conduit's.
+  data folder, which is your normal Conduit's (`%APPDATA%\@conduit\desktop`).
+- Start from an empty folder and run the wizard, and copy nothing over from the normal data
+  folder. `credentials.bin` is encrypted with a key kept in the same folder's `Local State`
+  file: copied alone it cannot be decrypted, and copied with `Local State` it can, so the
+  test instance would sign in with your normal Conduit's Steam token and push registration.
 - `-SkipPackage` leaves out building the installers. `-SkipInstall -SkipBuild` relaunches a
   build that has not changed.
 - Complete the wizard with the test bot, then pair the test server in game.

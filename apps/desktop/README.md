@@ -46,6 +46,7 @@ modules** that unit-test without an Electron binary.
 | `refresh-scheduler.ts`                  | `RefreshScheduler` — decides when the ~2-week Steam auth token is near expiry and drives `bot-core.refreshCredentials()`. Pure decision function + injectable clock.                                                                                                                                                   |
 | `panel-store-bridge.ts`                 | `BotCorePanelStore` — implements discord's `PanelStore` by delegating to bot-core setters so Discord panels survive restarts.                                                                                                                                                                                          |
 | `diagnostics.ts`                        | Assembles the tray's "Copy diagnostics" support blob, reusing `@conduit/fcm`'s `redact` so secrets are never included.                                                                                                                                                                                                 |
+| `data-dir.ts`                           | A test instance's own data folder: reads `CONDUIT_DATA_DIR` (from source only; the packaged app ignores it), accepts only a full path, and creates the folder before pointing Electron's `userData` at it. An unusable value stops the app with an error box; it never falls back to the normal folder.                |
 | `ipc-contract.ts`                       | The typed IPC contract — channel names and payload shapes shared by the main process and the renderer (`invoke:*` = renderer→main request/response, `event:*` = main→renderer push).                                                                                                                                   |
 
 ### State persistence
@@ -55,6 +56,12 @@ The on-disk store uses **plain JSON files** under the app data directory
 package `name`, since the product name `Conduit` is set only for electron-builder).
 For a single-operator app the data is tiny and has no relational queries or concurrent writers, so SQLite buys nothing and would
 cost a fragile native dependency.
+
+Run from source, the `CONDUIT_DATA_DIR` environment variable moves that directory (and with
+it the log and the single-instance lock) to a folder of its own for a test instance, which
+then leaves the Windows start-on-login entry alone. The packaged app ignores the variable.
+See "Testing by hand against a real Rust server" in the
+[contributing guide](../../CONTRIBUTING.md).
 
 ## Commands
 

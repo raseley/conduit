@@ -30,6 +30,7 @@ function baseInput(overrides: Partial<DiagnosticsInput> = {}): DiagnosticsInput 
       hasDiscordToken: true,
     },
     steamTokenExpiresAt: "2026-06-22T00:00:00.000Z",
+    dataDirOverridden: false,
     recentLogLines: ['{"level":30,"msg":"started"}'],
     generatedAt: Date.parse("2026-06-13T00:00:00.000Z"),
     ...overrides,
@@ -78,6 +79,17 @@ describe("assembleDiagnostics", () => {
     // No credential values are part of the input; assert flags are used instead.
     expect(out).toContain("discord token:  present");
     expect(out).toContain("steam token expires: 2026-06-22T00:00:00.000Z");
+  });
+
+  it("says whether the data folder is the default one", () => {
+    expect(assembleDiagnostics(baseInput())).toContain("data folder:    default");
+  });
+
+  // A flag, never the folder: its path would show the Windows account's name.
+  it("marks a test instance's overridden data folder without naming the folder", () => {
+    const out = assembleDiagnostics(baseInput({ dataDirOverridden: true }));
+    expect(out).toContain("data folder:    overridden (CONDUIT_DATA_DIR)");
+    expect(out).not.toContain("data folder:    default");
   });
 });
 

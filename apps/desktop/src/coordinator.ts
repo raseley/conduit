@@ -866,11 +866,15 @@ export class Coordinator {
     });
   }
 
-  /** Hand the preference to the OS seam; a failure there must never propagate. */
+  /**
+   * Hand the preference to the OS seam; a failure there must never propagate.
+   * The line says only that it was handed on: what the seam did with it is the
+   * seam's to say (a test instance's leaves the Windows entry alone and logs that).
+   */
   private reflectStartOnLogin(enabled: boolean): void {
     try {
       this.applyStartOnLogin(enabled);
-      this.log.info({ enabled }, "coordinator: applied start-on-login preference");
+      this.log.info({ enabled }, "coordinator: passed on the start-on-login preference");
     } catch (err) {
       this.log.warn({ err, enabled }, "coordinator: applying start-on-login failed");
     }
