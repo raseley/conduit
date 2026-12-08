@@ -182,6 +182,14 @@ open the Status window and look at the Discord row. If you reset the bot's token
 Developer Portal, or turned off the Server Members Intent, the bot can't log in: turn the
 intent back on, or use **Reset configuration** and run setup again with the new token.
 
+**The tray icon is red and the Status window shows only a "Saved data" row.** Conduit
+could not read the files it keeps its settings and sign-ins in, so it started nothing and
+changed nothing. This happens when the files were copied from another PC or Windows
+account, or were damaged. If the row says to restart Conduit, quit it from the tray and
+start it again first. Otherwise choose **Reset configuration** and run setup again. The
+panels already in your Discord server stay where they are; Conduit removes them once it is
+set up again with the same bot and channel.
+
 **The Status window says Conduit "can't post".** The bot can't send in one of its channels.
 Make sure the bot's role can see and send messages in the control and logging channels
 (channel settings, **Permissions**).

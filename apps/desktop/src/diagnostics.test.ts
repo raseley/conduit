@@ -49,6 +49,33 @@ describe("assembleDiagnostics", () => {
     expect(out).toContain("credentials:    present");
   });
 
+  // A store that could not be read holds an empty document: its zeros would
+  // read as "nothing saved" in a bug report.
+  it("says the saved data was not loaded instead of counting an unread store", () => {
+    const { counts: _counts, ...withoutCounts } = baseInput({
+      status: {
+        overall: "down",
+        overallCaption: "Saved data: can't decrypt the saved sign-ins",
+        rows: [
+          {
+            id: "savedData",
+            level: "down",
+            label: "Saved data",
+            caption: "can't decrypt the saved sign-ins · Reset configuration to set up again",
+          },
+        ],
+        tokenCaption: "",
+      },
+    });
+
+    const out = assembleDiagnostics(withoutCounts);
+
+    expect(out).toContain("[down] Saved data — can't decrypt the saved sign-ins");
+    expect(out).toContain("saved data:     not loaded (see the Saved data row under health)");
+    expect(out).not.toContain("servers:");
+    expect(out).not.toContain("credentials:    none");
+  });
+
   it("redacts secret-shaped fragments leaking into log lines", () => {
     const out = assembleDiagnostics(
       baseInput({

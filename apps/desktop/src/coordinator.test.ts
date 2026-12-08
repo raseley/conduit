@@ -1,5 +1,8 @@
-import { afterEach, describe, it, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { EventEmitter } from "node:events";
+import { promises as fs } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 
 import {
   BotCore,
@@ -28,6 +31,14 @@ import {
   type Logger,
 } from "./coordinator.js";
 import type { StatusSnapshot } from "./ipc-contract.js";
+import { FakeSecretBox } from "./secret-box.js";
+import { START_FAILED_MESSAGE, type StartFailureCause } from "./start-failure.js";
+import {
+  CredentialsUnreadableError,
+  PersistentStateStore,
+  SecureStorageUnavailableError,
+  StateFileUnreadableError,
+} from "./state-store.js";
 
 /** Minimal fake bot-core: an EventEmitter with the surface the coordinator uses. */
 class FakeCore extends EventEmitter {
@@ -1957,6 +1968,492 @@ describe("Discord start retries", () => {
     await h.coordinator.bringOnline("tok");
     expect(h.adapters).toHaveLength(2);
     expect(h.clock.pendingMs()).toEqual([]);
+    await h.coordinator.stop();
+  });
+});
+
+// Saved data that cannot be loaded (credentials.bin that will not decrypt, a
+// state.json that is not JSON) used to reject start(), which left Conduit
+// running with no tray icon and no window. The coordinator now survives it:
+// it shows the one thing that is wrong, starts nothing, and saves nothing over
+// the files until the operator resets.
+describe("Coordinator start with saved data that cannot be loaded", () => {
+  /** A logger that keeps what was logged at `error` and `warn`. */
+  function recordingLogger() {
+    const errors: { obj: unknown; msg: string }[] = [];
+    const warnings: string[] = [];
+    const logger: Logger = {
+      debug: () => {},
+      info: () => {},
+      warn: (_obj, msg) => warnings.push(msg ?? ""),
+      error: (obj, msg) => errors.push({ obj, msg: msg ?? "" }),
+    };
+    return { logger, errors, warnings };
+  }
+
+  /**
+   * A coordinator whose bot-core start fails with `failure`, once: the next
+   * start (after a reset) loads. The store in memory is a finished setup, to
+   * show that nothing is run on what an unread store happens to hold.
+   */
+  function failedStart(failure: unknown = new CredentialsUnreadableError("decrypt")) {
+    const core = new FakeCore();
+    core.servers = [{ id: "srv-1", name: "Server One" }];
+    core.start.mockRejectedValueOnce(failure);
+    const log = recordingLogger();
+    const made = makeCoordinator({
+      core,
+      store: bootstrappedStore("2026-06-13T01:00:00.000Z"),
+      now: Date.parse("2026-06-13T00:00:00.000Z"),
+      logger: log.logger,
+    });
+    return { ...made, ...log };
+  }
+
+  /** Let the work a scheduler's first check would do run, had one been started. */
+  async function settle(): Promise<void> {
+    for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+  }
+
+  it("does not throw, and says so in the log with the error", async () => {
+    const failure = new CredentialsUnreadableError("decrypt", { cause: new Error("no key") });
+    const { coordinator, errors } = failedStart(failure);
+
+    await expect(coordinator.start()).resolves.toBeUndefined();
+
+    expect(coordinator.startFailed).toBe(true);
+    expect(errors).toEqual([
+      {
+        obj: { err: failure, cause: "cannotDecrypt" },
+        msg: "coordinator: the saved data could not be loaded; nothing is started, and nothing is saved until a reset",
+      },
+    ]);
+  });
+
+  it("shows exactly one red Saved data row, and asks bot-core nothing for it", async () => {
+    const { coordinator, core } = failedStart();
+    const snaps: StatusSnapshot[] = [];
+    coordinator.onStatus((snap) => snaps.push(snap));
+    // Subscribing reads a snapshot from before the start: not what is tested.
+    snaps.length = 0;
+    for (const read of [core.listServers, core.getServerStatus, core.getPushHealth]) {
+      read.mockClear();
+    }
+
+    await coordinator.start();
+
+    const expected: StatusSnapshot = {
+      overall: "down",
+      overallCaption: "Saved data: can't decrypt the saved sign-ins",
+      rows: [
+        {
+          id: "savedData",
+          level: "down",
+          label: "Saved data",
+          caption: "can't decrypt the saved sign-ins · Reset configuration to set up again",
+        },
+      ],
+      tokenCaption: "",
+      steamSignInNeeded: false,
+    };
+    // Emitted as the start fails, and what a later read gets.
+    expect(snaps).toEqual([expected]);
+    expect(coordinator.snapshot()).toEqual(expected);
+    expect(core.listServers).not.toHaveBeenCalled();
+    expect(core.getServerStatus).not.toHaveBeenCalled();
+    expect(core.getPushHealth).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, unknown, StartFailureCause, string]>([
+    [
+      "a state.json that is not valid JSON",
+      new StateFileUnreadableError("format"),
+      "stateDamaged",
+      "can't read state.json · Reset configuration to set up again",
+    ],
+    [
+      "saved sign-ins with no secure storage to decrypt them",
+      new SecureStorageUnavailableError(),
+      "secureStorage",
+      "Windows secure storage is unavailable · restart Conduit",
+    ],
+    [
+      "an error it does not know",
+      new Error("EACCES: permission denied"),
+      "unknown",
+      "couldn't be loaded · restart Conduit, or Reset configuration",
+    ],
+  ])("names %s in the row and the log", async (_what, failure, cause, caption) => {
+    const { coordinator, errors } = failedStart(failure);
+
+    await coordinator.start();
+
+    expect(coordinator.snapshot().rows).toEqual([
+      { id: "savedData", level: "down", label: "Saved data", caption },
+    ]);
+    expect(errors.map((e) => e.obj)).toEqual([{ err: failure, cause }]);
+  });
+
+  it("starts no scheduler, push listener or adapter, and leaves the OS login item alone", async () => {
+    const { coordinator, core, createDiscordAdapter, loginItem, clock } = failedStart();
+
+    await coordinator.start();
+    await settle();
+
+    // The scheduler's first check would have refreshed (the token is due) and
+    // asked bot-core about a renewal.
+    expect(core.refreshCredentials).not.toHaveBeenCalled();
+    expect(core.checkAuthToken).not.toHaveBeenCalled();
+    expect(core.startPushListener).not.toHaveBeenCalled();
+    expect(core.connectServer).not.toHaveBeenCalled();
+    expect(createDiscordAdapter).not.toHaveBeenCalled();
+    expect(clock.pendingMs()).toEqual([]);
+    // The preference was not read, so the login item is left as it was.
+    expect(loginItem).toEqual([]);
+    expect(await coordinator.isBootstrapped()).toBe(false);
+  });
+
+  it("reacts to nothing bot-core might still emit", async () => {
+    const { coordinator, core, loginItem } = failedStart();
+    await coordinator.start();
+    const snaps: StatusSnapshot[] = [];
+    coordinator.onStatus((snap) => snaps.push(snap));
+    snaps.length = 0;
+
+    core.emit("startOnLoginChanged", { enabled: true });
+    core.emit("authRenewalNeeded", { reason: "expired" });
+    core.emit("serverPaired", { id: "srv-1", name: "Server One" }, { repaired: false });
+    await settle();
+
+    expect(loginItem).toEqual([]);
+    expect(core.connectServer).not.toHaveBeenCalled();
+    expect(snaps).toEqual([]);
+    expect(coordinator.snapshot().rows.map((r) => r.id)).toEqual(["savedData"]);
+  });
+
+  it("refuses a Steam sign-in before the Steam window opens or bot-core is asked", async () => {
+    const { coordinator, core, warnings } = failedStart();
+    await coordinator.start();
+    const onSteamLogin = vi.fn(async () => {});
+
+    const refusal = await coordinator.renewSteamSignIn({ onSteamLogin }).catch((err) => err);
+
+    expect(refusal).toMatchObject({ name: "StartFailedError", message: START_FAILED_MESSAGE });
+    expect(onSteamLogin).not.toHaveBeenCalled();
+    expect(core.renewCredentials).not.toHaveBeenCalled();
+    expect(warnings).toContain("coordinator: refused; the saved data could not be loaded");
+  });
+
+  it("refuses a push re-registration before bot-core is asked", async () => {
+    const { coordinator, core } = failedStart();
+    await coordinator.start();
+    const onSteamLogin = vi.fn(async () => ({ token: "t" }));
+
+    await expect(coordinator.recoverPush({ onSteamLogin })).rejects.toMatchObject({
+      name: "StartFailedError",
+    });
+
+    expect(onSteamLogin).not.toHaveBeenCalled();
+    expect(core.recoverPush).not.toHaveBeenCalled();
+  });
+
+  it("the wizard's finish and a wake from sleep start nothing", async () => {
+    const { coordinator, core, createDiscordAdapter } = failedStart();
+    await coordinator.start();
+
+    await coordinator.bringOnline("tok");
+    coordinator.onSuspend();
+    coordinator.onResume();
+
+    expect(core.startPushListener).not.toHaveBeenCalled();
+    expect(createDiscordAdapter).not.toHaveBeenCalled();
+    expect(core.connectServer).not.toHaveBeenCalled();
+    expect(core.resumeFromSleep).not.toHaveBeenCalled();
+  });
+
+  it("stops cleanly, for a quit", async () => {
+    const { coordinator, core } = failedStart();
+    await coordinator.start();
+
+    await expect(coordinator.stopForQuit()).resolves.toBeUndefined();
+
+    expect(core.reset).not.toHaveBeenCalled();
+    expect(coordinator.startFailed).toBe(true);
+  });
+
+  it("resetAll clears the failure, starts bot-core on the wiped store, and the rows are back", async () => {
+    const { coordinator, core, store, loginItem, createDiscordAdapter } = failedStart();
+    await coordinator.start();
+    const snaps: StatusSnapshot[] = [];
+    coordinator.onStatus((snap) => snaps.push(snap));
+    core.servers = [];
+
+    await coordinator.resetAll();
+
+    expect(coordinator.startFailed).toBe(false);
+    // Wiped through bot-core, then started again: the second start loads.
+    expect(core.reset).toHaveBeenCalledTimes(1);
+    expect(core.start).toHaveBeenCalledTimes(2);
+    expect(core.reset.mock.invocationCallOrder[0]!).toBeLessThan(
+      core.start.mock.invocationCallOrder[1]!,
+    );
+    expect(await store.getCredentials()).toBeUndefined();
+    // The usual rows of a Conduit that is not set up yet, to the tray too.
+    expect(coordinator.snapshot().rows.map((r) => r.id)).toEqual(["fcm", "discord"]);
+    expect(snaps.at(-1)!.rows.map((r) => r.id)).toEqual(["fcm", "discord"]);
+    // Nothing was online, so no adapter was there to delete panels with.
+    expect(createDiscordAdapter).not.toHaveBeenCalled();
+    // Now the wiped preference is known, and handed to the OS.
+    expect(loginItem).toEqual([false]);
+    // The scheduler runs again, as after any reset.
+    await vi.waitFor(() => expect(core.checkAuthToken).toHaveBeenCalled());
+    expect(await coordinator.isBootstrapped()).toBe(false);
+
+    // bot-core's events are wired now, once.
+    core.emit("startOnLoginChanged", { enabled: true });
+    expect(loginItem).toEqual([false, true]);
+    core.emit("authRenewalNeeded", { reason: "expired" });
+    expect(coordinator.snapshot().steamSignInNeeded).toBe(true);
+
+    // And the sign-in the failure refused goes through to bot-core.
+    await coordinator.renewSteamSignIn({ onSteamLogin: async () => {} });
+    expect(core.renewCredentials).toHaveBeenCalledTimes(1);
+    await coordinator.stop();
+  });
+
+  it("after the reset, the wizard's finish brings the runtime online", async () => {
+    const { coordinator, core, store, adapter } = failedStart();
+    await coordinator.start();
+    await coordinator.resetAll();
+
+    // The wizard saves a new setup, then its finish asks for the runtime.
+    await store.setCredentials(creds("2099-01-01T00:00:00.000Z"));
+    await store.setConfig({ ...store.getConfig(), discordAppId: "app-1", discordGuildId: "g-1" });
+    await coordinator.bringOnline("tok");
+
+    expect(core.startPushListener).toHaveBeenCalledTimes(1);
+    expect(adapter.start).toHaveBeenCalledTimes(1);
+    expect(coordinator.snapshot().rows.find((r) => r.id === "discord")?.level).toBe("online");
+    await coordinator.stop();
+  });
+
+  it("a reset that cannot delete the files keeps the failure", async () => {
+    const { coordinator, core } = failedStart();
+    await coordinator.start();
+    core.reset.mockRejectedValueOnce(new Error("EBUSY: resource busy or locked"));
+
+    await expect(coordinator.resetAll()).rejects.toThrow("EBUSY");
+
+    expect(coordinator.startFailed).toBe(true);
+    expect(core.start).toHaveBeenCalledTimes(1);
+    expect(coordinator.snapshot().rows.map((r) => r.id)).toEqual(["savedData"]);
+  });
+
+  it("a reset after which the empty store still does not load shows the new failure", async () => {
+    const { coordinator, core, loginItem, errors } = failedStart();
+    await coordinator.start();
+    core.start.mockRejectedValueOnce(new Error("EACCES: permission denied, mkdir"));
+
+    await expect(coordinator.resetAll()).resolves.toBeUndefined();
+    await settle();
+
+    expect(coordinator.startFailed).toBe(true);
+    expect(coordinator.snapshot().rows).toEqual([
+      {
+        id: "savedData",
+        level: "down",
+        label: "Saved data",
+        caption: "couldn't be loaded · restart Conduit, or Reset configuration",
+      },
+    ]);
+    expect(errors).toHaveLength(2);
+    expect(core.checkAuthToken).not.toHaveBeenCalled();
+    expect(loginItem).toEqual([]);
+  });
+
+  it("a start that loads is unchanged: its rows, and no Saved data row", async () => {
+    const { coordinator } = makeCoordinator();
+
+    await coordinator.start();
+
+    expect(coordinator.startFailed).toBe(false);
+    expect(coordinator.snapshot().rows.map((r) => r.id)).toEqual(["fcm", "discord"]);
+    await coordinator.stop();
+  });
+});
+
+// The same, over the real store and the real bot-core: what must hold is that
+// no path writes to the two files, whatever is called, until the reset.
+describe("Coordinator start with saved data that cannot be loaded (real store and bot-core)", () => {
+  /** A box that cannot decrypt while its key is lost, as `safeStorage` without its key. */
+  class LosableKeyBox extends FakeSecretBox {
+    keyLost = false;
+    override decrypt(ciphertext: Buffer): string {
+      if (this.keyLost) {
+        throw new Error(
+          "Error while decrypting the ciphertext provided to safeStorage.decryptString.",
+        );
+      }
+      return super.decrypt(ciphertext);
+    }
+  }
+
+  /** The fcm service as an idle bot-core uses it: a listener that is on or off. */
+  class IdleFcm extends EventEmitter {
+    startListening = vi.fn(async (): Promise<void> => {});
+    stopListening = vi.fn(async (): Promise<void> => {});
+    reconnectNow = vi.fn((): void => {});
+    register = vi.fn(async (): Promise<never> => {
+      throw new Error("the test's fcm registers nothing");
+    });
+  }
+
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), "conduit-coordinator-"));
+  });
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  /** Both saved files' bytes, by name. */
+  async function savedFiles(): Promise<Record<string, string>> {
+    const files: Record<string, string> = {};
+    for (const name of (await fs.readdir(dir)).sort()) {
+      files[name] = (await fs.readFile(path.join(dir, name))).toString("base64");
+    }
+    return files;
+  }
+
+  /** A finished setup with a paired server on disk, then a coordinator over it. */
+  async function setup(spoil: (box: LosableKeyBox) => Promise<void>) {
+    const secretBox = new LosableKeyBox();
+    const seeded = new PersistentStateStore({ dataDir: dir, secretBox });
+    await seeded.load();
+    await seeded.setCredentials(creds("2099-01-01T00:00:00.000Z"));
+    await seeded.setConfig({
+      ...seeded.getConfig(),
+      discordAppId: "app-1",
+      discordGuildId: "guild-1",
+      startOnLogin: true,
+    });
+    await seeded.upsertServer({
+      id: "srv-1",
+      name: "Server One",
+      desc: "",
+      playerId: "76561198000000000",
+      playerToken: "12345",
+      addedAt: "2026-06-01T00:00:00.000Z",
+    });
+    await spoil(secretBox);
+    const before = await savedFiles();
+
+    const store = new PersistentStateStore({ dataDir: dir, secretBox });
+    const fcm = new IdleFcm();
+    const core = new BotCore(store, fcm as never);
+    const createDiscordAdapter = vi.fn();
+    const loginItem: boolean[] = [];
+    const coordinator = new Coordinator({
+      store,
+      core,
+      panelStore: {
+        setServerPanelIds: vi.fn(),
+        clearLegacyPanelIds: vi.fn(),
+        setEntityWatch: vi.fn(),
+      } as never,
+      createDiscordAdapter: createDiscordAdapter as never,
+      applyStartOnLogin: (enabled) => loginItem.push(enabled),
+    });
+    return { coordinator, core, store, fcm, createDiscordAdapter, loginItem, before, secretBox };
+  }
+
+  it.each<[string, (box: LosableKeyBox) => Promise<void>, string, string]>([
+    [
+      "credentials.bin cannot be decrypted",
+      async (box) => {
+        box.keyLost = true;
+      },
+      "can't decrypt the saved sign-ins · Reset configuration to set up again",
+      "CredentialsUnreadableError",
+    ],
+    [
+      "state.json is not valid JSON",
+      async () => {
+        await fs.writeFile(path.join(dir, "state.json"), "{ not json");
+      },
+      "can't read state.json · Reset configuration to set up again",
+      "StateFileUnreadableError",
+    ],
+  ])(
+    "when %s: one red row, nothing started, and no call writes to either file",
+    async (_why, spoil, caption, storeError) => {
+      const h = await setup(spoil);
+
+      await expect(h.coordinator.start()).resolves.toBeUndefined();
+
+      expect(h.coordinator.snapshot().rows).toEqual([
+        { id: "savedData", level: "down", label: "Saved data", caption },
+      ]);
+      expect(h.fcm.startListening).not.toHaveBeenCalled();
+      expect(h.createDiscordAdapter).not.toHaveBeenCalled();
+      expect(h.loginItem).toEqual([]);
+
+      // Everything the tray, the status window and the PC can ask of it.
+      const onSteamLogin = vi.fn(async () => {});
+      await expect(h.coordinator.renewSteamSignIn({ onSteamLogin })).rejects.toMatchObject({
+        name: "StartFailedError",
+      });
+      await expect(h.coordinator.recoverPush({})).rejects.toMatchObject({
+        name: "StartFailedError",
+      });
+      expect(onSteamLogin).not.toHaveBeenCalled();
+      await h.coordinator.bringOnline("tok");
+      h.coordinator.onSuspend();
+      h.coordinator.onResume();
+      // And what a wizard step would ask of bot-core and the store, were one
+      // to get past the coordinator: bot-core finds no credentials to add the
+      // bot token to, and the store itself refuses every write.
+      await expect(h.core.saveDiscordBotToken("new-token")).resolves.toBe(false);
+      await expect(h.core.setControlChannel("chan-2")).rejects.toMatchObject({
+        name: storeError,
+      });
+      await expect(
+        h.store.setConfig({ ...h.store.getConfig(), discordGuildId: "guild-2" }),
+      ).rejects.toMatchObject({ name: storeError });
+      await expect(h.store.setCredentials(creds("2099-01-01T00:00:00.000Z"))).rejects.toMatchObject(
+        { name: storeError },
+      );
+      await h.coordinator.stop();
+
+      expect(await savedFiles()).toEqual(h.before);
+    },
+  );
+
+  it("resetAll deletes the files that could not be read, and Conduit is ready for the wizard", async () => {
+    const h = await setup(async (box) => {
+      box.keyLost = true;
+    });
+    await h.coordinator.start();
+    expect(h.coordinator.startFailed).toBe(true);
+
+    await h.coordinator.resetAll();
+
+    expect(h.coordinator.startFailed).toBe(false);
+    expect(h.coordinator.snapshot().rows.map((r) => r.id)).toEqual(["fcm", "discord"]);
+    expect(await h.coordinator.isBootstrapped()).toBe(false);
+    // The old files are gone; the store bot-core loaded is an empty one.
+    expect(Object.keys(await savedFiles())).toEqual(["state.json"]);
+    expect(h.store.listServers()).toEqual([]);
+    expect(await h.store.getCredentials()).toBeUndefined();
+    // The wiped preference, not the unread file's: the login item is taken back.
+    expect(h.loginItem).toEqual([false]);
+
+    // What the wizard saves now lands.
+    await h.core.setControlChannel("chan-2");
+    await h.store.setCredentials(creds("2099-01-01T00:00:00.000Z"));
+    expect(Object.keys(await savedFiles())).toEqual(["credentials.bin", "state.json"]);
+    expect(h.store.getConfig().controlChannelId).toBe("chan-2");
     await h.coordinator.stop();
   });
 });

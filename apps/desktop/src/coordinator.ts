@@ -21,7 +21,12 @@
  *    (`serverStatusChanged`, `pushHealthChanged`), Discord as the running
  *    adapter reports it (`onHealthChanged`), adding only what the adapter
  *    cannot know (its start failed and is retrying, the token was refused, it
- *    is not running), and the Steam sign-in from its own wiring.
+ *    is not running), and the Steam sign-in from its own wiring;
+ *  - it survives a start whose saved data could not be loaded (`start()` does
+ *    not throw): it starts nothing and saves nothing, shows one red "Saved
+ *    data" row in place of all the others, and refuses everything that would
+ *    write until `resetAll()` has deleted the files that could not be read
+ *    (`start-failure.ts`).
  *
  * This module imports NO `electron`/`discord.js`/`fcm` IO directly beyond the
  * already-electron-free workspace packages, so it unit-tests with fakes. The
@@ -42,6 +47,12 @@ import { DiscordAdapter, type DiscordHealth, type PanelStore } from "@conduit/di
 import type { StatusRow, StatusSnapshot } from "./ipc-contract.js";
 import { msUntilExpiry } from "./refresh-scheduler.js";
 import { RefreshScheduler, type RefreshSchedulerDeps } from "./refresh-scheduler.js";
+import {
+  StartFailedError,
+  startFailureCause,
+  startFailureRow,
+  type StartFailureCause,
+} from "./start-failure.js";
 
 /** Minimal structural logger (matches the workspace packages'). */
 export interface Logger {
@@ -261,6 +272,18 @@ export class Coordinator {
    */
   private steamRenewal?: AuthRenewalNotice;
 
+  /**
+   * Set while bot-core's start has failed: the saved data could not be loaded
+   * (see `start-failure.ts`). Nothing is started and nothing may be saved
+   * while it is set, since a save would write an empty document over the files
+   * that could not be read. The snapshot is then one row, built from this.
+   * Cleared only by a `resetAll()` that deleted those files and started
+   * bot-core on the empty store.
+   */
+  private startFailure?: StartFailureCause;
+  /** bot-core's events are wired once, at the first start that loads. */
+  private wired = false;
+
   private readonly statusListeners = new Set<StatusListener>();
   private started = false;
   /** When the PC last went to sleep (this clock), until it wakes. */
@@ -309,9 +332,12 @@ export class Coordinator {
    * Whether bootstrap has completed: Steam (fcm) credentials + a Discord bot
    * token, plus the Discord application + server ids the adapter needs to
    * register slash commands. All four are gathered in the wizard; a missing one
-   * means setup is incomplete and the wizard should reopen.
+   * means setup is incomplete and the wizard should reopen. Never while the
+   * saved data could not be loaded ({@link startFailed}): the store was not
+   * read, so what it holds says nothing, and the wizard must not open on it.
    */
   async isBootstrapped(): Promise<boolean> {
+    if (this.startFailure !== undefined) return false;
     const creds = await this.store.getCredentials();
     const config = this.store.getConfig();
     return Boolean(
@@ -320,18 +346,30 @@ export class Coordinator {
   }
 
   /**
+   * Whether the saved data could not be loaded at start. While true, the
+   * snapshot is the one "Saved data" row, nothing runs, and everything that
+   * would save is refused; the host shows the status window, never the wizard.
+   */
+  get startFailed(): boolean {
+    return this.startFailure !== undefined;
+  }
+
+  /**
    * Start the runtime. Loads state, wires health tracking, and — only if
    * bootstrapped ({@link isBootstrapped}) — brings the full coordinator online
    * (push listener, server connections, discord adapter). Idempotent.
+   *
+   * Saved data that cannot be loaded does not throw: the failure is logged and
+   * shown ({@link startFailed}), and nothing else is started. Not the refresh
+   * scheduler, and not the start-on-login preference, which was not read (the
+   * OS login item stays as it was, so a Conduit that starts with Windows still
+   * does, and shows its red tray icon).
    */
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
 
-    await this.core.start();
-    this.wireCoreHealth();
-    this.wireCredentialChanges();
-    this.wireStartOnLogin();
+    if (!(await this.startCore())) return;
     // Reflect the persisted preference into the OS (state is loaded by now).
     this.reflectStartOnLogin(this.store.getConfig().startOnLogin);
 
@@ -357,6 +395,48 @@ export class Coordinator {
   }
 
   /**
+   * Start bot-core, which loads the saved data, and wire its events (once).
+   * Returns whether it started. A failure is recorded as the start failure,
+   * logged and shown, never thrown: a start that threw here left Conduit
+   * running with no tray icon. The error is logged whole; the store's errors
+   * carry no file content.
+   */
+  private async startCore(): Promise<boolean> {
+    try {
+      await this.core.start();
+    } catch (err) {
+      this.startFailure = startFailureCause(err);
+      this.log.error(
+        { err, cause: this.startFailure },
+        "coordinator: the saved data could not be loaded; nothing is started, and nothing is saved until a reset",
+      );
+      this.emitStatus();
+      return false;
+    }
+    this.startFailure = undefined;
+    if (!this.wired) {
+      this.wired = true;
+      this.wireCoreHealth();
+      this.wireCredentialChanges();
+      this.wireStartOnLogin();
+    }
+    return true;
+  }
+
+  /**
+   * Throw for a call that would save while the saved data could not be loaded
+   * (`what` names it for the log).
+   */
+  private refuseWhileStartFailed(what: string): void {
+    if (this.startFailure === undefined) return;
+    this.log.warn(
+      { what, cause: this.startFailure },
+      "coordinator: refused; the saved data could not be loaded",
+    );
+    throw new StartFailedError();
+  }
+
+  /**
    * Bring the runtime online. Called by `start()` when already bootstrapped, and
    * by the wizard's `finish` once bootstrap completes.
    *
@@ -364,9 +444,17 @@ export class Coordinator {
    * the same outcome (the wizard's Done button clicked twice must not arm the
    * listener twice or start a second adapter). Once a run has started the
    * adapter, a later call does nothing. A run whose adapter failed to start
-   * leaves the runtime not online, so a later call tries again.
+   * leaves the runtime not online, so a later call tries again. While the saved
+   * data could not be loaded it does nothing: there is nothing read to run on.
    */
   bringOnline(discordToken: string): Promise<void> {
+    if (this.startFailure !== undefined) {
+      this.log.warn(
+        { cause: this.startFailure },
+        "coordinator: not coming online; the saved data could not be loaded",
+      );
+      return Promise.resolve();
+    }
     const asked = this.bringingOnline;
     // Only a run no stop or reset has overtaken: that one is being abandoned.
     if (asked && asked.epoch === this.teardownEpoch) {
@@ -600,11 +688,14 @@ export class Coordinator {
    * nothing else; a `stop()` or `resetAll()` still to run takes those down
    * exactly as it would have; and after one, nothing is left for a wake to
    * touch. It never arms the listener, connects a server or starts the adapter.
+   * While the saved data could not be loaded, bot-core never started and is
+   * not called.
    */
   onResume(): void {
     const suspendedAt = this.suspendedAt;
     this.suspendedAt = undefined;
     this.log.info({ suspendedAt }, "coordinator: system resumed");
+    if (this.startFailure !== undefined) return;
     try {
       this.core.resumeFromSleep(suspendedAt === undefined ? {} : { suspendedAt });
     } catch (err) {
@@ -621,6 +712,13 @@ export class Coordinator {
    *
    * Like `stop()`, it waits for a `bringOnline` run in flight, then takes down
    * what that run made. A `bringOnline` asked for while the reset runs is dropped.
+   *
+   * It is also the way out of a start whose saved data could not be loaded
+   * ({@link startFailed}): the wipe deletes the files that could not be read,
+   * which is the operator's confirmed act, and bot-core is then started on the
+   * empty store, as `start()` would have, so the wizard has a runtime to set
+   * up. No adapter runs in that state, so no panel is deleted: the panels stay
+   * in Discord until the next setup's adapter sweeps them from its channel.
    */
   async resetAll(): Promise<void> {
     this.teardownEpoch += 1;
@@ -655,6 +753,19 @@ export class Coordinator {
     // 3. Wipe persisted state + credentials back to vanilla, through bot-core
     // (the credentials' only writer, so no credential job writes after it).
     await this.core.reset();
+    // Mirrors start(): from here the runtime is alive, idle until the wizard.
+    this.started = true;
+    // After a start that could not load the saved data: the files it could not
+    // read are gone now, so load the empty store and wire bot-core's events,
+    // the part of start() that never ran. Should that fail too, the new
+    // failure is shown and nothing more is started.
+    if (this.startFailure !== undefined) {
+      this.log.info(
+        { cause: this.startFailure },
+        "coordinator: the unreadable saved data was deleted by the reset; starting on the empty store",
+      );
+      if (!(await this.startCore())) return;
+    }
     // The wiped config no longer asks to start on login; take the OS login item
     // back with it, or a reset app would keep launching itself at sign-in.
     this.reflectStartOnLogin(this.store.getConfig().startOnLogin);
@@ -665,9 +776,6 @@ export class Coordinator {
     // survives `stop()` singly-attached, so we deliberately do NOT re-run it here.
     this.scheduler = new RefreshScheduler(this.refreshDeps());
     this.scheduler.start();
-    // Keep the coordinator logically "started": the runtime is still alive (core
-    // wired, scheduler running), it's just idle until the wizard re-bootstraps it.
-    this.started = true;
 
     // 5. Reset in-memory health and notify the tray immediately. Servers and
     // push follow bot-core, which the reset has stopped.
@@ -701,8 +809,23 @@ export class Coordinator {
     this.emitStatus();
   }
 
-  /** Build the current health snapshot (wireframe rows). */
+  /**
+   * Build the current health snapshot (wireframe rows). While the saved data
+   * could not be loaded it is one red row saying so and nothing else: server,
+   * push and Discord rows from a store that was never read would only mislead,
+   * and bot-core, which did not start, is not asked.
+   */
   snapshot(): StatusSnapshot {
+    if (this.startFailure !== undefined) {
+      const failed = [startFailureRow(this.startFailure)];
+      return {
+        overall: worst(failed.map((r) => r.level)),
+        overallCaption: overallCaption(failed),
+        rows: failed,
+        tokenCaption: "",
+        steamSignInNeeded: false,
+      };
+    }
     const rows: StatusRow[] = [];
 
     // Game servers as bot-core reports them, and nothing else: a start-up
@@ -752,9 +875,12 @@ export class Coordinator {
    * Sign in with Steam again, outside the wizard: `opts.onSteamLogin` opens the
    * Steam window (main.ts), checks the account, and hands the token to
    * `fcm.submitSteamToken`. bot-core saves the new token and reconnects every
-   * server with it. Throws whatever the sign-in or registration threw.
+   * server with it. Throws whatever the sign-in or registration threw, or a
+   * `StartFailedError`, before anything is opened, while the saved data could
+   * not be loaded.
    */
   async renewSteamSignIn(opts: FcmRegisterOptions): Promise<void> {
+    this.refuseWhileStartFailed("steam sign-in");
     await this.core.renewCredentials(opts);
     this.steamRenewal = undefined;
     this.emitStatus();
@@ -765,9 +891,12 @@ export class Coordinator {
    * Re-register rejected push credentials now (the tray's "Retry push notifications now", or
    * "Sign in with Steam again" while push is rejected): bot-core's
    * `recoverPush`, with `opts.onSteamLogin` opening the Steam window when
-   * Facepunch refuses the stored token. Throws whatever bot-core threw.
+   * Facepunch refuses the stored token. Throws whatever bot-core threw, or a
+   * `StartFailedError`, before bot-core is asked, while the saved data could
+   * not be loaded.
    */
   async recoverPush(opts: PushRecoveryOptions): Promise<void> {
+    this.refuseWhileStartFailed("push recovery");
     try {
       await this.core.recoverPush(opts);
       this.log.info({}, "coordinator: push notifications recovered");

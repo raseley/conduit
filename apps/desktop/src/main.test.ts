@@ -21,6 +21,24 @@ describe("@conduit/desktop main (composition root)", () => {
   });
 });
 
+// A start that throws must end in an error box, never in a process with no
+// tray icon; `runApp` shows what this returns and quits.
+describe("DesktopApp.describeStartError", () => {
+  it("before the log exists, the box carries the error's own line", () => {
+    const desktop = new DesktopApp("C:\\nowhere");
+
+    expect(desktop.describeStartError(new TypeError("no such folder"))).toBe(
+      "Conduit ran into a problem while starting and has to close.\n\n" +
+        "Start Conduit again. If this keeps happening, please report it with this detail:\n" +
+        "TypeError: no such folder",
+    );
+  });
+
+  it("a shutdown after a start that failed before anything was built does not throw", async () => {
+    await expect(new DesktopApp("C:\\nowhere").shutdown()).resolves.toBeUndefined();
+  });
+});
+
 // The one link between the OS and the reconnect on wake. `powerMonitor` is an
 // event emitter; a plain one stands in for it.
 describe("relaySleep", () => {
