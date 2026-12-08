@@ -17,7 +17,13 @@
  * `data-dir.ts`), so two tray icons can be told apart.
  */
 
-import { Tray, Menu, nativeImage, type NativeImage } from "electron";
+import {
+  Tray,
+  Menu,
+  nativeImage,
+  type MenuItemConstructorOptions,
+  type NativeImage,
+} from "electron";
 
 import { rasterizeMark, statusVariant, toBgra, type MarkLevel } from "../conduit-mark.js";
 import { APP_NAME } from "../constants.js";
@@ -48,12 +54,53 @@ export function buildTrayIcon(level: TrayLevel): NativeImage {
   return image;
 }
 
+/** What the tray menu offers, from the coordinator's state. */
+export interface TrayMenuState {
+  /** Show "Retry push notifications now": push is rejected, fixed by re-registering. */
+  offerRetry: boolean;
+  /**
+   * "Sign in with Steam again…" can run. False while the saved data could not
+   * be loaded: the item stays in the menu, greyed out, since a sign-in would
+   * be saved over the files that could not be read.
+   */
+  signInAvailable: boolean;
+}
+
+/** What the tray menu's items do. */
+export interface TrayMenuActions {
+  onShowStatus: () => void;
+  onSignInAgain: (action: SteamSlotAction) => void;
+  onQuit: () => void;
+}
+
+/** The tray's context menu for `state`. Pure, so the items' states are unit-tested. */
+export function trayMenuTemplate(
+  state: TrayMenuState,
+  actions: TrayMenuActions,
+): MenuItemConstructorOptions[] {
+  return [
+    { label: "Status…", click: () => actions.onShowStatus() },
+    {
+      label: "Sign in with Steam again…",
+      enabled: state.signInAvailable,
+      click: () => actions.onSignInAgain("signIn"),
+    },
+    {
+      label: "Retry push notifications now",
+      visible: state.offerRetry,
+      click: () => actions.onSignInAgain("retry"),
+    },
+    { type: "separator" },
+    { label: `Quit ${APP_NAME}`, click: () => actions.onQuit() },
+  ];
+}
+
 /** Controls the tray icon + context menu and surfaces a "show status" action. */
 export class ConduitTray {
   private tray?: Tray;
   private level: TrayLevel = "down";
-  /** Whether the menu offers "Retry push notifications now" (push rejected, fixed by re-registering). */
-  private offerRetry = false;
+  /** What the menu offers (see {@link TrayMenuState}). */
+  private menu: TrayMenuState = { offerRetry: false, signInAvailable: true };
 
   constructor(
     private readonly onShowStatus: () => void,
@@ -78,13 +125,17 @@ export class ConduitTray {
 
   /**
    * Recolor the icon and set the tooltip to the worst current state, named
-   * (`caption`, the snapshot's overall caption). `offerRetry` shows "Retry push
-   * notifications now" in the menu, while Google rejects the push registration.
+   * (`caption`, the snapshot's overall caption), and set what the menu offers
+   * (`menu`: "Retry push notifications now" while Google rejects the push
+   * registration; "Sign in with Steam again…" greyed out while the saved data
+   * could not be loaded).
    */
-  setStatus(level: TrayLevel, caption: string, offerRetry = false): void {
+  setStatus(level: TrayLevel, caption: string, menu: TrayMenuState): void {
     this.level = level;
-    const menuChanged = offerRetry !== this.offerRetry;
-    this.offerRetry = offerRetry;
+    const menuChanged =
+      menu.offerRetry !== this.menu.offerRetry ||
+      menu.signInAvailable !== this.menu.signInAvailable;
+    this.menu = { ...menu };
     if (!this.tray) return;
     this.tray.setImage(buildTrayIcon(level));
     this.tray.setToolTip(`${this.tooltipName} — ${caption}`);
@@ -93,17 +144,13 @@ export class ConduitTray {
 
   private rebuildMenu(): void {
     if (!this.tray) return;
-    const menu = Menu.buildFromTemplate([
-      { label: "Status…", click: () => this.onShowStatus() },
-      { label: "Sign in with Steam again…", click: () => this.onSignInAgain("signIn") },
-      {
-        label: "Retry push notifications now",
-        visible: this.offerRetry,
-        click: () => this.onSignInAgain("retry"),
-      },
-      { type: "separator" },
-      { label: `Quit ${APP_NAME}`, click: () => this.onQuit() },
-    ]);
+    const menu = Menu.buildFromTemplate(
+      trayMenuTemplate(this.menu, {
+        onShowStatus: () => this.onShowStatus(),
+        onSignInAgain: (action) => this.onSignInAgain(action),
+        onQuit: () => this.onQuit(),
+      }),
+    );
     this.tray.setContextMenu(menu);
   }
 

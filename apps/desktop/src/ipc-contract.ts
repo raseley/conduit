@@ -64,7 +64,9 @@ export const IPC_OPEN_EXTERNAL = "invoke:app:openExternal";
 /**
  * Wipe all configuration back to a vanilla state and delete every tracked
  * Discord panel. Prompts for native confirmation in the main process; resolves
- * `true` if the reset ran, `false` if the user cancelled.
+ * `true` if the reset ran, `false` if the user cancelled. Also the way out when
+ * the saved data could not be loaded at start: no bot runs then, so the panels
+ * stay, and the confirmation says so.
  */
 export const IPC_RESET_CONFIG = "invoke:app:resetConfig";
 

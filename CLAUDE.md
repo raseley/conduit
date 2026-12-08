@@ -441,8 +441,26 @@ binary:
   because bot-core's wake only reconnects what is live. `main.ts` only forwards Electron's
   `powerMonitor` `suspend`/`resume` to those two (`relaySleep`), wired before the
   coordinator starts.
+  A `start()` whose saved data cannot be loaded (bot-core's start rejects with the store's
+  error) does not throw: the coordinator logs it at `error`, starts nothing (no refresh
+  scheduler, no start-on-login reflect, nothing online) and is `startFailed`. Its
+  `snapshot()` is then one red "Saved data" row naming the cause and the fix, in place of
+  every other row and without asking bot-core; `renewSteamSignIn()` and `recoverPush()`
+  reject with `StartFailedError` before anything opens, `bringOnline` and `onResume` do
+  nothing, and `isBootstrapped()` is false. The way out is `resetAll()`: it deletes the
+  files that could not be read (the operator's confirmed act), then starts bot-core on the
+  empty store and wires its events, so the wizard has a runtime to set up.
   Imports no electron/discord.js/fcm IO directly beyond the workspace packages; all deps
   are injected.
+- **`start-failure.ts`** — what a failed start shows and says: the cause, from the name
+  and `reason` of what bot-core's start threw (`startFailureCause`); the "Saved data" row;
+  which window a launch opens (`launchSurface`: while the saved data is unread the status
+  window, never the wizard, which would save over the unread files; nothing on a `--hidden`
+  launch, where the red tray icon is all there is); the reset dialog's copy (no bot runs
+  then, so the panels stay until the next setup's adapter sweeps them from its control
+  channel); and the error box for anything else thrown from `init()` or `start()`, after
+  which `runApp` quits. A Conduit process never runs without its tray icon: it would hold
+  the single-instance lock, unseen, and a second launch would do nothing.
 - **`wizard-machine.ts`** — pure reducer for the bootstrap wizard (Create bot → Enable
   intents → Invite bot → Connect Steam → Pair server → Finish). The pair step's caption
   follows bot-core's push health (`pairCaption`: connecting to Google's push service until
@@ -467,7 +485,12 @@ binary:
 - **`refresh-scheduler.ts`** (also asks bot-core whether a renewal is needed after each
   check, and wakes at each of bot-core's sign-in reminder milestones as well as hourly),
   **`state-store.ts`** (`PersistentStateStore`: plain JSON files; credentials, player
-  tokens and Pushover keys encrypted), **`secret-box.ts`** (the `SecretBox` encryption seam +
+  tokens and Pushover keys encrypted; only a missing file means nothing is saved: a
+  `credentials.bin` that cannot be opened or decrypted, or a `state.json` that cannot be
+  opened or is not valid JSON, fails `load()` with `CredentialsUnreadableError` or
+  `StateFileUnreadableError`, both files stay as they are, and every write is refused
+  until `clear()`, since a save from the empty document would overwrite them),
+  **`secret-box.ts`** (the `SecretBox` encryption seam +
   `FakeSecretBox`), **`panel-store-bridge.ts`** (`BotCorePanelStore`: persists Discord panel
   message ids through bot-core), **`diagnostics.ts`** (the secret-free "Copy diagnostics"
   blob, with push health, the last failure kind, last connect time and port that
@@ -512,7 +535,8 @@ Besides `main.ts`, the modules that import `electron` are deliberately thin glue
 - **`windows/tray.ts`** — the tray icon (the Conduit mark, its ring and bar in the worst
   current status's color on the navy tile, drawn at 16 and 32px by `conduit-mark.ts`), its
   tooltip (the snapshot's overall caption) and its menu (Status…, Sign in with Steam
-  again…, Try again now while push is rejected, Quit). "Try again now" runs push recovery,
+  again…, greyed out while the saved data could not be loaded, Try again now while push is
+  rejected, Quit; built by the pure `trayMenuTemplate`). "Try again now" runs push recovery,
   and so does "Sign in with Steam again" while push is rejected for want of a Steam
   sign-in; otherwise it renews the Steam sign-in (`steamSlotRun` in `steam-sign-in.ts`),
   all through `main.ts`'s one single-flight slot.

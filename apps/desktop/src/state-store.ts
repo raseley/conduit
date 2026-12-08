@@ -34,6 +34,18 @@
  * When the box is unavailable, a change to any secret is refused (memory left
  * as it was) and never falls back to plaintext; changes to non-secret state
  * still save.
+ *
+ * ## A file that cannot be read is never taken for an empty one.
+ * `load()` treats only a missing file as "nothing saved yet". A `credentials.bin`
+ * that cannot be opened or decrypted, or a `state.json` that cannot be opened or
+ * is not the JSON this store writes, fails the load with a typed error
+ * ({@link CredentialsUnreadableError}, {@link StateFileUnreadableError}) and
+ * leaves both files as they are: the file may hold paired servers and sign-ins
+ * that are only out of reach for now (a lost decryption key, a file another
+ * program holds). After a failed load every write is refused with that same
+ * error, since a save from the empty document in memory would overwrite them.
+ * Only `clear()` (the operator's confirmed reset) or a later `load()` that
+ * succeeds ends that.
  */
 
 import { promises as fs } from "node:fs";
@@ -78,11 +90,65 @@ interface SecretsDocument {
   pushover?: PushoverConfig;
 }
 
-/** Raised when a secret must be persisted but the OS secure storage is unavailable. */
+/**
+ * Raised when a secret must be persisted, or the saved ones read, but the OS
+ * secure storage is unavailable.
+ */
 export class SecureStorageUnavailableError extends Error {
   constructor(options?: { cause?: unknown }) {
-    super("Cannot persist secrets: OS secure storage is unavailable.", options);
+    super("Cannot read or persist secrets: OS secure storage is unavailable.", options);
     this.name = "SecureStorageUnavailableError";
+  }
+}
+
+/**
+ * Raised by `load()` when `credentials.bin` exists but its secrets cannot be
+ * had. `reason` says which step failed:
+ * - `read`: the file could not be opened (held by another program, no access);
+ * - `decrypt`: the {@link SecretBox} refused it (its key is gone or is another
+ *   one: the file came from another Windows account, PC or data folder);
+ * - `format`: it decrypted, but not to the document this store writes.
+ *
+ * A `format` failure carries no `cause`: a JSON `SyntaxError` quotes the text
+ * it failed on, and here that text is decrypted secrets.
+ */
+export class CredentialsUnreadableError extends Error {
+  readonly reason: "read" | "decrypt" | "format";
+
+  constructor(reason: "read" | "decrypt" | "format", options?: { cause?: unknown }) {
+    super(
+      {
+        read: "The saved sign-ins (credentials.bin) could not be opened",
+        decrypt: "The saved sign-ins (credentials.bin) could not be decrypted",
+        format: "The saved sign-ins (credentials.bin) decrypted to something Conduit did not write",
+      }[reason],
+      options,
+    );
+    this.name = "CredentialsUnreadableError";
+    this.reason = reason;
+  }
+}
+
+/**
+ * Raised by `load()` when `state.json` exists but cannot be used. `reason`:
+ * `read` when the file could not be opened, `format` when it is not the JSON
+ * this store writes (cut short, edited by hand, another program's file). A
+ * `format` failure carries no `cause`: a JSON `SyntaxError` quotes the text it
+ * failed on (server names, ids), and the error is logged.
+ */
+export class StateFileUnreadableError extends Error {
+  readonly reason: "read" | "format";
+
+  constructor(reason: "read" | "format", options?: { cause?: unknown }) {
+    super(
+      {
+        read: "The saved settings (state.json) could not be opened",
+        format: "The saved settings (state.json) are not valid Conduit data",
+      }[reason],
+      options,
+    );
+    this.name = "StateFileUnreadableError";
+    this.reason = reason;
   }
 }
 
@@ -132,6 +198,47 @@ function emptySecrets(): SecretsDocument {
   return secretsDocument(undefined, {}, undefined);
 }
 
+/** A JSON object: not `null`, not an array, not a bare value. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** `value` is absent, or an array whose every element passes `each`. */
+function isOptionalArrayOf(value: unknown, each: (element: unknown) => boolean): boolean {
+  return value === undefined || (Array.isArray(value) && value.every(each));
+}
+
+/**
+ * Whether parsed JSON has the outline of a {@link StateFile}: an object whose
+ * `config`, `servers`, `entities` and `persistentIds`, where present, are the
+ * kind of value the load merges. Anything else (`null`, a list, a number, a
+ * file of another program) is unreadable, never an empty document.
+ */
+function isStateFileShape(value: unknown): value is Partial<StateFile> {
+  return (
+    isRecord(value) &&
+    (value.config === undefined || isRecord(value.config)) &&
+    isOptionalArrayOf(value.servers, isRecord) &&
+    isOptionalArrayOf(value.entities, isRecord) &&
+    isOptionalArrayOf(value.persistentIds, (id) => typeof id === "string")
+  );
+}
+
+/** Whether parsed JSON has the outline of a {@link SecretsDocument}. */
+function isSecretsShape(value: unknown): value is Partial<SecretsDocument> {
+  return (
+    isRecord(value) &&
+    (value.credentials === undefined || isRecord(value.credentials)) &&
+    (value.serverSecrets === undefined ||
+      (isRecord(value.serverSecrets) && Object.values(value.serverSecrets).every(isRecord))) &&
+    (value.pushover === undefined || isRecord(value.pushover))
+  );
+}
+
+function isNotFound(err: unknown): boolean {
+  return (err as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+}
+
 function emptyDocument(): StateDocument {
   return {
     version: 1,
@@ -139,6 +246,29 @@ function emptyDocument(): StateDocument {
     servers: [],
     entities: [],
     persistentIds: [],
+  };
+}
+
+/** The in-memory document for what `state.json` held, its secrets merged back in. */
+function documentOf(state: Partial<StateFile>, secrets: SecretsDocument): StateDocument {
+  // Secrets come from credentials.bin only.
+  const { pushover: _pushover, ...config } = (state.config ?? {}) as Partial<AppConfig>;
+  return {
+    ...emptyDocument(),
+    ...state,
+    // Merge config so a future field added to defaultAppConfig is present.
+    config: {
+      ...defaultAppConfig(),
+      ...config,
+      ...(secrets.pushover ? { pushover: secrets.pushover } : {}),
+    },
+    servers: (state.servers ?? []).map((server) => ({
+      ...server,
+      playerToken: secrets.serverSecrets[server.id]?.playerToken ?? "",
+    })),
+    entities: state.entities ?? [],
+    persistentIds: state.persistentIds ?? [],
+    version: 1,
   };
 }
 
@@ -167,6 +297,12 @@ export class PersistentStateStore implements StateStore {
   /** In-memory mirror of the decrypted credentials (never written to state.json). */
   private credentials?: StoredCredentials;
   private loaded = false;
+  /**
+   * What the last `load()` failed with, until a `clear()` or a load that
+   * succeeds. While set, every write is refused with it: the files hold what
+   * could not be read, and memory holds an empty document.
+   */
+  private loadFailure?: unknown;
   private readonly rename: (from: string, to: string) => Promise<void>;
   /** The last save queued; saves run one at a time. */
   private saving: Promise<void> = Promise.resolve();
@@ -185,60 +321,91 @@ export class PersistentStateStore implements StateStore {
 
   // ── lifecycle ─────────────────────────────────────────────────────────────
 
+  /**
+   * Read both files into memory. A missing file is "nothing saved yet"; one
+   * that exists and cannot be read fails the load (see the module header) with
+   * {@link CredentialsUnreadableError}, {@link StateFileUnreadableError} or,
+   * when there are saved secrets and no secure storage to decrypt them with,
+   * {@link SecureStorageUnavailableError}. Both files are read before anything
+   * in memory changes, and a failed load writes and removes nothing, not even
+   * the temp files an earlier run left behind.
+   */
   async load(): Promise<void> {
-    await fs.mkdir(this.dataDir, { recursive: true });
-    await this.removeStaleTempFiles();
-
-    let secrets = emptySecrets();
     try {
-      const cipher = await fs.readFile(this.credentialsPath);
-      const parsed = JSON.parse(this.secretBox.decrypt(cipher)) as Partial<SecretsDocument>;
-      secrets = secretsDocument(parsed.credentials, parsed.serverSecrets ?? {}, parsed.pushover);
+      await fs.mkdir(this.dataDir, { recursive: true });
+      const secrets = await this.readSecrets();
+      const state = await this.readState();
+      // Only once both files were read: a load that fails removes nothing.
+      await this.removeStaleTempFiles();
+      this.loadFailure = undefined;
+      this.credentials = secrets.credentials;
+      this.persistedSecrets = JSON.stringify(secrets);
+      this.persistedState = undefined;
+      this.doc = state ? documentOf(state, secrets) : emptyDocument();
+      if (!state) await this.save();
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      this.loadFailure = err;
+      throw err;
     }
-    this.credentials = secrets.credentials;
-    this.persistedSecrets = JSON.stringify(secrets);
-    this.persistedState = undefined;
-
-    let stateMissing = false;
-    try {
-      const raw = await fs.readFile(this.statePath, "utf8");
-      const parsed = JSON.parse(raw) as Partial<StateFile>;
-      // Secrets come from credentials.bin only.
-      const { pushover: _pushover, ...config } = (parsed.config ?? {}) as Partial<AppConfig>;
-      this.doc = {
-        ...emptyDocument(),
-        ...parsed,
-        // Merge config so a future field added to defaultAppConfig is present.
-        config: {
-          ...defaultAppConfig(),
-          ...config,
-          ...(secrets.pushover ? { pushover: secrets.pushover } : {}),
-        },
-        servers: (parsed.servers ?? []).map((server) => ({
-          ...server,
-          playerToken: secrets.serverSecrets[server.id]?.playerToken ?? "",
-        })),
-        entities: parsed.entities ?? [],
-        persistentIds: parsed.persistentIds ?? [],
-        version: 1,
-      };
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-      this.doc = emptyDocument();
-      stateMissing = true;
-    }
-    if (stateMissing) await this.save();
-
     this.loaded = true;
+  }
+
+  /** The secrets in `credentials.bin`; none when there is no such file. */
+  private async readSecrets(): Promise<SecretsDocument> {
+    let cipher: Buffer;
+    try {
+      cipher = await fs.readFile(this.credentialsPath);
+    } catch (err) {
+      if (isNotFound(err)) return emptySecrets();
+      throw new CredentialsUnreadableError("read", { cause: err });
+    }
+    // Said apart from a failed decrypt: the file may be fine, and a reset
+    // would not help (nothing could be saved afterwards either).
+    if (!this.secretBox.isAvailable()) throw new SecureStorageUnavailableError();
+    let plaintext: string;
+    try {
+      plaintext = this.secretBox.decrypt(cipher);
+    } catch (err) {
+      throw new CredentialsUnreadableError("decrypt", { cause: err });
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(plaintext);
+    } catch {
+      // No cause: the SyntaxError's message quotes the decrypted text.
+      throw new CredentialsUnreadableError("format");
+    }
+    if (!isSecretsShape(parsed)) throw new CredentialsUnreadableError("format");
+    return secretsDocument(parsed.credentials, parsed.serverSecrets ?? {}, parsed.pushover);
+  }
+
+  /** What `state.json` holds; `undefined` when there is no such file. */
+  private async readState(): Promise<Partial<StateFile> | undefined> {
+    let raw: string;
+    try {
+      raw = await fs.readFile(this.statePath, "utf8");
+    } catch (err) {
+      if (isNotFound(err)) return undefined;
+      throw new StateFileUnreadableError("read", { cause: err });
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      // No cause: the SyntaxError's message quotes the file's text.
+      throw new StateFileUnreadableError("format");
+    }
+    if (!isStateFileShape(parsed)) throw new StateFileUnreadableError("format");
+    return parsed;
   }
 
   /**
    * Wipe everything back to a vanilla state: reset the in-memory document and
    * credentials, then delete both backing files so a subsequent `load` (or a
    * fresh process) finds nothing and re-creates an empty document. `force: true`
-   * makes a missing file a no-op.
+   * makes a missing file a no-op. This is also the way out of a failed `load()`:
+   * the files that could not be read are deleted, by the operator's word, and
+   * writes are accepted again once both are gone.
    */
   async clear(): Promise<void> {
     this.doc = emptyDocument();
@@ -250,6 +417,7 @@ export class PersistentStateStore implements StateStore {
     await fs.rm(this.credentialsPath, { force: true });
     this.persistedSecrets = JSON.stringify(emptySecrets());
     this.persistedState = undefined;
+    this.loadFailure = undefined;
   }
 
   // ── config ────────────────────────────────────────────────────────────────
@@ -303,6 +471,7 @@ export class PersistentStateStore implements StateStore {
   }
 
   async upsertEntity(entity: PairedEntity): Promise<void> {
+    this.refuseAfterFailedLoad();
     const key = entityKey(entity.serverId, entity.entityId);
     const idx = this.doc.entities.findIndex((x) => entityKey(x.serverId, x.entityId) === key);
     const copy = structuredClone(entity);
@@ -312,6 +481,7 @@ export class PersistentStateStore implements StateStore {
   }
 
   async removeEntity(serverId: string, entityId: number): Promise<void> {
+    this.refuseAfterFailedLoad();
     const key = entityKey(serverId, entityId);
     this.doc.entities = this.doc.entities.filter((x) => entityKey(x.serverId, x.entityId) !== key);
     await this.save();
@@ -336,16 +506,26 @@ export class PersistentStateStore implements StateStore {
   }
 
   async addPersistentIds(ids: string[]): Promise<void> {
+    this.refuseAfterFailedLoad();
     this.doc.persistentIds = capPersistentIds(this.doc.persistentIds, ids);
     await this.save();
   }
 
   async clearPersistentIds(): Promise<void> {
+    this.refuseAfterFailedLoad();
     this.doc.persistentIds = [];
     await this.save();
   }
 
   // ── internals ───────────────────────────────────────────────────────────────
+
+  /**
+   * Refuse a change while the last `load()` stands failed, before memory is
+   * touched: throws what the load threw. See the module header.
+   */
+  private refuseAfterFailedLoad(): void {
+    if (this.loadFailure !== undefined) throw this.loadFailure;
+  }
 
   /**
    * Apply `change` to the in-memory state, then save. A change that touches a
@@ -354,6 +534,7 @@ export class PersistentStateStore implements StateStore {
    * `setCredentials` always has): secrets are never written in plaintext.
    */
   private async commit(change: () => void): Promise<void> {
+    this.refuseAfterFailedLoad();
     const before = { doc: structuredClone(this.doc), credentials: this.credentials };
     const secretsBefore = JSON.stringify(secretsOf(this.doc, this.credentials));
     change();
@@ -371,9 +552,12 @@ export class PersistentStateStore implements StateStore {
    * pairing push persists its id and the new device in the same moment) used
    * to race their renames, and on Windows the second failed with EPERM (seen
    * live, 2026-11-16). The state is read when the save starts, so a save queued
-   * behind another carries every change made in between.
+   * behind another carries every change made in between. Nothing is saved
+   * while the last `load()` stands failed: this is the one way to the files, so
+   * no caller can overwrite what could not be read.
    */
   private save(): Promise<void> {
+    if (this.loadFailure !== undefined) return Promise.reject(this.loadFailure);
     const next = this.saving
       .catch(() => {
         // The earlier save's failure was reported to its own caller.

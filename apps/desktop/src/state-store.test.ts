@@ -6,7 +6,12 @@ import * as path from "node:path";
 import type { AppConfig, PairedEntity, PairedServer, StoredCredentials } from "@conduit/bot-core";
 import { MAX_PERSISTENT_IDS } from "@conduit/bot-core";
 
-import { PersistentStateStore, SecureStorageUnavailableError } from "./state-store.js";
+import {
+  CredentialsUnreadableError,
+  PersistentStateStore,
+  SecureStorageUnavailableError,
+  StateFileUnreadableError,
+} from "./state-store.js";
 import { FakeSecretBox } from "./secret-box.js";
 
 async function tmpDir(): Promise<string> {
@@ -53,6 +58,58 @@ const PUSHOVER = {
 async function readSecrets(dir: string): Promise<Record<string, any>> {
   const cipher = await fs.readFile(path.join(dir, "credentials.bin"));
   return JSON.parse(new FakeSecretBox().decrypt(cipher)) as Record<string, any>;
+}
+
+/**
+ * A box whose key is gone: it cannot decrypt what was written before, as
+ * `safeStorage` cannot once the data folder's `Local State` key is lost.
+ */
+class LostKeyBox extends FakeSecretBox {
+  override decrypt(): string {
+    throw new Error("Error while decrypting the ciphertext provided to safeStorage.decryptString.");
+  }
+}
+
+/** A box with no OS secure storage behind it. */
+function unavailableBox(): FakeSecretBox {
+  const box = new FakeSecretBox();
+  Object.defineProperty(box, "isAvailable", { value: () => false });
+  return box;
+}
+
+/** Save credentials, a paired server, a device and a handled push id in `dir`. */
+async function seedSavedData(dir: string): Promise<void> {
+  const store = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+  await store.load();
+  await store.setCredentials(makeCreds());
+  await store.upsertServer(makeServer("srv-a"));
+  await store.upsertEntity(makeEntity("srv-a", 100));
+  await store.addPersistentIds(["push-1"]);
+}
+
+/** Every file in `dir` with its bytes, to show that nothing was written, added or removed. */
+async function filesIn(dir: string): Promise<Record<string, string>> {
+  const files: Record<string, string> = {};
+  for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+    files[entry.name] = entry.isFile()
+      ? (await fs.readFile(path.join(dir, entry.name))).toString("base64")
+      : "(folder)";
+  }
+  return files;
+}
+
+/** Every write the store offers, each on a store whose load just failed. */
+function everyWrite(store: PersistentStateStore): [string, () => Promise<void>][] {
+  return [
+    ["setConfig", () => store.setConfig({ ...store.getConfig(), controlChannelId: "chan-9" })],
+    ["upsertServer", () => store.upsertServer(makeServer("srv-new"))],
+    ["removeServer", () => store.removeServer("srv-a")],
+    ["upsertEntity", () => store.upsertEntity(makeEntity("srv-a", 7))],
+    ["removeEntity", () => store.removeEntity("srv-a", 100)],
+    ["setCredentials", () => store.setCredentials(makeCreds())],
+    ["addPersistentIds", () => store.addPersistentIds(["push-2"])],
+    ["clearPersistentIds", () => store.clearPersistentIds()],
+  ];
 }
 
 // These tests write real files in a temp dir. They take ~15 ms each, but a CI runner's
@@ -492,3 +549,208 @@ describe("PersistentStateStore", { timeout: REAL_FS_TIMEOUT_MS }, () => {
     await expect(s.setCredentials(makeCreds())).rejects.toThrow(/secure storage/i);
   });
 });
+
+// A file that is there but cannot be read may hold paired servers and sign-ins
+// that are only out of reach for now. Taken for an empty one, the next save
+// would overwrite it; so the load fails, and both files stay as they are.
+describe(
+  "PersistentStateStore: saved data that cannot be read",
+  { timeout: REAL_FS_TIMEOUT_MS },
+  () => {
+    let dir: string;
+
+    beforeEach(async () => {
+      dir = await tmpDir();
+    });
+    afterEach(async () => {
+      await fs.rm(dir, { recursive: true, force: true });
+    });
+
+    it("fails the load when credentials.bin cannot be decrypted, and leaves both files as they were", async () => {
+      await seedSavedData(dir);
+      // Left by an earlier run: a failed load removes nothing, not even this.
+      await fs.writeFile(path.join(dir, "credentials.bin.15332.1794855216437.tmp"), "half-written");
+      const before = await filesIn(dir);
+      const store = new PersistentStateStore({ dataDir: dir, secretBox: new LostKeyBox() });
+
+      const failure = await store.load().catch((err: unknown) => err);
+
+      expect(failure).toBeInstanceOf(CredentialsUnreadableError);
+      expect(failure).toMatchObject({ name: "CredentialsUnreadableError", reason: "decrypt" });
+      expect(((failure as Error).cause as Error).message).toContain("safeStorage.decryptString");
+      expect(await filesIn(dir)).toEqual(before);
+      // Nothing of the unread files is taken into memory either.
+      expect(store.listServers()).toEqual([]);
+      expect(await store.getCredentials()).toBeUndefined();
+    });
+
+    it("fails the load when credentials.bin decrypts to something else, without quoting it", async () => {
+      await seedSavedData(dir);
+      const before = await filesIn(dir);
+      // Another key: the bytes "decrypt", to text that is not the saved document.
+      const store = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox(0x11) });
+
+      const failure = await store.load().catch((err: unknown) => err);
+
+      expect(failure).toMatchObject({ name: "CredentialsUnreadableError", reason: "format" });
+      // No cause: a JSON SyntaxError quotes the text it failed on, here secrets.
+      expect((failure as Error).cause).toBeUndefined();
+      expect(await filesIn(dir)).toEqual(before);
+    });
+
+    it("fails the load when credentials.bin decrypts to JSON that is not the saved document", async () => {
+      await fs.writeFile(path.join(dir, "credentials.bin"), new FakeSecretBox().encrypt("[1,2,3]"));
+      const before = await filesIn(dir);
+      const store = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+
+      await expect(store.load()).rejects.toMatchObject({
+        name: "CredentialsUnreadableError",
+        reason: "format",
+      });
+      expect(await filesIn(dir)).toEqual(before);
+    });
+
+    it.each([
+      ["cut short", '{"version":1,"config":{"startOnLo'],
+      ["empty", ""],
+      ["not JSON at all", "this is not json"],
+      ["null", "null"],
+      ["a list", "[]"],
+      ["a bare number", "42"],
+      ["servers that are not a list", '{"version":1,"servers":{"id":"srv-a"}}'],
+      ["a server that is not an object", '{"version":1,"servers":[null]}'],
+    ])(
+      "fails the load when state.json is %s, and leaves both files as they were",
+      async (_what, text) => {
+        await seedSavedData(dir);
+        await fs.writeFile(path.join(dir, "state.json"), text);
+        const before = await filesIn(dir);
+        const store = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+
+        const failure = await store.load().catch((err: unknown) => err);
+
+        expect(failure).toBeInstanceOf(StateFileUnreadableError);
+        expect(failure).toMatchObject({ name: "StateFileUnreadableError", reason: "format" });
+        // No cause: a JSON SyntaxError quotes the file's text, and the error is logged.
+        expect((failure as Error).cause).toBeUndefined();
+        expect(await filesIn(dir)).toEqual(before);
+        expect(store.listServers()).toEqual([]);
+        // The credentials were readable, but a load that failed loads nothing.
+        expect(await store.getCredentials()).toBeUndefined();
+      },
+    );
+
+    it("fails the load when state.json is invalid and there is no credentials.bin", async () => {
+      await fs.writeFile(path.join(dir, "state.json"), "{ not json");
+      const before = await filesIn(dir);
+      const store = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+
+      await expect(store.load()).rejects.toBeInstanceOf(StateFileUnreadableError);
+      expect(await filesIn(dir)).toEqual(before);
+    });
+
+    it.each([
+      ["state.json", "StateFileUnreadableError"],
+      ["credentials.bin", "CredentialsUnreadableError"],
+    ])("fails the load when %s is there but cannot be opened", async (file, name) => {
+      // A folder of that name: it exists, and reading it as a file fails.
+      await fs.mkdir(path.join(dir, file));
+      const store = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+
+      const failure = await store.load().catch((err: unknown) => err);
+
+      expect(failure).toMatchObject({ name, reason: "read" });
+      expect((failure as Error).cause).toBeInstanceOf(Error);
+      expect(await filesIn(dir)).toEqual({ [file]: "(folder)" });
+    });
+
+    it("fails the load when there are saved secrets and no secure storage to decrypt them", async () => {
+      await seedSavedData(dir);
+      const before = await filesIn(dir);
+      const store = new PersistentStateStore({ dataDir: dir, secretBox: unavailableBox() });
+
+      await expect(store.load()).rejects.toBeInstanceOf(SecureStorageUnavailableError);
+      expect(await filesIn(dir)).toEqual(before);
+      await expect(store.addPersistentIds(["push-2"])).rejects.toBeInstanceOf(
+        SecureStorageUnavailableError,
+      );
+      expect(await filesIn(dir)).toEqual(before);
+    });
+
+    it.each([
+      [
+        "credentials.bin cannot be decrypted",
+        new LostKeyBox(),
+        undefined,
+        CredentialsUnreadableError,
+      ],
+      ["state.json is not valid JSON", new FakeSecretBox(), "{ not json", StateFileUnreadableError],
+    ])(
+      "refuses every write after a load that failed because %s, changing no file",
+      async (_why, secretBox, stateText, errorClass) => {
+        await seedSavedData(dir);
+        if (stateText !== undefined) await fs.writeFile(path.join(dir, "state.json"), stateText);
+        const before = await filesIn(dir);
+        const store = new PersistentStateStore({ dataDir: dir, secretBox });
+        await expect(store.load()).rejects.toBeInstanceOf(errorClass);
+
+        for (const [name, write] of everyWrite(store)) {
+          await expect(write(), name).rejects.toBeInstanceOf(errorClass);
+        }
+
+        expect(await filesIn(dir)).toEqual(before);
+        // Refused before memory was touched, so nothing reads as saved.
+        expect(store.listServers()).toEqual([]);
+        expect(store.listEntities("srv-a")).toEqual([]);
+        expect(await store.getPersistentIds()).toEqual([]);
+        expect(await store.getCredentials()).toBeUndefined();
+        expect(store.getConfig().controlChannelId).toBeUndefined();
+      },
+    );
+
+    it("clear() after a failed load deletes both files and accepts writes again", async () => {
+      await seedSavedData(dir);
+      const store = new PersistentStateStore({ dataDir: dir, secretBox: new LostKeyBox() });
+      await expect(store.load()).rejects.toBeInstanceOf(CredentialsUnreadableError);
+
+      await store.clear();
+
+      expect(await filesIn(dir)).toEqual({});
+      // As bot-core's next start does: the load finds nothing and starts empty.
+      await store.load();
+      expect(store.listServers()).toEqual([]);
+      await store.setCredentials(makeCreds());
+      await store.upsertServer(makeServer("srv-b"));
+      expect(Object.keys(await filesIn(dir)).sort()).toEqual(["credentials.bin", "state.json"]);
+      expect((await readSecrets(dir)).serverSecrets).toEqual({
+        "srv-b": { playerToken: "PLAYER_TOKEN_SECRET" },
+      });
+    });
+
+    it("a later load that succeeds ends the refusal", async () => {
+      await seedSavedData(dir);
+      const good = await fs.readFile(path.join(dir, "state.json"));
+      await fs.writeFile(path.join(dir, "state.json"), "{ not json");
+      const store = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+      await expect(store.load()).rejects.toBeInstanceOf(StateFileUnreadableError);
+
+      // Put right by hand, outside Conduit.
+      await fs.writeFile(path.join(dir, "state.json"), good);
+      await store.load();
+
+      expect(store.listServers().map((server) => server.id)).toEqual(["srv-a"]);
+      await store.addPersistentIds(["push-2"]);
+      expect(await store.getPersistentIds()).toEqual(["push-1", "push-2"]);
+    });
+
+    it("still takes missing files for nothing saved, with or without secure storage", async () => {
+      const store = new PersistentStateStore({ dataDir: dir, secretBox: unavailableBox() });
+
+      await store.load();
+
+      expect(store.listServers()).toEqual([]);
+      expect(await store.getCredentials()).toBeUndefined();
+      expect(Object.keys(await filesIn(dir)).sort()).toEqual(["state.json"]);
+    });
+  },
+);

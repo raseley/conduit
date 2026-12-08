@@ -236,8 +236,10 @@ The Setup hub's start-on-login button still saves the preference there but does 
   data folder, which is your normal Conduit's (`%APPDATA%\@conduit\desktop`).
 - Start from an empty folder and run the wizard, and copy nothing over from the normal data
   folder. `credentials.bin` is encrypted with a key kept in the same folder's `Local State`
-  file: copied alone it cannot be decrypted, and copied with `Local State` it can, so the
-  test instance would sign in with your normal Conduit's Steam token and push registration.
+  file: copied alone it cannot be decrypted (Conduit then starts with a red tray icon and a
+  single "Saved data" row, and changes nothing until **Reset configuration**), and copied
+  with `Local State` it can, so the test instance would sign in with your normal Conduit's
+  Steam token and push registration.
 - `-SkipPackage` leaves out building the installers. `-SkipInstall -SkipBuild` relaunches a
   build that has not changed.
 - Complete the wizard with the test bot, then pair the test server in game.

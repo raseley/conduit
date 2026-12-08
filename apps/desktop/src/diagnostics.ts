@@ -29,8 +29,12 @@ export interface DiagnosticsInput {
   };
   /** Current coordinator health snapshot (already secret-free). */
   status: StatusSnapshot;
-  /** Counts only — never the secrets themselves. */
-  counts: {
+  /**
+   * Counts only — never the secrets themselves. Absent when the saved data
+   * could not be loaded: the store then holds an empty document, and its zeros
+   * would read as "nothing saved".
+   */
+  counts?: {
     servers: number;
     entities: number;
     persistentIds: number;
@@ -80,11 +84,15 @@ export function assembleDiagnostics(input: DiagnosticsInput): string {
   lines.push("");
 
   lines.push("----- state -----");
-  lines.push(`servers:        ${input.counts.servers}`);
-  lines.push(`entities:       ${input.counts.entities}`);
-  lines.push(`persistentIds:  ${input.counts.persistentIds}`);
-  lines.push(`credentials:    ${input.counts.hasCredentials ? "present" : "none"}`);
-  lines.push(`discord token:  ${input.counts.hasDiscordToken ? "present" : "none"}`);
+  if (input.counts) {
+    lines.push(`servers:        ${input.counts.servers}`);
+    lines.push(`entities:       ${input.counts.entities}`);
+    lines.push(`persistentIds:  ${input.counts.persistentIds}`);
+    lines.push(`credentials:    ${input.counts.hasCredentials ? "present" : "none"}`);
+    lines.push(`discord token:  ${input.counts.hasDiscordToken ? "present" : "none"}`);
+  } else {
+    lines.push("saved data:     not loaded (see the Saved data row under health)");
+  }
   lines.push(`steam token expires: ${input.steamTokenExpiresAt ?? "unknown"}`);
   lines.push(
     `data folder:    ${input.dataDirOverridden ? "overridden (CONDUIT_DATA_DIR)" : "default"}`,

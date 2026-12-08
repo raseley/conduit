@@ -41,12 +41,13 @@ modules** that unit-test without an Electron binary.
 | `discord-probe.ts`                      | The wizard's live Discord checks over an injectable `fetch`: `GET /applications/@me` validates the bot token and yields the Application ID and Server Members intent flag; `GET /users/@me/guilds` finds the server the bot was invited to. Validates responses and fails closed with typed errors.                    |
 | `steam-sign-in.ts`                      | Why a Connect Steam attempt failed (cancelled, Facepunch refused, Facepunch's flow changed, registration failed, unreachable) and the distinct wizard copy for each.                                                                                                                                                   |
 | `conduit-mark.ts` / `asset-paths.ts`    | The Conduit mark rasterized in code for the status-colored tray icon (a port of `assets/icon/render.mjs`, which generates the shipped `.ico`, window icon and bot avatar), and where those shipped files sit in `dist/assets/icon/`.                                                                                   |
-| `state-store.ts`                        | `PersistentStateStore` — bot-core's `StateStore` backed by JSON files under the app data directory, held in memory and mirrored to disk on every mutation.                                                                                                                                                             |
+| `state-store.ts`                        | `PersistentStateStore` — bot-core's `StateStore` backed by JSON files under the app data directory, held in memory and mirrored to disk on every mutation. A file it cannot read fails the load and is left untouched, never taken for an empty one.                                                                   |
 | `secret-box.ts` / `safe-storage-box.ts` | `SecretBox` encryption seam and its `SafeStorageSecretBox` impl. Credentials are encrypted at rest via Electron `safeStorage` (DPAPI on Windows) and never written in plaintext.                                                                                                                                       |
 | `refresh-scheduler.ts`                  | `RefreshScheduler` — decides when the ~2-week Steam auth token is near expiry and drives `bot-core.refreshCredentials()`. Pure decision function + injectable clock.                                                                                                                                                   |
 | `panel-store-bridge.ts`                 | `BotCorePanelStore` — implements discord's `PanelStore` by delegating to bot-core setters so Discord panels survive restarts.                                                                                                                                                                                          |
 | `diagnostics.ts`                        | Assembles the tray's "Copy diagnostics" support blob, reusing `@conduit/fcm`'s `redact` so secrets are never included.                                                                                                                                                                                                 |
 | `data-dir.ts`                           | A test instance's own data folder: reads `CONDUIT_DATA_DIR` (from source only; the packaged app ignores it), accepts only a full path, and creates the folder before pointing Electron's `userData` at it. An unusable value stops the app with an error box; it never falls back to the normal folder.                |
+| `start-failure.ts`                      | What a failed start shows: a red tray icon and one "Saved data" row (the status window, never the wizard) while the saved data cannot be loaded, until **Reset configuration**; an error box and a quit for any other error. Never a process with no tray icon.                                                        |
 | `ipc-contract.ts`                       | The typed IPC contract — channel names and payload shapes shared by the main process and the renderer (`invoke:*` = renderer→main request/response, `event:*` = main→renderer push).                                                                                                                                   |
 
 ### State persistence
@@ -62,6 +63,16 @@ it the log and the single-instance lock) to a folder of its own for a test insta
 then leaves the Windows start-on-login entry alone. The packaged app ignores the variable.
 See "Testing by hand against a real Rust server" in the
 [contributing guide](../../CONTRIBUTING.md).
+
+A file that is missing means nothing is saved yet. A file that is there but cannot be read
+(`credentials.bin` that Windows will not decrypt, because the key in the same folder's
+`Local State` is gone or the file came from another PC or Windows account; a `state.json`
+that is not valid JSON) is never taken for an empty one: the next save would overwrite
+paired servers and sign-ins that may only be out of reach. The load fails, both files stay
+as they are, and Conduit starts with a red tray icon and a single **Saved data** row in the
+status window that names the cause. Nothing connects and nothing is saved until the
+operator chooses **Reset configuration** there, which deletes both files and opens the
+setup wizard.
 
 ## Commands
 

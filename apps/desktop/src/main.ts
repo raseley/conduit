@@ -110,6 +110,15 @@ import {
   type DiscordProbe,
 } from "./discord-probe.js";
 import {
+  START_ERROR_TITLE,
+  StartFailedError,
+  launchSurface,
+  resetDialogDetail,
+  startErrorMessage,
+  startFailedRenewalResult,
+  type LaunchSurface,
+} from "./start-failure.js";
+import {
   SteamSignInError,
   classifySteamConnectError,
   pushRecoveryResult,
@@ -147,6 +156,8 @@ export class DesktopApp {
   private coordinator!: Coordinator;
   private logRing!: LogRing;
   private log = console;
+  /** The log file, once the logger exists (for the error box of a failed start). */
+  private logFile?: string;
 
   private wizardWindow?: BrowserWindow;
   private statusWindow?: BrowserWindow;
@@ -187,9 +198,10 @@ export class DesktopApp {
   async init(): Promise<void> {
     await fs.mkdir(this.dataDir, { recursive: true });
 
-    const { logger, ring } = await createLogger(this.dataDir);
+    const { logger, ring, logFile } = await createLogger(this.dataDir);
     this.logRing = ring;
     this.log = logger as unknown as Console;
+    this.logFile = logFile;
     // The folder itself is not named: the log's recent lines go into "Copy
     // diagnostics", and a path shows the Windows account's name.
     if (this.dataDirOverridden) logger.info({}, DATA_DIR_OVERRIDDEN_LOG);
@@ -240,7 +252,9 @@ export class DesktopApp {
    * Start the runtime + open the right surface (wizard vs. tray). A login-item
    * launch (`launchedHidden`, the `--hidden` flag) opens no window at all; an
    * unfinished setup stays reachable by launching Conduit again (see
-   * {@link onSecondInstance}).
+   * {@link onSecondInstance}). When the saved data could not be loaded the
+   * coordinator's start does not throw: the tray is created all the same, red,
+   * and the status window opens in place of the wizard (`launchSurface`).
    */
   async start(launchedHidden = false): Promise<void> {
     await this.coordinator.start();
@@ -248,29 +262,43 @@ export class DesktopApp {
     this.createTrayAndStatus();
     this.registerIpcHandlers();
 
-    if (!launchedHidden && !(await this.coordinator.isBootstrapped())) {
-      this.openWizard();
-    }
+    this.show(await this.surfaceFor({ again: false, hidden: launchedHidden }));
   }
 
   /**
    * Conduit was launched again while running: bring the wizard forward if setup
-   * is unfinished, otherwise show the tray status window. A second login-item
-   * launch (`--hidden`) stays silent.
+   * is unfinished, otherwise show the tray status window (always that one while
+   * the saved data could not be loaded). A second login-item launch
+   * (`--hidden`) stays silent.
    */
   async onSecondInstance(argv: readonly string[]): Promise<void> {
-    if (isHiddenLaunch(argv)) return;
-    if (
-      (this.wizardWindow && !this.wizardWindow.isDestroyed()) ||
-      !(await this.coordinator.isBootstrapped())
-    ) {
-      this.openWizard();
-      return;
-    }
-    if (!this.statusWindow || this.statusWindow.isDestroyed()) {
-      this.statusWindow = createStatusWindow();
-    }
-    showStatusNearTray(this.statusWindow);
+    this.show(await this.surfaceFor({ again: true, hidden: isHiddenLaunch(argv) }));
+  }
+
+  /** Which window a launch opens (`launchSurface`), from the app as it stands. */
+  private async surfaceFor(launch: { again: boolean; hidden: boolean }): Promise<LaunchSurface> {
+    return launchSurface({
+      ...launch,
+      startFailed: this.coordinator.startFailed,
+      bootstrapped: await this.coordinator.isBootstrapped(),
+      wizardOpen: Boolean(this.wizardWindow && !this.wizardWindow.isDestroyed()),
+    });
+  }
+
+  private show(surface: LaunchSurface): void {
+    if (surface === "wizard") this.openWizard();
+    else if (surface === "status") this.showStatusWindow();
+  }
+
+  /**
+   * A start that threw (anything but saved data that could not be loaded,
+   * which the coordinator survives): write it to the log if there is one yet,
+   * and return the error box's text. {@link runApp} shows it and quits.
+   */
+  describeStartError(err: unknown): string {
+    // Only once the logger exists: until then `this.log` is the console.
+    if (this.logFile !== undefined) this.log.error?.({ err }, "conduit did not start");
+    return startErrorMessage(err, this.logFile);
   }
 
   /**
@@ -291,13 +319,23 @@ export class DesktopApp {
    * the tray's Quit from quitting until that step ended.
    */
   async shutdown(): Promise<void> {
-    await this.coordinator.stopForQuit();
+    // Absent when a start failed before the coordinator was built.
+    await (this.coordinator as Coordinator | undefined)?.stopForQuit();
     this.tray?.destroy();
   }
 
   // ── windows ───────────────────────────────────────────────────────────────
 
+  /**
+   * Open the setup wizard, or bring it forward. Never while the saved data
+   * could not be loaded: the wizard would save over the files that could not
+   * be read, so the status window, which says what is wrong, opens instead.
+   */
   private openWizard(): void {
+    if (this.coordinator.startFailed) {
+      this.showStatusWindow();
+      return;
+    }
     if (this.wizardWindow && !this.wizardWindow.isDestroyed()) {
       this.wizardWindow.focus();
       return;
@@ -332,11 +370,12 @@ export class DesktopApp {
 
   /** The tray icon's colour, its tooltip naming the worst row, and its menu. */
   private showTrayStatus(snap: StatusSnapshot): void {
-    this.tray?.setStatus(
-      snap.overall as TrayLevel,
-      snap.overallCaption,
-      snap.pushAction === "retry",
-    );
+    this.tray?.setStatus(snap.overall as TrayLevel, snap.overallCaption, {
+      offerRetry: snap.pushAction === "retry",
+      // Greyed out, not hidden, while the saved data could not be loaded: a
+      // sign-in would be saved over the files that could not be read.
+      signInAvailable: !this.coordinator.startFailed,
+    });
   }
 
   /**
@@ -354,6 +393,9 @@ export class DesktopApp {
    * new Steam token with the new device (see `steamSlotRun`).
    */
   private renewSteamSignIn(action: SteamSlotAction): Promise<SteamRenewalResult> {
+    // Refused before a Steam window opens or bot-core is asked anything: the
+    // new sign-in would be saved over the files that could not be read.
+    if (this.coordinator.startFailed) return Promise.resolve(startFailedRenewalResult());
     if (!this.steamRenewal) {
       const run =
         steamSlotRun(action, this.core.getPushHealth()) === "recoverPush"
@@ -454,14 +496,19 @@ export class DesktopApp {
   }
 
   private toggleStatusWindow(): void {
+    if (this.statusWindow && !this.statusWindow.isDestroyed() && this.statusWindow.isVisible()) {
+      this.statusWindow.hide();
+    } else {
+      this.showStatusWindow();
+    }
+  }
+
+  /** Show the status window, making it again if it was destroyed. */
+  private showStatusWindow(): void {
     if (!this.statusWindow || this.statusWindow.isDestroyed()) {
       this.statusWindow = createStatusWindow();
     }
-    if (this.statusWindow.isVisible()) {
-      this.statusWindow.hide();
-    } else {
-      showStatusNearTray(this.statusWindow);
-    }
+    showStatusNearTray(this.statusWindow);
   }
 
   private onStatusSnapshot(snap: StatusSnapshot): void {
@@ -609,7 +656,17 @@ export class DesktopApp {
   private registerIpcHandlers(): void {
     ipcMain.handle(IPC_WIZARD_GET_STATE, () => this.wizardState);
 
-    ipcMain.handle(IPC_WIZARD_CONNECT_STEAM, async (): Promise<WizardSnapshot> => {
+    // Every wizard step saves something (the bot token, the server, the
+    // sign-in, a pairing). While the saved data could not be loaded no wizard
+    // window is opened, and a call that arrives anyway is refused here, whole,
+    // before it opens a Steam window or asks Discord anything.
+    const handleWizardStep: typeof ipcMain.handle = (channel, listener) =>
+      ipcMain.handle(channel, (event, ...args) => {
+        if (this.coordinator.startFailed) throw new StartFailedError();
+        return listener(event, ...args);
+      });
+
+    handleWizardStep(IPC_WIZARD_CONNECT_STEAM, async (): Promise<WizardSnapshot> => {
       this.applyWizardEvent({ type: "steam.start" });
       // Set once the Steam window hands back a token: a failure after that point
       // is the Companion registration, not the sign-in.
@@ -664,7 +721,7 @@ export class DesktopApp {
 
     // Bot step: check the token's shape, then live with Discord. The check also
     // yields the Application ID (for the invite URL and the adapter's config).
-    ipcMain.handle(
+    handleWizardStep(
       IPC_WIZARD_SUBMIT_DISCORD_TOKEN,
       async (_e, token: unknown): Promise<SubmitResult> => {
         const raw = typeof token === "string" ? token : "";
@@ -708,7 +765,7 @@ export class DesktopApp {
 
     // Intents step: verify the Server Members intent through the app's flags
     // instead of trusting the "I've enabled it" click.
-    ipcMain.handle(IPC_WIZARD_CHECK_INTENTS, async (): Promise<WizardSnapshot> => {
+    handleWizardStep(IPC_WIZARD_CHECK_INTENTS, async (): Promise<WizardSnapshot> => {
       if (this.wizardState.current !== "intents") return this.wizardState;
       const token = await this.heldDiscordToken();
       if (!token) {
@@ -741,7 +798,7 @@ export class DesktopApp {
     // Invite step: find the server the bot was invited to. One → stored and
     // advance; several → picker (selectServer); none → retry. Renderer input is
     // untrusted: only a literal `true` asks for the channels.
-    ipcMain.handle(
+    handleWizardStep(
       IPC_WIZARD_DETECT_SERVER,
       async (_e, createChannels: unknown): Promise<WizardSnapshot> => {
         if (this.wizardState.current !== "invite") return this.wizardState;
@@ -778,7 +835,7 @@ export class DesktopApp {
     );
 
     // After a channel fallback: try again, or continue without the channels.
-    ipcMain.handle(
+    handleWizardStep(
       IPC_WIZARD_SETUP_CHANNELS,
       async (_e, create: unknown): Promise<WizardSnapshot> => {
         const state = this.wizardState;
@@ -814,7 +871,7 @@ export class DesktopApp {
 
     // Picker, or the one server the bot was already in: the id must be one of
     // the servers just detected (renderer input is untrusted).
-    ipcMain.handle(
+    handleWizardStep(
       IPC_WIZARD_SELECT_SERVER,
       async (_e, serverId: unknown, createChannels: unknown): Promise<SubmitResult> => {
         const choice =
@@ -832,7 +889,7 @@ export class DesktopApp {
     );
 
     // Manual fallback: a Server ID copied with Discord's Developer Mode.
-    ipcMain.handle(
+    handleWizardStep(
       IPC_WIZARD_SUBMIT_SERVER_ID,
       async (_e, serverId: unknown, createChannels: unknown): Promise<SubmitResult> => {
         const raw = typeof serverId === "string" ? serverId : "";
@@ -847,7 +904,7 @@ export class DesktopApp {
       },
     );
 
-    ipcMain.handle(IPC_WIZARD_BEGIN_PAIRING, async (): Promise<BeginPairingResult> => {
+    handleWizardStep(IPC_WIZARD_BEGIN_PAIRING, async (): Promise<BeginPairingResult> => {
       // Pairing is armed automatically on entering the pair step; this handler
       // re-arms after an error (the renderer's retry button) and is a no-op
       // while a wait is already in flight.
@@ -858,7 +915,7 @@ export class DesktopApp {
       };
     });
 
-    ipcMain.handle(IPC_WIZARD_FINISH, async () => {
+    handleWizardStep(IPC_WIZARD_FINISH, async () => {
       // The finish step is busy for as long as the runtime is coming online
       // (Discord's ready alone can take 30 s), which disables Done. A click that
       // still gets through joins the same run: the coordinator runs bringOnline
@@ -898,7 +955,9 @@ export class DesktopApp {
 
     // Wipe everything back to a vanilla state. Confirmed with a native dialog
     // (destructive + irreversible), deletes all tracked Discord panels, clears
-    // persisted state + credentials, then reopens the bootstrap wizard.
+    // persisted state + credentials, then reopens the bootstrap wizard. It is
+    // also the way out when the saved data could not be loaded: no bot runs
+    // then, so the panels stay, and the dialog says so (`resetDialogDetail`).
     ipcMain.handle(IPC_RESET_CONFIG, async (): Promise<boolean> => {
       const parent =
         this.statusWindow && !this.statusWindow.isDestroyed() ? this.statusWindow : undefined;
@@ -909,10 +968,7 @@ export class DesktopApp {
         cancelId: 0,
         title: "Reset configuration",
         message: "Reset Conduit to a clean state?",
-        detail:
-          "This deletes all Conduit panels from your Discord server and erases " +
-          "every saved setting — your Steam/Discord login, paired servers, and " +
-          "devices. You'll go back through the setup wizard. This can't be undone.",
+        detail: resetDialogDetail(this.coordinator.startFailed),
       };
       const { response } = parent
         ? await dialog.showMessageBox(parent, opts)
@@ -921,6 +977,8 @@ export class DesktopApp {
 
       await this.coordinator.resetAll();
       // The wizard runs again from the start, not from where it last finished.
+      // (Should the empty store fail to load too, the status window shows that
+      // instead: see openWizard.)
       this.resetWizard();
       this.openWizard();
       return true;
@@ -940,6 +998,9 @@ export class DesktopApp {
   /** Snapshot with the token caption filled from the stored expiry. */
   private async buildStatusSnapshot(): Promise<StatusSnapshot> {
     const snap = this.coordinator.snapshot();
+    // The saved data could not be loaded: there is no stored expiry to read,
+    // and "Not connected yet" would be a guess.
+    if (this.coordinator.startFailed) return snap;
     const creds = await this.store.getCredentials();
     snap.tokenCaption = this.coordinator.tokenCaptionFor(creds?.steamTokenExpiresAt);
     return snap;
@@ -947,7 +1008,10 @@ export class DesktopApp {
 
   private async buildDiagnostics(): Promise<string> {
     const snap = await this.buildStatusSnapshot();
-    const creds = await this.store.getCredentials();
+    // Counted only from a store that was loaded: one that could not be read
+    // holds an empty document, and its zeros would read as "nothing saved".
+    const loaded = !this.coordinator.startFailed;
+    const creds = loaded ? await this.store.getCredentials() : undefined;
     const servers = this.core.listServers();
     const entityCount = servers.reduce((n, s) => n + this.core.listEntities(s.id).length, 0);
     const persistentIds = await this.store.getPersistentIds();
@@ -961,13 +1025,17 @@ export class DesktopApp {
         arch: process.arch,
       },
       status: snap,
-      counts: {
-        servers: servers.length,
-        entities: entityCount,
-        persistentIds: persistentIds.length,
-        hasCredentials: Boolean(creds?.fcm),
-        hasDiscordToken: Boolean(creds?.discordBotToken),
-      },
+      ...(loaded
+        ? {
+            counts: {
+              servers: servers.length,
+              entities: entityCount,
+              persistentIds: persistentIds.length,
+              hasCredentials: Boolean(creds?.fcm),
+              hasDiscordToken: Boolean(creds?.discordBotToken),
+            },
+          }
+        : {}),
       steamTokenExpiresAt: creds?.steamTokenExpiresAt,
       dataDirOverridden: this.dataDirOverridden,
       push: this.pushMemory.diagnostics(this.core.getPushHealth()),
@@ -1042,11 +1110,23 @@ export async function runApp(): Promise<void> {
   const desktop = new DesktopApp(overridden ? dataDir.dir : resolveDataDir(), {
     dataDirOverridden: overridden,
   });
-  await desktop.init();
-  // Before the start, not after it: the start waits on the network, and a
-  // sleep during it leaves sockets the wake has to restart (see watchSleep).
-  desktop.watchSleep();
-  await desktop.start(isHiddenLaunch(process.argv));
+  try {
+    await desktop.init();
+    // Before the start, not after it: the start waits on the network, and a
+    // sleep during it leaves sockets the wake has to restart (see watchSleep).
+    desktop.watchSleep();
+    await desktop.start(isHiddenLaunch(process.argv));
+  } catch (err) {
+    // Saved data that cannot be loaded does not come here: the coordinator
+    // survives it and shows a red tray (`start-failure.ts`). Anything else must
+    // not leave a process that holds the single-instance lock with no tray
+    // icon: nobody could see it, and launching Conduit again would do nothing.
+    // So say what happened, take down whatever did start, and quit.
+    dialog.showErrorBox(START_ERROR_TITLE, desktop.describeStartError(err));
+    await desktop.shutdown().catch(() => {});
+    app.quit();
+    return;
+  }
 
   // Bring the wizard / status window forward when a second copy is launched.
   app.on("second-instance", (_event, argv) => {
