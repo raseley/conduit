@@ -550,6 +550,209 @@ describe("PersistentStateStore", { timeout: REAL_FS_TIMEOUT_MS }, () => {
   });
 });
 
+/**
+ * A rename seam that, once told to, lets `skip` renames through and then fails
+ * (ENOSPC, which is not retried) the next `n`; otherwise it renames.
+ */
+function faultyRename(): {
+  rename: (from: string, to: string) => Promise<void>;
+  failNext: (n?: number, skip?: number) => void;
+} {
+  let skips = 0;
+  let failures = 0;
+  return {
+    rename: async (from, to) => {
+      if (skips > 0) {
+        skips -= 1;
+      } else if (failures > 0) {
+        failures -= 1;
+        throw Object.assign(new Error("ENOSPC: rename"), { code: "ENOSPC" });
+      }
+      await fs.rename(from, to);
+    },
+    failNext: (n = 1, skip = 0) => {
+      failures = n;
+      skips = skip;
+    },
+  };
+}
+
+/** Everything a store reads back, to compare before and after a refused write. */
+async function readBack(store: PersistentStateStore): Promise<Record<string, unknown>> {
+  return {
+    config: store.getConfig(),
+    servers: store.listServers(),
+    entities: store.listEntities("srv-a"),
+    persistentIds: await store.getPersistentIds(),
+    credentials: await store.getCredentials(),
+  };
+}
+
+/** Another sign-in than {@link makeCreds}, so saving it changes `credentials.bin`. */
+function otherCreds(): StoredCredentials {
+  return { ...makeCreds(), discordBotToken: "OTHER_DISCORD_BOT_TOKEN" };
+}
+
+// A write changes memory before its save; a save that fails must take the change
+// back, or every reader sees a value the files lack and the next save writes it.
+describe("PersistentStateStore: a write whose save fails", { timeout: REAL_FS_TIMEOUT_MS }, () => {
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await tmpDir();
+  });
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  /** A loaded store over `dir` holding a config, a sign-in, a server, a device and a push id. */
+  async function seededStore(rename: (from: string, to: string) => Promise<void>) {
+    const store = new PersistentStateStore({
+      dataDir: dir,
+      secretBox: new FakeSecretBox(),
+      rename,
+    });
+    await store.load();
+    await store.setConfig({ ...store.getConfig(), controlChannelId: "chan-1" });
+    await store.setCredentials(makeCreds());
+    await store.upsertServer(makeServer("srv-a"));
+    await store.upsertEntity(makeEntity("srv-a", 100));
+    await store.addPersistentIds(["push-1"]);
+    return store;
+  }
+
+  /** A fresh store's view of what `dir` holds. */
+  async function reloaded(): Promise<PersistentStateStore> {
+    const store = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+    await store.load();
+    return store;
+  }
+
+  // Each one changes a file, so each one reaches a rename.
+  it.each<[string, (store: PersistentStateStore) => Promise<void>]>([
+    ["setConfig", (s) => s.setConfig({ ...s.getConfig(), controlChannelId: "chan-9" })],
+    ["upsertServer", (s) => s.upsertServer(makeServer("srv-new"))],
+    ["removeServer", (s) => s.removeServer("srv-a")],
+    ["setCredentials", (s) => s.setCredentials(otherCreds())],
+    ["upsertEntity", (s) => s.upsertEntity(makeEntity("srv-a", 7))],
+    ["removeEntity", (s) => s.removeEntity("srv-a", 100)],
+    ["addPersistentIds", (s) => s.addPersistentIds(["push-2"])],
+    ["clearPersistentIds", (s) => s.clearPersistentIds()],
+  ])(
+    "%s rejects, reads as before, and no later save writes the refused change",
+    async (_name, write) => {
+      const { rename, failNext } = faultyRename();
+      const store = await seededStore(rename);
+      const before = await readBack(store);
+
+      failNext();
+      await expect(write(store)).rejects.toThrow("ENOSPC");
+
+      expect(await readBack(store)).toEqual(before);
+      // An unrelated write that saves carries nothing of the refused one.
+      await store.upsertEntity(makeEntity("srv-z", 999));
+      expect(await readBack(store)).toEqual(before);
+      const fresh = await reloaded();
+      expect(await readBack(fresh)).toEqual(before);
+      expect(fresh.getEntity("srv-z", 999)).toBeDefined();
+    },
+  );
+
+  it("a failed setCredentials leaves the previous sign-in, in memory and on disk", async () => {
+    const { rename, failNext } = faultyRename();
+    const store = await seededStore(rename);
+
+    failNext();
+    await expect(store.setCredentials(otherCreds())).rejects.toThrow("ENOSPC");
+
+    expect(await store.getCredentials()).toEqual(makeCreds());
+    expect((await readSecrets(dir)).credentials).toEqual(makeCreds());
+  });
+
+  // Removing a server leaves its token in the first credentials.bin write (the
+  // union), so the renames are state.json, then credentials.bin without it.
+  it("a save that fails after it wrote state.json leaves memory as the files read back", async () => {
+    const { rename, failNext } = faultyRename();
+    const store = await seededStore(rename);
+
+    failNext(1, 1);
+    await expect(store.removeServer("srv-a")).rejects.toThrow("ENOSPC");
+
+    // state.json no longer names the server: memory does not bring it back.
+    expect(store.listServers()).toEqual([]);
+    expect(store.listEntities("srv-a")).toEqual([]);
+    const fresh = await reloaded();
+    expect(fresh.listServers()).toEqual([]);
+    expect(fresh.listEntities("srv-a")).toEqual([]);
+  });
+
+  it("a save that fails after it wrote state.json keeps the plain change and the removed secret, as the files do", async () => {
+    const { rename, failNext } = faultyRename();
+    const store = await seededStore(rename);
+    await store.setConfig({ ...store.getConfig(), pushover: PUSHOVER });
+
+    failNext(1, 1);
+    const { pushover: _pushover, ...config } = store.getConfig();
+    await expect(store.setConfig({ ...config, controlChannelId: "chan-9" })).rejects.toThrow(
+      "ENOSPC",
+    );
+
+    const fresh = await reloaded();
+    for (const s of [store, fresh]) {
+      expect(s.getConfig().controlChannelId).toBe("chan-9");
+      expect(s.getConfig().pushover).toEqual(PUSHOVER);
+    }
+  });
+
+  it("keeps a write that saved after an earlier one, made while that one's save was pending, failed", async () => {
+    const { rename, failNext } = faultyRename();
+    const store = await seededStore(rename);
+
+    failNext();
+    const first = store.setConfig({ ...store.getConfig(), controlChannelId: "chan-9" });
+    const second = store.addPersistentIds(["push-2"]);
+    await expect(first).rejects.toThrow("ENOSPC");
+    await second;
+
+    // Only the second write's change is promised: the first's save failed with
+    // another write already made on top of it, which may carry it (accepted).
+    expect(await store.getPersistentIds()).toEqual(["push-1", "push-2"]);
+    expect(await (await reloaded()).getPersistentIds()).toEqual(["push-1", "push-2"]);
+  });
+
+  it("puts memory back to the last save when overlapping writes all fail", async () => {
+    const { rename, failNext } = faultyRename();
+    const store = await seededStore(rename);
+    const before = await readBack(store);
+
+    failNext(Infinity);
+    const first = store.setConfig({ ...store.getConfig(), controlChannelId: "chan-9" });
+    const second = store.addPersistentIds(["push-2"]);
+    await expect(first).rejects.toThrow("ENOSPC");
+    await expect(second).rejects.toThrow("ENOSPC");
+
+    expect(await readBack(store)).toEqual(before);
+  });
+
+  it("a clear() made while a save fails leaves memory empty, not the old document", async () => {
+    const { rename, failNext } = faultyRename();
+    const store = await seededStore(rename);
+
+    failNext(Infinity);
+    const write = store.setConfig({ ...store.getConfig(), controlChannelId: "chan-9" });
+    const clearing = store.clear();
+    await expect(write).rejects.toThrow("ENOSPC");
+    await clearing;
+
+    expect(store.getConfig().controlChannelId).toBeUndefined();
+    expect(store.listServers()).toEqual([]);
+    expect(store.listEntities("srv-a")).toEqual([]);
+    expect(await store.getPersistentIds()).toEqual([]);
+    expect(await store.getCredentials()).toBeUndefined();
+    expect(await filesIn(dir)).toEqual({});
+  });
+});
+
 // A file that is there but cannot be read may hold paired servers and sign-ins
 // that are only out of reach for now. Taken for an empty one, the next save
 // would overwrite it; so the load fails, and both files stay as they are.

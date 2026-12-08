@@ -4917,7 +4917,9 @@ export class DiscordAdapter {
   private async postDuePushNotices(): Promise<void> {
     // Each recorded notice can make the next one due (a "back" after an
     // "offline" posted late); stop when nothing is due, a post fails, or the
-    // same notice is still due (its record did not save; a later hook retries).
+    // same notice is still due (a guard: recording a notice closes it in
+    // bot-core's memory even when its save fails, so this should not happen,
+    // and a loop here would post one line again and again).
     let previous: string | undefined;
     for (let round = 0; round < 4; round += 1) {
       if (!this.client || !this.gatewayReady) return;

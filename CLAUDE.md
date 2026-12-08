@@ -489,7 +489,10 @@ binary:
   `credentials.bin` that cannot be opened or decrypted, or a `state.json` that cannot be
   opened or is not valid JSON, fails `load()` with `CredentialsUnreadableError` or
   `StateFileUnreadableError`, both files stay as they are, and every write is refused
-  until `clear()`, since a save from the empty document would overwrite them),
+  until `clear()`, since a save from the empty document would overwrite them; every write
+  shows in memory at once, and one whose save fails is rolled back in memory, as far as the
+  files went, unless another write landed while it was pending, which then saves it: the
+  `StateStore` contract),
   **`secret-box.ts`** (the `SecretBox` encryption seam +
   `FakeSecretBox`), **`panel-store-bridge.ts`** (`BotCorePanelStore`: persists Discord panel
   message ids through bot-core), **`diagnostics.ts`** (the secret-free "Copy diagnostics"

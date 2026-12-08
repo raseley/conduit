@@ -823,10 +823,21 @@ export class BotCore extends EventEmitter {
   // #conduit-log push notices (see getDuePushNotice).
 
   /**
-   * A recovery's "re-registered" line, due until the adapter records it posted
-   * (also persisted, as `pushRecovery.recoveredPending`, for a restart before then).
+   * The notice fields of `pushRecovery` (the open notice, and a recovery's
+   * "re-registered" line still to post) as this session decided them. What
+   * this session posted lives in memory; the disk copy is for the next start.
+   * Undefined until the session first sets it, and then the stored fields are
+   * read ({@link noticeState}); only {@link reset} clears it. Every
+   * push-recovery save writes it over the stored record, so a save that failed
+   * is made good by the next one, and a notice posted is posted for this
+   * session whether or not the disk took its record (else it would be posted,
+   * and ping, again on every status tick while writes fail).
+   *
+   * A notice whose record never reached the disk is remembered only until
+   * Conduit restarts: the next start may post it once more, or leave its
+   * closing line out, and a "re-registered" line lost this way is not posted.
    */
-  private pendingRecovered: { rejectedSince: number } | undefined;
+  private notices: Pick<PushRecoveryRecord, "noticePosted" | "recoveredPending"> | undefined;
   /** When the last `offline` notice was posted, for the 15-minute limit. */
   private lastOfflineNoticeAt: number | undefined;
   /**
@@ -988,7 +999,7 @@ export class BotCore extends EventEmitter {
     this.lastRenewalNotice = undefined;
     // The recovery's memory belongs to the wiped state too.
     this.recoveryCandidate = undefined;
-    this.pendingRecovered = undefined;
+    this.notices = undefined;
     this.pushRejectedSince = undefined;
     this.lastOfflineNoticeAt = undefined;
     this.lastAlarmPingAt = undefined;
@@ -1760,14 +1771,14 @@ export class BotCore extends EventEmitter {
     // The "re-registered" line is due from the write on, and saved with the
     // recovery: a stop or a restart before it is posted must still post it, or
     // the new device's first login would read as Google taking the old one
-    // back, and nobody would be told to pair again. Not after a reset, which
-    // wiped the state this belongs to.
+    // back, and nobody would be told to pair again. If that save fails, the
+    // next push-recovery save carries it; a restart before any succeeds loses
+    // the line. Not after a reset, which wiped the state this belongs to.
     if (resetEpoch === this.resetEpoch) {
-      this.pendingRecovered = { rejectedSince };
+      this.notices = { ...this.noticeState(), recoveredPending: { rejectedSince } };
       try {
         await this.persistPushRecovery((r) => {
           delete r.rejectedSince;
-          r.recoveredPending = { rejectedSince };
         });
       } catch (err) {
         this.log.warn({ err }, "push recovery: saving the re-registration failed");
@@ -1983,16 +1994,30 @@ export class BotCore extends EventEmitter {
     throw new PushRecoveryError(failure, message, { cause });
   }
 
-  /** Read, change and save `AppConfig.pushRecovery` (absent when it holds nothing). */
+  /**
+   * Read, change and save `AppConfig.pushRecovery` (absent when it holds
+   * nothing), with this session's notice fields ({@link notices}) written over
+   * the stored ones.
+   */
   private async persistPushRecovery(change: (record: PushRecoveryRecord) => void): Promise<void> {
     const config = this.store.getConfig();
-    const record: PushRecoveryRecord = { ...config.pushRecovery };
+    const record: PushRecoveryRecord = { ...config.pushRecovery, ...this.notices };
     change(record);
     for (const key of Object.keys(record) as (keyof PushRecoveryRecord)[]) {
       if (record[key] === undefined) delete record[key];
     }
     config.pushRecovery = Object.keys(record).length > 0 ? record : undefined;
     await this.store.setConfig(config);
+  }
+
+  /**
+   * The notice fields as this session reads them: {@link notices} once the
+   * session has set them, else the stored ones (from the last start).
+   */
+  private noticeState(): Pick<PushRecoveryRecord, "noticePosted" | "recoveredPending"> {
+    if (this.notices !== undefined) return this.notices;
+    const stored = this.store.getConfig().pushRecovery;
+    return { noticePosted: stored?.noticePosted, recoveredPending: stored?.recoveredPending };
   }
 
   // ── #conduit-log push notices ──────────────────────────────────────────────
@@ -2007,11 +2032,11 @@ export class BotCore extends EventEmitter {
    * {@link recordPushNoticePosted}, and a notice not recorded stays due.
    */
   getDuePushNotice(): PushNotice | undefined {
-    const record = this.store.getConfig().pushRecovery;
+    const notices = this.noticeState();
     return duePushNotice({
       health: this.pushHealth,
-      posted: record?.noticePosted,
-      recovered: this.pendingRecovered ?? record?.recoveredPending,
+      posted: notices.noticePosted,
+      recovered: notices.recoveredPending,
       listeningAt: this.pushListeningAt,
       offlineAllowedAt:
         this.lastOfflineNoticeAt === undefined
@@ -2030,58 +2055,60 @@ export class BotCore extends EventEmitter {
   /**
    * The adapter posted `notice` (to `posted.channelId`): remember it, so it is
    * not posted again and its closing line goes to the same channel, also after
-   * a restart. Call only after a successful post. Never throws: a failure to
-   * save is logged, and the notice stays due (posted again rather than lost).
+   * a restart. Call only after a successful post. Never throws: this session
+   * counts the notice posted before anything is saved, so a failure to save is
+   * only logged (no line, and no admin ping, again on every status tick while
+   * the disk refuses writes); the next push-recovery save writes the record,
+   * and a restart before one succeeds may post the line again or miss its
+   * closing line.
    */
   async recordPushNoticePosted(notice: PushNotice, posted: { channelId: string }): Promise<void> {
-    try {
-      await this.persistPushRecovery((r) => {
-        switch (notice.kind) {
-          case "offline":
-          case "rejected":
-            r.noticePosted = {
-              kind: notice.kind,
-              since: notice.since,
-              cause: notice.cause,
-              channelId: posted.channelId,
-            };
-            return;
-          case "back":
-            if (r.noticePosted?.kind === "offline") delete r.noticePosted;
-            return;
-          case "recovered":
-            delete r.noticePosted;
-            delete r.recoveredPending;
-            return;
-        }
-      });
-      // Only once saved: a notice whose record was lost stays due, since a
-      // repeated line is better than a closing line that never comes.
-      if (notice.kind === "offline") this.lastOfflineNoticeAt = this.now();
-      if (notice.kind === "offline" && notice.ping === true) this.lastAlarmPingAt = this.now();
-      if (notice.kind === "recovered") this.pendingRecovered = undefined;
-      // The alarm servers it named are now told no alarm alert can reach
-      // Discord; a "back" line tells them it can again.
-      if (notice.kind === "offline") this.flagAlarmServers(notice.alarmServers, notice.since);
-      if (notice.kind === "back") this.alarmFlags.clear();
-      // A pinging line naming a server told the admins it is offline: its
-      // owed ⚠️ line would say it again. A silent one leaves it owed.
-      if (notice.kind === "offline" && notice.ping === true) {
-        for (const { serverId } of notice.alarmServers ?? []) {
-          this.settleAlarmLine(serverId, "named by a push notice");
-        }
-      }
-      this.log.info(
-        {
+    const notices = { ...this.noticeState() };
+    switch (notice.kind) {
+      case "offline":
+      case "rejected":
+        notices.noticePosted = {
           kind: notice.kind,
-          alarmServers: alarmServerIds(notice),
-          ...(notice.kind === "offline" && notice.ping !== undefined ? { ping: notice.ping } : {}),
-        },
-        "push notice posted",
-      );
+          since: notice.since,
+          cause: notice.cause,
+          channelId: posted.channelId,
+        };
+        break;
+      case "back":
+        if (notices.noticePosted?.kind === "offline") notices.noticePosted = undefined;
+        break;
+      case "recovered":
+        notices.noticePosted = undefined;
+        notices.recoveredPending = undefined;
+        break;
+    }
+    this.notices = notices;
+    if (notice.kind === "offline") this.lastOfflineNoticeAt = this.now();
+    if (notice.kind === "offline" && notice.ping === true) this.lastAlarmPingAt = this.now();
+    // The alarm servers it named are now told no alarm alert can reach
+    // Discord; a "back" line tells them it can again.
+    if (notice.kind === "offline") this.flagAlarmServers(notice.alarmServers, notice.since);
+    if (notice.kind === "back") this.alarmFlags.clear();
+    // A pinging line naming a server told the admins it is offline: its
+    // owed ⚠️ line would say it again. A silent one leaves it owed.
+    if (notice.kind === "offline" && notice.ping === true) {
+      for (const { serverId } of notice.alarmServers ?? []) {
+        this.settleAlarmLine(serverId, "named by a push notice");
+      }
+    }
+    try {
+      await this.persistPushRecovery(() => {});
     } catch (err) {
       this.log.warn({ err, kind: notice.kind }, "saving a posted push notice failed");
     }
+    this.log.info(
+      {
+        kind: notice.kind,
+        alarmServers: alarmServerIds(notice),
+        ...(notice.kind === "offline" && notice.ping !== undefined ? { ping: notice.ping } : {}),
+      },
+      "push notice posted",
+    );
     this.updateDueNotice();
   }
 
@@ -2121,7 +2148,7 @@ export class BotCore extends EventEmitter {
     }
     const level = this.pushHealth.level;
     if (due !== undefined || (level !== "unreachable" && level !== "googleErrors")) return;
-    if (this.store.getConfig().pushRecovery?.noticePosted !== undefined) return;
+    if (this.noticeState().noticePosted !== undefined) return;
     if (this.lastOfflineNoticeAt === undefined) return;
     const waitMs = this.lastOfflineNoticeAt + PUSH_NOTICE_MIN_INTERVAL_MS - this.now();
     if (waitMs <= 0) return;
@@ -3225,6 +3252,12 @@ export class BotCore extends EventEmitter {
    * changed), and no event names it afterwards. A {@link connectServer} in
    * flight for it is abandoned with a `StateError` and leaves no client
    * behind. A no-op for an unknown id; overlapping calls share one run.
+   *
+   * If the store refuses the removal (its save failed), the error is rethrown
+   * and nothing is announced: the server stays held, as the files still hold
+   * it, but its client and status are already gone, so it reads offline (its
+   * alarm pushes shown, as for any server not watched) until Conduit restarts
+   * or the operator removes it again. Only the store goes back.
    */
   removeServer(serverId: string): Promise<void> {
     const inFlight = this.removing.get(serverId);
@@ -3362,11 +3395,23 @@ export class BotCore extends EventEmitter {
    * Persist the start-on-login preference and announce it with
    * `startOnLoginChanged`. bot-core has no access to the OS (no Electron here):
    * registering the login item is the desktop host's job, driven by that event.
+   * A save that fails is rethrown. The store has then put the stored value back
+   * (the {@link StateStore} contract), and nothing is announced, unless another
+   * write overtook the failing save and kept the change: then the change is
+   * stored, and announced before the rethrow, so the OS login item follows the
+   * stored preference, which is what the host shows.
    */
   async setStartOnLogin(enabled: boolean): Promise<void> {
     const config = this.store.getConfig();
     config.startOnLogin = enabled;
-    await this.store.setConfig(config);
+    try {
+      await this.store.setConfig(config);
+    } catch (err) {
+      if (this.store.getConfig().startOnLogin === enabled) {
+        this.emitEvent("startOnLoginChanged", { enabled });
+      }
+      throw err;
+    }
     this.emitEvent("startOnLoginChanged", { enabled });
   }
 
@@ -3974,9 +4019,11 @@ export class BotCore extends EventEmitter {
    *
    * `baseline`, for a write retried after a failure: what changed is measured
    * against it rather than against the bundle stored now. A store may keep a
-   * bundle whose save failed in memory (`PersistentStateStore` does), and the
-   * retry would then find nothing changed: no listener on the new device, its
-   * handled push ids kept, its Steam token not adopted.
+   * bundle whose save failed in memory (one that another write overtook while
+   * the save was pending, or one its files already held when a later step of
+   * the save failed: see {@link StateStore}), and the retry would then find
+   * nothing changed: no listener on the new device, its handled push ids kept,
+   * its Steam token not adopted.
    */
   private writeCredentials(
     job: CredentialJob,
