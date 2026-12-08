@@ -45,6 +45,7 @@ import {
   isLatePush,
   strongestPushoverSeverity,
   type AlarmPushShown,
+  type AlarmServerOfflineNotice,
   type AlarmServerRef,
   type AlarmWatchNotice,
 } from "./alarms.js";
@@ -330,8 +331,10 @@ export interface BotCoreEventMap {
   /**
    * A `#conduit-log` line about an alarm server's alarms not being watched (see
    * {@link AlarmWatchNotice}): an alarm server went offline or came back, or
-   * the PC woke from sleep while an alarm server exists. Posted as it comes,
-   * never edited, dropped (not retried) when the post fails.
+   * the PC woke from sleep while an alarm server exists. Posted as it comes and
+   * never edited. A failed ✅ or 💤 line is dropped, not retried; the ⚠️
+   * `serverOffline` line stays owed (see {@link BotCore.getDueAlarmWatchNotices}),
+   * and its event is the adapter's cue to post every owed one.
    */
   alarmWatch: [AlarmWatchNotice];
   /** The operator's player died (fcm `death`). */
@@ -852,6 +855,15 @@ export class BotCore extends EventEmitter {
    * "back" line and when the server is back.
    */
   private readonly alarmFlags = new Map<string, { pushDownSince: number }>();
+  /**
+   * Alarm servers whose ⚠️ offline line is owed: set when an alarm server goes
+   * offline, and kept until a post is recorded, the server is back, removed, or
+   * named by a pinging push "offline" notice, or bot-core stops or resets. One
+   * line per outage: pairing a first alarm on a server already offline owes
+   * none. In memory only, and apart from {@link alarmFlags}, which a push
+   * "back" line clears.
+   */
+  private readonly alarmLinesOwed = new Set<string>();
 
   /**
    * Tail of the credential queue. bot-core is the only writer of the stored
@@ -938,6 +950,7 @@ export class BotCore extends EventEmitter {
     this.dropAllHeldAlarmPushes("Conduit is stopping");
     this.frameRecords.clear();
     this.alarmFlags.clear();
+    this.alarmLinesOwed.clear();
     // Every client is told to disconnect, and forgotten, before the first
     // close is waited for (a client stops for good the moment `disconnect()`
     // is called). Closed one after another, a client still waiting its turn
@@ -986,6 +999,7 @@ export class BotCore extends EventEmitter {
     this.deviceChecks.clear();
     this.frameRecords.clear();
     this.alarmFlags.clear();
+    this.alarmLinesOwed.clear();
     this.log.info({}, "bot-core: state reset");
   }
 
@@ -2050,6 +2064,13 @@ export class BotCore extends EventEmitter {
       // Discord; a "back" line tells them it can again.
       if (notice.kind === "offline") this.flagAlarmServers(notice.alarmServers, notice.since);
       if (notice.kind === "back") this.alarmFlags.clear();
+      // A pinging line naming a server told the admins it is offline: its
+      // owed ⚠️ line would say it again. A silent one leaves it owed.
+      if (notice.kind === "offline" && notice.ping === true) {
+        for (const { serverId } of notice.alarmServers ?? []) {
+          this.settleAlarmLine(serverId, "named by a push notice");
+        }
+      }
       this.log.info(
         {
           kind: notice.kind,
@@ -2261,19 +2282,77 @@ export class BotCore extends EventEmitter {
 
   /**
    * The adapter posted an `alarmWatch` notice: call only after a successful
-   * post. For a `serverOffline` line that said push is down too, the server's
-   * "already said no alarm alert can arrive" flag is set (while it is still
-   * offline), so a push "drops" line will not name it again and the push
+   * post. A `serverOffline` line is no longer owed (see
+   * {@link getDueAlarmWatchNotices}). One that said push is down too also sets
+   * the server's "already said no alarm alert can arrive" flag (while it is
+   * still offline), so a push "drops" line will not name it again and the push
    * "back" line will. Any other notice changes nothing.
    */
   recordAlarmWatchPosted(notice: AlarmWatchNotice): void {
-    if (notice.kind !== "serverOffline" || !notice.pushDown) return;
+    if (notice.kind !== "serverOffline") return;
+    this.settleAlarmLine(notice.serverId, "posted");
+    if (!notice.pushDown) return;
     if (this.connection.get(notice.serverId)?.status !== "offline") return;
     this.flagAlarmServers(
       [{ serverId: notice.serverId, serverName: notice.serverName }],
       notice.pushDownSince ?? notice.since,
     );
     this.updateDueNotice();
+  }
+
+  /**
+   * The ⚠️ offline lines owed now, one per alarm server whose line has not been
+   * posted this outage, in the order the servers went offline. Each is built
+   * from the state at this call: `since` is still when the outage began (the
+   * drop, or when Conduit began connecting the server), but `pushDown` (and
+   * `pushDownSince`) say how push is now, so a line that failed to post while
+   * push was down and goes out after it came back says alarm pushes will be
+   * posted. A line is owed only while its server is still offline: one whose
+   * server is back, removed or being removed is not due. The adapter posts
+   * each and records it with {@link recordAlarmWatchPosted}; one not recorded
+   * stays due, for the adapter's next try.
+   */
+  getDueAlarmWatchNotices(): AlarmServerOfflineNotice[] {
+    const due: AlarmServerOfflineNotice[] = [];
+    for (const serverId of this.alarmLinesOwed) {
+      const notice = this.alarmServerOfflineNotice(serverId);
+      if (notice) due.push(notice);
+    }
+    return due;
+  }
+
+  /**
+   * The ⚠️ line of an offline alarm server, worded from the push connection as
+   * it is now: down (not connected, mid-reconnect included) means no alarm
+   * alert for the server can reach Discord at all. Undefined unless the
+   * server is held, offline (a removal under way has already dropped its
+   * status) and has a paired alarm.
+   */
+  private alarmServerOfflineNotice(serverId: string): AlarmServerOfflineNotice | undefined {
+    const entry = this.connection.get(serverId);
+    if (entry?.status !== "offline") return undefined;
+    const since = entry.lastSeenAt ?? entry.connectingSince;
+    const server = this.store.getServer(serverId);
+    if (since === undefined || server === undefined || !this.isAlarmServer(serverId)) {
+      return undefined;
+    }
+    const pushDown = !this.pushConnected();
+    return {
+      kind: "serverOffline",
+      serverId,
+      serverName: server.name,
+      since,
+      ...firstConnectOf(entry),
+      pushDown,
+      ...(pushDown ? { pushDownSince: this.pushDropAt ?? this.now() } : {}),
+      ping: true,
+    };
+  }
+
+  /** A server's ⚠️ line is no longer owed, for `why` (logged). */
+  private settleAlarmLine(serverId: string, why: string): void {
+    if (!this.alarmLinesOwed.delete(serverId)) return;
+    this.log.info({ serverId, why }, "alarm server offline line no longer owed");
   }
 
   /**
@@ -2678,6 +2757,7 @@ export class BotCore extends EventEmitter {
       server !== undefined &&
       this.isAlarmServer(serverId);
     this.alarmFlags.delete(serverId);
+    this.settleAlarmLine(serverId, "server back");
     this.emitEvent("serverStatusChanged", {
       serverId,
       status: "connected",
@@ -2772,10 +2852,11 @@ export class BotCore extends EventEmitter {
       { serverId, graceMs: this.offlineGraceMs, ...firstConnect },
       "server offline: not back in time",
     );
-    const server = this.store.getServer(serverId);
-    const unwatchedSince = lastSeenAt ?? connectingSince;
-    const alarmOffline =
-      server !== undefined && unwatchedSince !== undefined && this.isAlarmServer(serverId);
+    // An alarm server's line is owed from now until it is posted (see
+    // getDueAlarmWatchNotices), and the event below is the cue to post it.
+    const alarmLine = this.alarmServerOfflineNotice(serverId);
+    const alarmOffline = alarmLine !== undefined;
+    if (alarmLine) this.alarmLinesOwed.add(serverId);
     this.emitEvent("serverStatusChanged", {
       serverId,
       status: "offline",
@@ -2785,22 +2866,7 @@ export class BotCore extends EventEmitter {
       ...pairing,
       ...(alarmOffline ? { alarmServer: true as const } : {}),
     });
-    if (alarmOffline) {
-      // Worded from the push connection as it is now: down (not connected,
-      // mid-reconnect included) means no alarm alert for this server can
-      // reach Discord at all.
-      const pushDown = !this.pushConnected();
-      this.emitAlarmWatch({
-        kind: "serverOffline",
-        serverId,
-        serverName: server.name,
-        since: unwatchedSince,
-        ...firstConnectOf({ connectingSince, connectingAfterPairing }),
-        pushDown,
-        ...(pushDown ? { pushDownSince: this.pushDropAt ?? this.now() } : {}),
-        ping: true,
-      });
-    }
+    if (alarmLine) this.emitAlarmWatch(alarmLine);
     // A push notice due now may have to name this server.
     this.updateDueNotice();
   }
@@ -3153,12 +3219,12 @@ export class BotCore extends EventEmitter {
    * Remove a paired server entirely, on the operator's word (Discord's
    * "Remove this server", in its panel's settings): its client is dropped
    * and disconnected; its auto-revert timers, connection status and grace
-   * timer, frame record, held alarm pushes, alarm flag and any device check are
-   * cleared; then it is removed from the store with its devices. Emits
-   * `serverRemoved` with what it held (taken before anything changed), and no
-   * event names it afterwards. A {@link connectServer} in flight for it is
-   * abandoned with a `StateError` and leaves no client behind. A no-op for an
-   * unknown id; overlapping calls share one run.
+   * timer, frame record, held alarm pushes, alarm flag, owed ⚠️ line and any
+   * device check are cleared; then it is removed from the store with its
+   * devices. Emits `serverRemoved` with what it held (taken before anything
+   * changed), and no event names it afterwards. A {@link connectServer} in
+   * flight for it is abandoned with a `StateError` and leaves no client
+   * behind. A no-op for an unknown id; overlapping calls share one run.
    */
   removeServer(serverId: string): Promise<void> {
     const inFlight = this.removing.get(serverId);
@@ -3191,6 +3257,7 @@ export class BotCore extends EventEmitter {
     }
     this.frameRecords.delete(serverId);
     this.alarmFlags.delete(serverId);
+    this.settleAlarmLine(serverId, "server removed");
     this.pairedThisSession.delete(serverId);
     this.deviceChecks.delete(serverId);
     this.clearAutoTimersForServer(serverId);

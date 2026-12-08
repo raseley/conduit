@@ -11,6 +11,11 @@ import {
   type StoredCredentials,
 } from "@conduit/bot-core";
 import { RustPlusClient } from "@conduit/rustplus-client";
+import {
+  describeDiscordHealth,
+  type DiscordHealth,
+  type DiscordHealthParts,
+} from "@conduit/discord";
 
 import {
   Coordinator,
@@ -127,6 +132,20 @@ function bootstrappedStore(steamExpiry: string): InMemoryStateStore {
 }
 
 /** A promise the test settles by hand. */
+/** The adapter's health from `parts`, on a connected gateway with nothing wrong by default. */
+function discordHealth(parts: Partial<DiscordHealthParts> = {}): DiscordHealth {
+  return describeDiscordHealth({
+    gateway: "ready",
+    refusedChannels: [],
+    lastSendFailed: false,
+    editsPaused: false,
+    ...parts,
+  });
+}
+
+/** The hook the coordinator hands each adapter it creates. */
+type HealthHook = (health: DiscordHealth) => void;
+
 function deferred(): { promise: Promise<void>; resolve: () => void; reject: (e: Error) => void } {
   let resolve!: () => void;
   let reject!: (e: Error) => void;
@@ -154,7 +173,14 @@ class FakeAdapter {
     private readonly core: FakeCore,
     /** Called as the start begins; what it returns settles the start. */
     private readonly onStart: () => Promise<void> | void = () => {},
+    /** The coordinator's `onHealthChanged` for this adapter. */
+    private readonly onHealthChanged: HealthHook = () => {},
   ) {}
+
+  /** Report a health, as the real adapter does each time it changes. */
+  reportHealth(parts: Partial<DiscordHealthParts> = {}): void {
+    this.onHealthChanged(discordHealth(parts));
+  }
 
   start = vi.fn(async (): Promise<void> => {
     this.core.on("entityChanged", this.onEntityChanged);
@@ -182,7 +208,7 @@ function makeCoordinator(
     core?: FakeCore;
     now?: number;
     /** Builds the adapter for each `createDiscordAdapter` call (default: one shared stub). */
-    createAdapter?: (token: string) => unknown;
+    createAdapter?: (token: string, onHealthChanged: HealthHook) => unknown;
     /** Overrides the recording start-on-login seam (e.g. one that throws). */
     applyStartOnLogin?: (enabled: boolean) => void;
     /**
@@ -203,7 +229,15 @@ function makeCoordinator(
     stop: vi.fn().mockResolvedValue(undefined),
     deleteAllPanels: vi.fn().mockResolvedValue(0),
   };
-  const createDiscordAdapter = vi.fn(opts.createAdapter ?? (() => adapter));
+  /** The hook handed to the adapter created last. */
+  let lastHealthHook: HealthHook = () => {};
+  const createDiscordAdapter = vi.fn((token: string, onHealthChanged: HealthHook) => {
+    lastHealthHook = onHealthChanged;
+    return (opts.createAdapter ?? (() => adapter))(token, onHealthChanged);
+  });
+  /** Report a health through the hook of the adapter created last, as that adapter would. */
+  const reportHealth = (parts: Partial<DiscordHealthParts> = {}): void =>
+    lastHealthHook(discordHealth(parts));
   /** Every value handed to the OS login-item seam, in order. */
   const loginItem: boolean[] = [];
   const clock = manualTimers();
@@ -222,7 +256,16 @@ function makeCoordinator(
     random: opts.random ?? (() => 0.5),
     ...(opts.logger ? { logger: opts.logger } : {}),
   });
-  return { coordinator, store, core, adapter, createDiscordAdapter, loginItem, clock };
+  return {
+    coordinator,
+    store,
+    core,
+    adapter,
+    createDiscordAdapter,
+    reportHealth,
+    loginItem,
+    clock,
+  };
 }
 
 // The Steam sign-in (companion auth token) must be renewed every 14 days:
@@ -380,8 +423,8 @@ describe("Coordinator bringOnline runs once", () => {
     const made = makeCoordinator({
       store,
       core,
-      createAdapter: () => {
-        const adapter = new FakeAdapter(core, opts.onStart?.[adapters.length]);
+      createAdapter: (_token, onHealthChanged) => {
+        const adapter = new FakeAdapter(core, opts.onStart?.[adapters.length], onHealthChanged);
         adapters.push(adapter);
         return adapter;
       },
@@ -714,7 +757,7 @@ describe("Coordinator bringOnline runs once", () => {
       await coordinator.bringOnline("tok-2");
 
       expect(createDiscordAdapter).toHaveBeenCalledTimes(2);
-      expect(createDiscordAdapter).toHaveBeenLastCalledWith("tok-2");
+      expect(createDiscordAdapter).toHaveBeenLastCalledWith("tok-2", expect.any(Function));
       expect(adapters.map((a) => a.running)).toEqual([false, true]);
       expect(core.listenerCount("entityChanged")).toBe(1);
       expect(core.armed).toBe(true);
@@ -1258,7 +1301,7 @@ describe("Coordinator", () => {
     // bot-core arms the push listener: the coordinator never drives fcm itself.
     expect(core.startPushListener).toHaveBeenCalledTimes(1);
     expect(core.connectServer).toHaveBeenCalledWith("srv-1");
-    expect(createDiscordAdapter).toHaveBeenCalledWith("tok");
+    expect(createDiscordAdapter).toHaveBeenCalledWith("tok", expect.any(Function));
     expect(adapter.start).toHaveBeenCalled();
 
     // The adapter must start (and subscribe) before servers connect, so it never
@@ -1392,7 +1435,7 @@ describe("Coordinator", () => {
         (r) => r.label === "Push notifications (pairings, death notices & alarm backup)",
       ),
     ).toBe(true);
-    expect(snap.rows.some((r) => r.label === "Discord gateway")).toBe(true);
+    expect(snap.rows.some((r) => r.label === "Discord")).toBe(true);
   });
 
   it("shows a reconnecting server amber and only an offline one red", async () => {
@@ -1480,71 +1523,149 @@ describe("Coordinator", () => {
     expect(snaps.length).toBeGreaterThan(before);
   });
 
-  it("degrades the Discord row when a post error is reported", async () => {
-    const core = new FakeCore();
-    const { coordinator } = makeCoordinator({ core });
-    await coordinator.start();
+  describe("the Discord row", () => {
+    /** A runtime brought online at start(), with one connected server and push listening. */
+    async function online() {
+      const store = bootstrappedStore("2099-01-01T00:00:00.000Z");
+      const core = new FakeCore();
+      core.servers = [{ id: "srv-1", name: "Server One" }];
+      core.statuses.set("srv-1", { status: "connected" });
+      core.pushHealth = { level: "listening" };
+      const made = makeCoordinator({ store, core });
+      await made.coordinator.start();
+      const row = () => made.coordinator.snapshot().rows.find((r) => r.id === "discord");
+      return { ...made, row };
+    }
 
-    coordinator.reportDiscordPostError({
-      channelId: "chan",
-      code: 50013,
-      message: "Missing Permissions",
-      permission: true,
+    it("reads connected again after a failed send is followed by a successful one", async () => {
+      const { coordinator, reportHealth, row } = await online();
+      reportHealth();
+      expect(row()).toMatchObject({ level: "online", label: "Discord", caption: "connected" });
+
+      // The adapter clears "last send failed" at the next successful write.
+      reportHealth({ lastSendFailed: true });
+      expect(row()).toMatchObject({
+        level: "idle",
+        caption: "connected, but the last message didn't send",
+      });
+      reportHealth({ lastSendFailed: false });
+      expect(row()).toMatchObject({ level: "online", caption: "connected" });
+      expect(coordinator.snapshot().overallCaption).toBe("all systems go");
+      await coordinator.stop();
     });
 
-    const row = coordinator.snapshot().rows.find((r) => r.id === "discord");
-    expect(row?.level).toBe("idle");
-    expect(row?.caption).toContain("permissions");
-  });
+    it("a channel refusing posts degrades it until the adapter reports it cleared", async () => {
+      const { coordinator, reportHealth, row } = await online();
+      const refused = [
+        { channelId: "log", role: "logging" as const, name: "conduit-log", code: 50013 },
+      ];
 
-  it("says Discord is limiting panel edits when it reports the 30046 edit cap", async () => {
-    const core = new FakeCore();
-    const { coordinator } = makeCoordinator({ core });
-    await coordinator.start();
+      reportHealth({ refusedChannels: refused });
+      expect(row()).toMatchObject({
+        level: "idle",
+        caption: "can't post in #conduit-log · check the bot's permissions there",
+      });
+      expect(coordinator.snapshot().overallCaption).toBe("Discord: can't post in #conduit-log");
 
-    coordinator.reportDiscordPostError({
-      channelId: "chan",
-      code: 30046,
-      message: "Maximum number of edits to messages older than 1 hour reached.",
-      permission: false,
-      editCap: true,
+      // Another report that still names the channel keeps it amber: the
+      // coordinator has no rule of its own that a success elsewhere clears it.
+      reportHealth({ refusedChannels: refused, lastSendFailed: false });
+      expect(row()?.level).toBe("idle");
+
+      reportHealth({ refusedChannels: [] });
+      expect(row()).toMatchObject({ level: "online", caption: "connected" });
+      await coordinator.stop();
     });
 
-    const row = coordinator.snapshot().rows.find((r) => r.id === "discord");
-    expect(row?.level).toBe("idle");
-    expect(row?.caption).toContain("limiting panel edits");
-  });
+    it("a reconnecting gateway is amber, and red once the adapter says it is unreachable", async () => {
+      const { coordinator, reportHealth, row } = await online();
 
-  it("notes that panels were rebuilt after the edit cap, without degrading the row", async () => {
-    const store = bootstrappedStore("2099-01-01T00:00:00.000Z");
-    const { coordinator } = makeCoordinator({ store });
-    await coordinator.start();
-    expect(coordinator.snapshot().rows.find((r) => r.id === "discord")?.level).toBe("online");
+      reportHealth({ gateway: "reconnecting", gatewaySince: 1 });
+      expect(row()).toMatchObject({ level: "idle", caption: "reconnecting…" });
+      expect(coordinator.snapshot().overall).toBe("idle");
 
-    coordinator.reportDiscordPostError({
-      channelId: "chan",
-      code: 30046,
-      message: "Maximum number of edits to messages older than 1 hour reached",
-      permission: false,
-      editCap: true,
-      panelsRebuilt: true,
+      reportHealth({ gateway: "unreachable", gatewaySince: 1 });
+      expect(row()).toMatchObject({ level: "down", caption: "can't reach Discord · retrying" });
+      expect(coordinator.snapshot().overall).toBe("down");
+      expect(coordinator.snapshot().overallCaption).toBe("Discord: can't reach Discord");
+
+      reportHealth({ gateway: "ready" });
+      expect(row()).toMatchObject({ level: "online", caption: "connected" });
+      await coordinator.stop();
     });
 
-    const row = coordinator.snapshot().rows.find((r) => r.id === "discord");
-    expect(row?.level).toBe("online");
-    expect(row?.caption).toContain("Discord limited panel edits; panels were rebuilt");
+    it("what the adapter reports during its own start survives the start", async () => {
+      const store = bootstrappedStore("2099-01-01T00:00:00.000Z");
+      const core = new FakeCore();
+      const began = deferred();
+      const ready = deferred();
+      let adapter!: FakeAdapter;
+      const { coordinator } = makeCoordinator({
+        store,
+        core,
+        createAdapter: (_token, onHealthChanged) => {
+          adapter = new FakeAdapter(
+            core,
+            () => {
+              adapter.reportHealth({ gateway: "connecting" });
+              began.resolve();
+              return ready.promise;
+            },
+            onHealthChanged,
+          );
+          return adapter;
+        },
+      });
+      const row = () => coordinator.snapshot().rows.find((r) => r.id === "discord");
 
-    // A real failure afterwards degrades the row as before.
-    coordinator.reportDiscordPostError({
-      channelId: "chan",
-      code: 50013,
-      message: "Missing Permissions",
-      permission: true,
+      const starting = coordinator.start();
+      await began.promise;
+      expect(row()).toMatchObject({ level: "idle", caption: "connecting…" });
+      // The first reconcile, inside the start, finds the log channel refusing posts.
+      adapter.reportHealth({ refusedChannels: [{ channelId: "log", role: "logging" }] });
+      ready.resolve();
+      await starting;
+
+      expect(row()).toMatchObject({
+        level: "idle",
+        caption: "can't post in the log channel · check the bot's permissions there",
+      });
+      await coordinator.stop();
     });
-    const after = coordinator.snapshot().rows.find((r) => r.id === "discord");
-    expect(after?.level).toBe("idle");
-    expect(after?.caption).toContain("permissions");
-    await coordinator.stop();
+
+    it.each(["stop", "resetAll"] as const)(
+      "a %s() clears it, and a late report from the old adapter is dropped",
+      async (teardown) => {
+        const { coordinator, reportHealth, row } = await online();
+        reportHealth({ lastSendFailed: true });
+        expect(row()?.level).toBe("idle");
+
+        await coordinator[teardown]();
+        expect(row()).toMatchObject({ level: "down", caption: "not running" });
+        reportHealth({ refusedChannels: [{ channelId: "c", role: "control" }] });
+        expect(row()).toMatchObject({ level: "down", caption: "not running" });
+      },
+    );
+
+    it("a new adapter starts from a clean row: the old one's report does not carry over", async () => {
+      const { coordinator, reportHealth, row, createDiscordAdapter } = await online();
+      reportHealth({ refusedChannels: [{ channelId: "c", role: "control" }] });
+      await coordinator.stop();
+
+      await coordinator.start();
+      expect(createDiscordAdapter).toHaveBeenCalledTimes(2);
+      expect(row()).toMatchObject({ level: "online", caption: "connected" });
+      await coordinator.stop();
+    });
+
+    it("reads not running before setup is complete", async () => {
+      const { coordinator } = makeCoordinator();
+      await coordinator.start();
+      expect(coordinator.snapshot().rows.find((r) => r.id === "discord")).toMatchObject({
+        level: "down",
+        caption: "not running",
+      });
+    });
   });
 
   it("resetAll deletes panels, tears down, wipes state, and goes idle", async () => {
@@ -1701,7 +1822,7 @@ describe("tray rows and captions", () => {
     const discord = {
       id: "discord",
       level: "online" as const,
-      label: "Discord gateway",
+      label: "Discord",
       caption: "connected",
     };
     expect(overallCaption([server, push, discord])).toBe("Push notifications: can't reach Google");
@@ -1729,10 +1850,12 @@ describe("Discord start retries", () => {
     const made = makeCoordinator({
       store,
       core,
-      createAdapter: () => {
+      createAdapter: (_token, onHealthChanged) => {
         const outcome = outcomes[adapters.length] ?? true;
-        const adapter = new FakeAdapter(core, () =>
-          outcome === true ? undefined : Promise.reject(outcome),
+        const adapter = new FakeAdapter(
+          core,
+          () => (outcome === true ? undefined : Promise.reject(outcome)),
+          onHealthChanged,
         );
         adapters.push(adapter);
         return adapter;
@@ -1778,6 +1901,39 @@ describe("Discord start retries", () => {
     ]);
     expect(h.clock.pendingMs()).toEqual([]);
     expect(h.adapters).toHaveLength(1);
+    await h.coordinator.stop();
+  });
+
+  it("the Discord row says a failed start is retrying, and a failed adapter's report is dropped", async () => {
+    const h = await failingStart([offline(), true]);
+    h.core.setPushHealth({ level: "listening" });
+    const discordRow = () => h.coordinator.snapshot().rows.find((r) => r.id === "discord");
+    expect(discordRow()).toMatchObject({
+      level: "down",
+      caption: "can't reach Discord · retrying",
+    });
+    expect(h.coordinator.snapshot().overallCaption).toBe("Discord: can't reach Discord");
+
+    // The adapter whose start failed is no longer the row.
+    h.adapters[0]!.reportHealth({ gateway: "ready" });
+    expect(discordRow()?.caption).toBe("can't reach Discord · retrying");
+
+    await h.retry();
+    h.adapters[1]!.reportHealth();
+    expect(discordRow()).toMatchObject({ level: "online", caption: "connected" });
+    await h.coordinator.stop();
+  });
+
+  it("the Discord row says the token was refused and what to do", async () => {
+    const h = await failingStart([
+      Object.assign(new Error("An invalid token was provided."), { code: "TokenInvalid" }),
+    ]);
+    h.core.setPushHealth({ level: "listening" });
+    expect(h.coordinator.snapshot().rows.find((r) => r.id === "discord")).toMatchObject({
+      level: "down",
+      caption: "Discord refused the bot token · set up the bot again",
+    });
+    expect(h.coordinator.snapshot().overallCaption).toBe("Discord: Discord refused the bot token");
     await h.coordinator.stop();
   });
 

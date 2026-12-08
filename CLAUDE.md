@@ -38,9 +38,9 @@ The rest are not ranked.
   or matched to one another: a raid alarm pulses once per explosion, so every firing is
   news. An alarm that stays on is an edge case; do not design for it.
 - **One source per status, shown the same way everywhere.** A status is worked out in one
-  place (server connection and push health in bot-core), and the tray, the panels and
-  `#conduit-log` only render it. A surface that keeps its own copy or its own rule will
-  sooner or later contradict the others.
+  place (server connection and push health in bot-core, Discord's in the discord adapter),
+  and the tray, the panels and `#conduit-log` only render it. A surface that keeps its own
+  copy or its own rule will sooner or later contradict the others.
 - **Nothing is removed on a guess.** A server or device that stops answering may be raided,
   wiped or only offline, and one that vanishes unexplained reads as a Conduit fault. So a
   pairing never removes anything, silence never expires anything, and removal is the
@@ -222,9 +222,14 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   and a wake while one exists, each emit one notice (its `serverStatusChanged` carries
   `alarmServer`, and the adapter writes no plain line for it; servers without alarms keep
   the plain lines). Every line is true when posted and never edited, worded from the push
-  connection's state at that moment; per offline alarm server one in-memory flag says a
-  line already told that no alarm alert can reach Discord (set by
-  `recordAlarmWatchPosted` or a recorded push "offline" notice, cleared by a "back"). A
+  connection's state when it is built. The ⚠️ offline line is **owed** (in memory, one per
+  outage: pairing a first alarm on a server already offline owes none) until a post is
+  recorded (`recordAlarmWatchPosted`), the server is back or removed, a pinging push
+  "offline" notice names it, or bot-core stops or resets; `getDueAlarmWatchNotices()` builds
+  each owed line from the state at the call (only while its server is still offline). Per
+  offline alarm server one in-memory flag says a line already told that no alarm alert can
+  reach Discord (set by `recordAlarmWatchPosted` or a recorded push "offline" notice,
+  cleared by a "back"). A
   push "offline" notice names the unflagged offline alarm servers (past the 15-minute
   limit; its `ping` is true only when no such pinging line went out in the last 15
   minutes, in memory, so a push connection flapping while a server stays offline pings
@@ -344,17 +349,46 @@ rustplus-proto  ← rustplus-client  ← bot-core  ← discord
   (`pushPanelLine`, read from bot-core's `getPushHealth()` at render time, kept at every fit
   level and counted in the limits), the Setup hub and the zero-servers status line show it
   (`pushStatusText`), and an alarm reads "state unknown" while its server is not connected.
-  bot-core's push notices are posted one at a time, only while the gateway is connected and
-  again on `ShardReady`/`ShardResume`; `sendText` reports whether a line went out, and a
-  notice is recorded with bot-core only once posted (a closing line goes where its opener
-  went; a rejected notice whose fix is the Steam sign-in already asked for folds into that
-  notice). Alarm lines (`audit-log.ts` builders): a shown alarm push at bot-core's level
-  (`alarmMentionPrefix`, no Pushover of its own), late ones silent; an alarm server's ⚠️
-  offline line pings the admin roles (logging channel, else the control channel, as the
-  Steam sign-in notice) and is reported with `recordAlarmWatchPosted` once posted, its ✅
-  back line is silent; both run on the push notices' one chain, so a push notice read
-  after them sees the flag. Push notices naming alarm servers: "offline" pings the admin
-  roles when its `ping` says so (else the same line, silent), "back" is silent. A failed alarm line is dropped, not retried. The 💤 line waits
+  The panels of a server that is not connected are redrawn at each gateway ready after a
+  drop, and on the 60 s status tick when one of their edits failed (the pipeline skips an
+  unchanged payload, so this is free when nothing was lost); connected servers get no extra
+  edits. Due notices are posted by one flush on one chain (`flushNotices`): the ⚠️ lines
+  bot-core still owes first (`getDueAlarmWatchNotices`, read inside the chain task, so two
+  triggers post a line once), then bot-core's push notices, one at a time, stopping at the
+  first failed post so a push notice never overtakes a ⚠️ line. It runs on the ⚠️
+  `alarmWatch`, `pushNoticeDue`, every `ShardReady`/`ShardResume` and the 60 s status tick
+  (no timer of its own); ⚠️ lines need only a client, push notices also a connected gateway.
+  `sendText` reports whether a line went out, and a notice is recorded with bot-core only
+  once posted (a closing line goes where its opener went; a rejected notice whose fix is
+  the Steam sign-in already asked for folds into that notice). Alarm lines (`audit-log.ts`
+  builders): a shown alarm push at bot-core's level (`alarmMentionPrefix`, no Pushover of
+  its own), late ones silent; an alarm server's ⚠️ offline line pings the admin roles
+  (logging channel, else the control channel, as the Steam sign-in notice) and is reported
+  with `recordAlarmWatchPosted` once posted; one that failed stays owed and goes out at the
+  next ready or tick while the server is still offline (what is due is asked again before
+  each post, so one whose server came back meanwhile is not posted), stamped with the time it is posted
+  ("offline since" keeps the outage's start), worded from push as it is then, and still
+  pinging. A known, accepted gap: after a network outage Discord often reconnects a few
+  seconds before the game server, so a late ⚠️ line can post (and ping) just before the ✅
+  back line. The ✅ back line is silent; ⚠️ and ✅ lines run on the push notices' one chain,
+  so a push notice read after them sees the flag. Push notices naming alarm servers: "offline" pings
+  the admin roles when its `ping` says so (else the same line, silent), "back" is silent.
+  Every other line (✅, 💤, plain 🔴/🟢, and every alarm firing line) is posted once: a
+  failed one is dropped, not retried. **Discord health** (`health.ts`,
+  `DiscordHealth`, `onHealthChanged`, a required option, so a host that does not wire it
+  does not build): the adapter is the one source of the tray's Discord row, reported only
+  when it changes: the gateway (`connecting` until its first ready, `reconnecting`, amber,
+  for `DISCORD_GATEWAY_GRACE_MS` (60 s) after a drop, then `unreachable`, red; `closed`,
+  red, when Discord closed it with a code discord.js does not reconnect after, its
+  `ShardDisconnect`: 4004 says to set the bot up again, 4014 to turn the intent on), the
+  configured control and logging channels refusing posts (50013, 50001, 10003, or resolved
+  but not a text channel; per channel, until a write to that channel succeeds; a channel no
+  longer configured does not count), a passing send failure (until any write succeeds or
+  the next gateway ready; a channel discord.js resolves to nothing, as it does while the
+  channel's server is not loaded yet, counts as one), and panel edits paused by a 30046 (from the edit pipeline, until the
+  pause ends; a rebuild is only logged). Successes and failures of every post, panel write,
+  channel fetch and the Steam notice fold feed it, told outside the send's `try`, and a
+  throwing hook is logged, so a posted line never reads as unposted. The 💤 line waits
   for the next `ShardReady`/`ShardResume` after the wake (or `ASLEEP_LINE_WAIT_MS` with
   the gateway still connected), and late alarm push lines arriving meanwhile post after it.
   Several servers: a pairing never removes one. A server is removed only from its Server
@@ -386,10 +420,16 @@ unit-test without an Electron binary:
   bot-core's `credentialsChanged` with a new Steam token), mirrors the start-on-login preference into the OS (at startup,
   on bot-core's `startOnLoginChanged`, and on reset — through the injected
   `applyStartOnLogin` seam), tracks per-source health for the tray snapshot (game servers
-  and push read from bot-core alone: `getServerStatus`, `getPushHealth`; the overall caption
-  and the tray tooltip name the worst row; a rejected push offers its fix as `pushAction`,
-  which `recoverPush()` runs), retries a Discord start that failed (5 s, doubling, capped at
-  5 min, ±30%; not for a refused token), surfaces
+  and push read from bot-core alone: `getServerStatus`, `getPushHealth`; the Discord row is
+  the running adapter's `DiscordHealth`, level and caption as given, through the
+  `onHealthChanged` the coordinator hands each adapter it creates (`createDiscordAdapter`'s
+  second argument; a report from an adapter it has let go of is dropped, and one made during
+  `start()` survives it), with only what the adapter cannot know added (a failed start's
+  "can't reach Discord · retrying", "Discord refused the bot token · set up the bot again",
+  "not running"; a stop or reset clears it); it keeps no copy of send errors; the overall
+  caption and the tray tooltip name the worst row; a rejected push offers its fix as
+  `pushAction`, which `recoverPush()` runs), retries a Discord start that failed (5 s,
+  doubling, capped at 5 min, ±30%; not for a refused token), surfaces
   bot-core's `authRenewalNeeded` as a "Steam sign-in" row plus `renewSteamSignIn()`, and
   follows the PC's sleep (`onSuspend` records when, on its injected clock; `onResume` has
   bot-core reconnect every server and the push listener). `onResume` acts at once and is

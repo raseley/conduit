@@ -181,15 +181,15 @@ export class DesktopApp {
       panelStore,
       // applicationId/guildId are NOT passed here: the adapter reads them from
       // AppConfig (collected in the bootstrap wizard, persisted via the store).
-      createDiscordAdapter: (token) =>
+      createDiscordAdapter: (token, onHealthChanged) =>
         new DiscordAdapter({
           core: this.core,
           token,
           logger,
           panelStore,
-          // Surface failed sends (e.g. missing channel permission) to the tray
-          // health row instead of letting them fail silently.
-          onPostError: (info) => this.coordinator.reportDiscordPostError(info),
+          // The adapter works out the Discord row (gateway, channels refusing
+          // posts, failed sends); the coordinator only renders it.
+          onHealthChanged,
           // A bot with no avatar gets the Conduit mark; the adapter reads
           // this only when the bot has none.
           botAvatar: async () => new Uint8Array(await fs.readFile(BOT_AVATAR_PATH)),

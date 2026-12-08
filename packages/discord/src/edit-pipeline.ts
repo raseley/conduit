@@ -77,6 +77,12 @@ export interface EditPipelineOptions<P> {
   replaceOnCap?(messageId: string): boolean;
   /** Told about each 30046 that pauses a message, and how long its edits now pause. */
   onCapped?(messageId: string, backoffMs: number): void;
+  /**
+   * Told whenever {@link EditPipeline.hasPaused} may have changed: a message's
+   * edits paused, a pause ended, or a paused message was forgotten. Must not
+   * throw (a throw is swallowed).
+   */
+  onPauseChanged?(): void;
 }
 
 /** Default debounce: long enough to fold a burst, short enough to feel live. */
@@ -118,6 +124,7 @@ export class EditPipeline<P> {
   private readonly capBackoffMaxMs: number;
   private readonly replaceOnCap: (messageId: string) => boolean;
   private readonly onCapped: (messageId: string, backoffMs: number) => void;
+  private readonly onPauseChanged: () => void;
 
   constructor(options: EditPipelineOptions<P>) {
     this.send = options.send;
@@ -128,6 +135,7 @@ export class EditPipeline<P> {
     this.capBackoffMaxMs = options.capBackoffMaxMs ?? EDIT_CAP_BACKOFF_MAX_MS;
     this.replaceOnCap = options.replaceOnCap ?? (() => false);
     this.onCapped = options.onCapped ?? (() => {});
+    this.onPauseChanged = options.onPauseChanged ?? (() => {});
   }
 
   /**
@@ -180,6 +188,7 @@ export class EditPipeline<P> {
     const waiters = slot.pending?.waiters ?? [];
     slot.pending = undefined;
     for (const resolve of waiters) resolve(answer);
+    if (slot.paused) this.pauseChanged();
   }
 
   /** Forget every message (the adapter stopped, or every panel is being rebuilt). */
@@ -190,6 +199,20 @@ export class EditPipeline<P> {
   /** Whether edits to a message are paused after a 30046 (for tests and diagnostics). */
   isPaused(messageId: string): boolean {
     return this.slots.get(messageId)?.paused ?? false;
+  }
+
+  /** Whether any message's edits are paused after a 30046. */
+  hasPaused(): boolean {
+    for (const slot of this.slots.values()) if (slot.paused) return true;
+    return false;
+  }
+
+  private pauseChanged(): void {
+    try {
+      this.onPauseChanged();
+    } catch {
+      // The host's hook must not break the pipeline.
+    }
   }
 
   private slotFor(messageId: string): Slot<P> {
@@ -278,9 +301,11 @@ export class EditPipeline<P> {
     slot.timer = this.timers.setTimer(() => {
       slot.timer = undefined;
       slot.paused = false;
+      this.pauseChanged();
       if (slot.pending) slot.pending.immediate = true;
       if (this.slots.get(messageId) === slot) this.schedule(messageId, slot);
     }, backoffMs);
     this.onCapped(messageId, backoffMs);
+    this.pauseChanged();
   }
 }

@@ -22,11 +22,19 @@ import {
   StateLockMachine,
   type DispatchableInteraction,
   type TimerProvider,
-  type PostErrorInfo,
+  type DiscordHealth,
   type SwitchRowState,
 } from "./index.js";
 
 import type { AppConfig, PairedEntity, PairedServer, RoleCapabilityMap } from "@conduit/bot-core";
+
+/** The health hook for a test that does not look at the health. */
+const noHealth = (): void => {};
+
+/** An adapter over `core` with no client or seams beyond the required ones. */
+function bareAdapter(core: unknown): DiscordAdapter {
+  return new DiscordAdapter({ core: core as never, token: "t", onHealthChanged: noHealth });
+}
 
 // ── customId build/parse round-trip ──────────────────────────────────────────
 
@@ -574,7 +582,7 @@ describe("DiscordAdapter dispatch", () => {
       servers: [],
       entities: [],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const interaction = makeInteraction(
       buildCustomId({ domain: "setup", action: "repost" }),
       ["USER"], // user role, but Rebuild panels is admin-only
@@ -594,7 +602,7 @@ describe("DiscordAdapter dispatch", () => {
       servers: [],
       entities: [],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const interaction = makeInteraction(
       buildCustomId({ domain: "setup", action: "channel" }),
       [], // no roles at all
@@ -626,7 +634,7 @@ describe("DiscordAdapter dispatch", () => {
       ],
       entities: [{ serverId, entityId, entityType: "switch", panelMessageId: "msg-1" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -658,7 +666,7 @@ describe("DiscordAdapter dispatch", () => {
       ],
       entities: [{ serverId, entityId, entityType: "switch", panelMessageId: "msg-1" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
 
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
@@ -679,7 +687,7 @@ describe("DiscordAdapter dispatch", () => {
       servers: [],
       entities: [],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const interaction = makeInteraction("not-ours", ["X"]);
     const outcome = await adapter.dispatch(interaction);
     expect(outcome.handled).toBe(false);
@@ -754,7 +762,7 @@ describe("DiscordAdapter interaction acknowledgement safety", () => {
     fake.toggleEntity.mockRejectedValueOnce(
       Object.assign(new Error("gone"), { name: "EntityNotFoundError" }),
     );
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const { i, calls } = makeButtonInteraction(
@@ -785,7 +793,7 @@ describe("DiscordAdapter remove device", () => {
         { serverId, entityId, entityType: "switch", label: "Red Light", panelMessageId: "msg-1" },
       ],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     return { serverId, entityId, fake, adapter, sH, eH };
@@ -825,7 +833,7 @@ describe("DiscordAdapter remove device", () => {
         { serverId, entityId, entityType: "alarm", label: "Base Alarm", panelMessageId: "msg-2" },
       ],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -845,7 +853,7 @@ describe("DiscordAdapter setup hub", () => {
       servers: [],
       entities: [],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const interaction = makeInteraction(
       buildCustomId({ domain: "setup", action: "channel" }),
       ["ADMIN"],
@@ -865,7 +873,7 @@ describe("DiscordAdapter setup hub", () => {
       entities: [],
     };
     const fake = makeFakeCore(state);
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const { client, sent } = adapterWithChannel(state);
     // @ts-expect-error inject the private client field
     adapter.client = client;
@@ -886,7 +894,7 @@ describe("DiscordAdapter setup hub", () => {
       servers: [],
       entities: [],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const interaction = makeInteraction(
       buildCustomId({ domain: "setup", action: "adminRoles" }),
       ["ADMIN"],
@@ -908,7 +916,7 @@ describe("DiscordAdapter setup hub", () => {
       servers: [],
       entities: [],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const { interaction, replied } = makeSlashCommand("setup", { admin: true });
 
     await adapter.onInteraction(interaction as never);
@@ -929,7 +937,7 @@ describe("DiscordAdapter setup hub", () => {
       servers: [],
       entities: [],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const { interaction, replied } = makeSlashCommand("setup", {
       admin: false,
       owner: true,
@@ -950,7 +958,7 @@ describe("DiscordAdapter setup hub", () => {
       servers: [],
       entities: [],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const { interaction, replied } = makeSlashCommand("setup", {
       admin: false,
       owner: false,
@@ -971,7 +979,7 @@ describe("DiscordAdapter setup hub", () => {
       servers: [],
       entities: [],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const { interaction, replied } = makeSlashCommand("setup", { admin: true });
 
     await adapter.onInteraction(interaction as never);
@@ -990,7 +998,7 @@ describe("DiscordAdapter panel reconstruction", () => {
     const channelSend = vi.fn().mockResolvedValue({ id: "new-msg" });
     const edits = new Map<string, unknown[]>();
     const fake = makeFakeCore(state);
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
 
     const channel = {
       send: channelSend,
@@ -1175,6 +1183,7 @@ describe("DiscordAdapter panel reconstruction", () => {
     const adapter = new DiscordAdapter({
       core: fake.core as never,
       token: "t",
+      onHealthChanged: noHealth,
       panelStore: {
         setServerPanelIds,
         clearLegacyPanelIds,
@@ -1293,7 +1302,7 @@ describe("DiscordAdapter.deleteAllPanels", () => {
   function adapterWithDeletableChannel(state: FakeCoreState, existingMessageIds: Set<string>) {
     const deleted: string[] = [];
     const fake = makeFakeCore(state);
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const channel = {
       send: vi.fn(),
       messages: {
@@ -1435,6 +1444,7 @@ describe("DiscordAdapter lifecycle", () => {
     const adapter = new DiscordAdapter({
       core: fake.core as never,
       token: "the-token",
+      onHealthChanged: noHealth,
       clientFactory: () => fakeClient as never,
     });
     // start() awaits the gateway ClientReady event before resolving. The once()
@@ -1465,6 +1475,7 @@ describe("DiscordAdapter lifecycle", () => {
     const adapter = new DiscordAdapter({
       core: fake.core as never,
       token: "the-token",
+      onHealthChanged: noHealth,
       clientFactory: () => fakeClient as never,
     });
     const onReadySpy = vi.spyOn(adapter, "onReady");
@@ -1511,6 +1522,7 @@ describe("DiscordAdapter lifecycle", () => {
     const adapter = new DiscordAdapter({
       core: fake.core as never,
       token: "the-token",
+      onHealthChanged: noHealth,
       clientFactory: () => fakeClient as never,
       timers,
       readyTimeoutMs: 1234,
@@ -1588,6 +1600,7 @@ describe("DiscordAdapter lifecycle", () => {
     const adapter = new DiscordAdapter({
       core: fake.core as never,
       token: "the-token",
+      onHealthChanged: noHealth,
       clientFactory: () => fakeClient as never,
       timers,
       statusRefreshIntervalMs: interval,
@@ -1694,6 +1707,7 @@ describe("DiscordAdapter lifecycle", () => {
     const adapter = new DiscordAdapter({
       core: fake.core as never,
       token: "the-token",
+      onHealthChanged: noHealth,
       clientFactory: () => fakeClient as never,
       timers,
       statusRefreshIntervalMs: interval,
@@ -1730,7 +1744,7 @@ describe("DiscordAdapter refresh button busy state", () => {
       connectedServerIds: [serverId],
     };
     const fake = makeFakeCore(state);
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const { client, edited } = adapterWithChannel(state, new Set(["status-msg"]));
     // @ts-expect-error inject the private client field for the test seam
     adapter.client = client;
@@ -1803,24 +1817,25 @@ function serverFixture(id: string, extra: Partial<PairedServer> = {}): PairedSer
   };
 }
 
-// ── post-error reporting ─────────────────────────────────────────────────────
+// ── health reporting ─────────────────────────────────────────────────────────
 
-describe("DiscordAdapter post-error reporting", () => {
-  it("reports a permission error (code 50013) when a send fails", async () => {
+describe("DiscordAdapter health reporting", () => {
+  it("reports the channel refusing posts when a send fails with 50013", async () => {
     const serverId = "srv-perm";
     const fake = makeFakeCore({
       config: baseConfig({ admin: ["ADMIN"], user: ["USER"] }),
       servers: [serverFixture(serverId)],
       entities: [],
     });
-    const errors: PostErrorInfo[] = [];
+    const healths: DiscordHealth[] = [];
     const adapter = new DiscordAdapter({
       core: fake.core as never,
       token: "t",
-      onPostError: (info) => errors.push(info),
+      onHealthChanged: (health) => healths.push(health),
     });
     const err = Object.assign(new Error("Missing Permissions"), { code: 50013 });
     const channel = {
+      name: "conduit",
       send: vi.fn(async () => {
         throw err;
       }),
@@ -1831,15 +1846,18 @@ describe("DiscordAdapter post-error reporting", () => {
     };
     // @ts-expect-error inject the private client field
     adapter.client = client;
+    // @ts-expect-error report as a started adapter does
+    adapter.healthLive = true;
 
     await (adapter as unknown as { onServerPaired(s: PairedServer): Promise<void> }).onServerPaired(
       serverFixture(serverId),
     );
 
-    expect(errors.length).toBeGreaterThan(0);
-    expect(errors[0]!.code).toBe(50013);
-    expect(errors[0]!.permission).toBe(true);
-    expect(errors[0]!.channelId).toBe("chan-1");
+    expect(healths.at(-1)).toMatchObject({
+      level: "degraded",
+      caption: "can't post in #conduit · check the bot's permissions there",
+      refusedChannels: [{ channelId: "chan-1", role: "control", name: "conduit", code: 50013 }],
+    });
   });
 });
 
@@ -1876,6 +1894,7 @@ describe("DiscordAdapter audit log", () => {
     const adapter = new DiscordAdapter({
       core: fake.core as never,
       token: "t",
+      onHealthChanged: noHealth,
       now: () => at,
     });
     const { client, sent } = adapterWithChannel(state, new Set(["sw-msg"]));
@@ -1902,6 +1921,7 @@ describe("DiscordAdapter audit log", () => {
     const adapter = new DiscordAdapter({
       core: fake.core as never,
       token: "t",
+      onHealthChanged: noHealth,
       now: () => at,
     });
     const { client, sent } = adapterWithChannel(state);
@@ -1937,6 +1957,7 @@ describe("DiscordAdapter audit log", () => {
     const adapter = new DiscordAdapter({
       core: fake.core as never,
       token: "t",
+      onHealthChanged: noHealth,
       now: () => at,
     });
     const { client, sent } = adapterWithChannel(state, new Set(["sw2"]));
@@ -1963,6 +1984,7 @@ describe("DiscordAdapter audit log", () => {
     const adapter = new DiscordAdapter({
       core: fake.core as never,
       token: "t",
+      onHealthChanged: noHealth,
       now: () => at,
     });
     const { client, sent } = adapterWithChannel(state);
@@ -2008,7 +2030,12 @@ describe("DiscordAdapter audit log", () => {
       ],
     };
     const fake = makeFakeCore(state);
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t", now: () => at });
+    const adapter = new DiscordAdapter({
+      core: fake.core as never,
+      token: "t",
+      now: () => at,
+      onHealthChanged: noHealth,
+    });
     const { client, sent } = adapterWithChannel(state);
     // @ts-expect-error inject the private client field
     adapter.client = client;
@@ -2040,7 +2067,12 @@ describe("DiscordAdapter audit log", () => {
       entities: [{ serverId, entityId, entityType: "alarm", label: "Quiet" }],
     };
     const fake = makeFakeCore(state);
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t", now: () => at });
+    const adapter = new DiscordAdapter({
+      core: fake.core as never,
+      token: "t",
+      now: () => at,
+      onHealthChanged: noHealth,
+    });
     const { client, sent } = adapterWithChannel(state);
     // @ts-expect-error inject the private client field
     adapter.client = client;
@@ -2066,7 +2098,7 @@ describe("DiscordAdapter audit log", () => {
       ...baseConfig({ admin: ["ADMIN"], user: ["USER"] }),
     };
     const fake = makeFakeCore({ config, servers: [], entities: [] });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const interaction = makeInteraction(
       buildCustomId({ domain: "setup", action: "logChannel" }),
       ["ADMIN"],
@@ -2089,7 +2121,7 @@ describe("DiscordAdapter modal presentation", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "switch" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -2112,7 +2144,7 @@ describe("DiscordAdapter modal presentation", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "switch", label: "Base Lights" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -2139,7 +2171,7 @@ describe("DiscordAdapter modal presentation", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "switch", label: "Base Lights" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -2159,7 +2191,7 @@ describe("DiscordAdapter modal presentation", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "alarm", label: "Front Door" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -2184,7 +2216,7 @@ describe("DiscordAdapter modal presentation", () => {
       servers: [],
       entities: [],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const interaction = makeInteraction(buildCustomId({ domain: "setup", action: "pushover" }), [
       "ADMIN",
     ]);
@@ -2208,7 +2240,7 @@ describe("DiscordAdapter modal presentation", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "alarm" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -2231,7 +2263,7 @@ describe("DiscordAdapter modal presentation", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "alarm", pushoverSeverity: "high" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -2251,7 +2283,7 @@ describe("DiscordAdapter modal presentation", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "alarm" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -2271,7 +2303,7 @@ describe("DiscordAdapter modal presentation", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "alarm", notificationLevel: "active" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -2291,7 +2323,7 @@ describe("DiscordAdapter modal presentation", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "switch" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -2313,7 +2345,7 @@ describe("DiscordAdapter modal presentation", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "switch", autoAction: "on" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -2333,7 +2365,7 @@ describe("DiscordAdapter modal presentation", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "switch", autoActionDelaySeconds: 90 }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -2355,7 +2387,7 @@ describe("DiscordAdapter modal presentation", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "switch" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const submit = makeModalSubmit(
@@ -2379,7 +2411,7 @@ describe("DiscordAdapter modal presentation", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "switch" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const submit = makeModalSubmit(
@@ -2406,7 +2438,7 @@ describe("DiscordAdapter modal presentation", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "alarm" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -2426,7 +2458,7 @@ describe("DiscordAdapter modal presentation", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "alarm" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -2447,7 +2479,7 @@ describe("DiscordAdapter modal presentation", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "switch", label: "Base Lights" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -2468,7 +2500,7 @@ describe("DiscordAdapter modal presentation", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "switch", label: "Base Lights" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -2509,7 +2541,7 @@ describe("the Alarms message", () => {
       connectedServerIds: opts.offline ? [] : ["srv"],
     };
     const fake = makeFakeCore(state);
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const { client, sent } = adapterWithChannel(state);
     // @ts-expect-error inject the private client field for the test seam
     adapter.client = client;
@@ -2698,7 +2730,7 @@ describe("DiscordAdapter modal submit", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "switch" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const setServerPanelIds = vi.fn().mockResolvedValue(undefined);
     (adapter as unknown as { panelStore: unknown }).panelStore = {
       setServerPanelIds,
@@ -2742,7 +2774,7 @@ describe("DiscordAdapter modal submit", () => {
       servers: [serverFixture(serverId)],
       entities: [{ serverId, entityId, entityType: "switch" }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     (adapter as unknown as { panelStore: { setEntityPanelId: unknown } }).panelStore = {
       setServerPanelIds: vi.fn().mockResolvedValue(undefined),
       clearLegacyPanelIds: vi.fn().mockResolvedValue(undefined),
@@ -2779,7 +2811,7 @@ describe("DiscordAdapter modal submit", () => {
       servers: [],
       entities: [],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const submit = makeModalSubmit(
       buildCustomId({ domain: "setup", action: "pushover" }),
       ["ADMIN"],
@@ -2800,7 +2832,7 @@ describe("DiscordAdapter modal submit", () => {
       servers: [],
       entities: [],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const submit = makeModalSubmit(
       buildCustomId({ domain: "setup", action: "pushover" }),
       ["ADMIN"],
@@ -2821,7 +2853,7 @@ describe("DiscordAdapter modal submit", () => {
       servers: [],
       entities: [],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const submit = makeModalSubmit(
       buildCustomId({ domain: "setup", action: "pushover" }),
       ["ADMIN"],
@@ -2856,7 +2888,7 @@ describe("DiscordAdapter wired actions", () => {
         },
       ],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -2882,7 +2914,7 @@ describe("DiscordAdapter wired actions", () => {
         { serverId, entityId, entityType: "camera", identifier: "base_main", panelMessageId: "m" },
       ],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const eH = adapter.handleRegistry.register(HandleRegistry.entityKey(serverId, entityId));
     const interaction = makeInteraction(
@@ -2902,7 +2934,7 @@ describe("DiscordAdapter wired actions", () => {
       servers: [serverFixture(serverId)],
       entities: [],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const submit = makeModalSubmit(
       buildCustomId({ domain: "setup", action: "cameraAdd", server: sH }),
@@ -2926,7 +2958,7 @@ describe("DiscordAdapter wired actions", () => {
       servers: [serverFixture(serverId)],
       entities: [],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const sH = adapter.handleRegistry.register(serverId);
     const submit = makeModalSubmit(
       buildCustomId({ domain: "setup", action: "cameraAdd", server: sH }),
@@ -2974,7 +3006,7 @@ describe("DiscordAdapter wired actions", () => {
       return entity;
     }) as never;
 
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     // start() normally wires these; do it directly so the entityPaired listener exists.
     (adapter as unknown as { wireDomainEvents(): void }).wireDomainEvents();
     const { client, sent } = adapterWithChannel({
@@ -3014,7 +3046,7 @@ describe("DiscordAdapter wired actions", () => {
       servers: [serverFixture(serverId, { panelMessageIds: ids })],
       entities: [{ serverId, entityId, entityType: "storageMonitor", watchChanges: false }],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const setEntityWatch = vi.fn().mockResolvedValue(undefined);
     (adapter as unknown as { panelStore: unknown }).panelStore = {
       setServerPanelIds: vi.fn().mockResolvedValue(undefined),
@@ -3052,7 +3084,7 @@ describe("DiscordAdapter server pairing panels", () => {
       servers: [serverFixture(serverId)],
       entities: [],
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const setServerPanelIds = vi.fn().mockResolvedValue(undefined);
     (adapter as unknown as { panelStore: unknown }).panelStore = {
       setServerPanelIds,
@@ -3089,7 +3121,7 @@ describe("DiscordAdapter server pairing panels", () => {
       servers: [serverFixture(serverId)],
       entities,
     });
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     (adapter as unknown as { panelStore: unknown }).panelStore = {
       setServerPanelIds: vi.fn().mockResolvedValue(undefined),
       clearLegacyPanelIds: vi.fn().mockResolvedValue(undefined),
@@ -3134,7 +3166,7 @@ describe("DiscordAdapter device row ordering", () => {
       entities,
     };
     const fake = makeFakeCore(state);
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const { client, sent } = adapterWithChannel(state);
     // @ts-expect-error inject the private client field
     adapter.client = client;
@@ -3163,7 +3195,7 @@ describe("DiscordAdapter device row ordering", () => {
       entities,
     };
     const fake = makeFakeCore(state);
-    const adapter = new DiscordAdapter({ core: fake.core as never, token: "t" });
+    const adapter = bareAdapter(fake.core);
     const { client, sent, edited } = adapterWithChannel(state, new Set(["srv-msg", "sw-msg"]));
     // @ts-expect-error inject the private client field
     adapter.client = client;

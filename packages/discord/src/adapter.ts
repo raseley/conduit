@@ -42,6 +42,7 @@ import {
 } from "@conduit/bot-core";
 import type {
   AlarmPushShown,
+  AlarmServerOfflineNotice,
   AlarmWatchNotice,
   AppConfig,
   BotCore,
@@ -80,6 +81,13 @@ import {
 } from "./state-lock.js";
 import { NoopPanelStore, type PanelStore } from "./panel-store.js";
 import { PanelQueue } from "./panel-queue.js";
+import {
+  DISCORD_GATEWAY_GRACE_MS,
+  DISCORD_UNRECOVERABLE_CLOSE_CODES,
+  describeDiscordHealth,
+  type DiscordHealth,
+  type DiscordRefusedChannel,
+} from "./health.js";
 import {
   EDIT_DEBOUNCE_MS,
   EditPipeline,
@@ -247,12 +255,16 @@ export interface DiscordAdapterOptions {
   /** Clock for audit-log timestamps (test seam); defaults to `() => new Date()`. */
   now?: () => Date;
   /**
-   * Notified when a panel/audit send to a channel fails. The host surfaces this
-   * (e.g. a tray health row) so a silent "Missing Permissions" doesn't look like
-   * everything is fine. `code` is Discord's error code when available (50013
-   * Missing Permissions, 50001 Missing Access). Defaults to a no-op.
+   * Told the Discord connection's health (see {@link DiscordHealth}) each time
+   * it changes: the gateway dropping and coming back, a configured channel
+   * refusing posts until a write to it succeeds, a passing send failure until
+   * the next success, panel edits paused by Discord's edit cap. The host
+   * renders it (the tray's Discord row) and keeps no copy of its own, so a
+   * silent "Missing Permissions" does not look like everything is fine.
+   * Required, so a host that forgets to wire it does not build. A throw is
+   * logged and never fails the post that changed the health.
    */
-  onPostError?: (info: PostErrorInfo) => void;
+  onHealthChanged: (health: DiscordHealth) => void;
   /**
    * The picture to give the bot when it has none (the Conduit mark): each
    * user creates their own bot, so the app ships its avatar. Read only when
@@ -396,6 +408,26 @@ function panelErrorOutcome(err: unknown): Exclude<PanelWriteOutcome, "ok"> {
   return "failed";
 }
 
+/** Discord's numeric error code on a failure, when it has one. */
+function discordErrorCode(err: unknown): number | undefined {
+  const code = (err as { code?: unknown } | undefined)?.code;
+  return typeof code === "number" ? code : undefined;
+}
+
+/**
+ * Whether a failure means Discord refuses the bot's posts in a channel until
+ * someone acts: no permission (50013) or access (50001), or the channel is
+ * gone (10003). Anything else is passing.
+ */
+function isChannelRefusal(err: unknown): boolean {
+  const code = discordErrorCode(err);
+  return (
+    code === DISCORD_UNKNOWN_CHANNEL ||
+    code === DISCORD_MISSING_ACCESS ||
+    code === DISCORD_MISSING_PERMISSIONS
+  );
+}
+
 /**
  * Whether a message's components carry a Conduit custom ID (`conduit:v1:…`),
  * i.e. whether it is one of our panels rather than a plain-text line. Walks the
@@ -441,30 +473,6 @@ interface TextChannelLike {
     fetch(id: string): Promise<ChannelMessage>;
     fetch(options: { limit: number }): Promise<{ values(): Iterable<ChannelMessage> }>;
   };
-}
-
-/** Reported via {@link DiscordAdapterOptions.onPostError} when a send fails. */
-export interface PostErrorInfo {
-  /** The channel the send targeted. */
-  channelId: string;
-  /** Discord error code when the failure was a `DiscordAPIError` (else undefined). */
-  code?: number;
-  /** Human-readable error message. */
-  message: string;
-  /** True when `code` is a permission/access error (50013 / 50001). */
-  permission: boolean;
-  /**
-   * True when Discord refused a panel edit with 30046 (its edit cap for messages
-   * older than an hour). The adapter has rebuilt every panel (`panelsRebuilt`),
-   * or else paused that panel's edits for a while.
-   */
-  editCap?: boolean;
-  /**
-   * With `editCap`: every panel is being deleted and posted afresh (a fresh
-   * message is not subject to the cap), so nothing is left stale. Without it,
-   * the refused panel's edits are paused.
-   */
-  panelsRebuilt?: boolean;
 }
 
 /**
@@ -723,7 +731,7 @@ export class DiscordAdapter {
   private readonly panelStore: PanelStore;
   private readonly clientFactory: ClientFactory;
   private readonly now: () => Date;
-  private readonly onPostError: (info: PostErrorInfo) => void;
+  private readonly onHealthChanged: (health: DiscordHealth) => void;
   private readonly botAvatar?: () => Promise<Uint8Array | undefined>;
 
   private readonly handles = new HandleRegistry();
@@ -741,6 +749,40 @@ export class DiscordAdapter {
    * next ready (it stays due in bot-core until recorded).
    */
   private gatewayReady = false;
+  /** Whether the gateway has been ready since this start (a first ready is not a comeback). */
+  private gatewayEverReady = false;
+  /** While the gateway is not ready: since when (the drop, or the start). */
+  private gatewayDownSince?: number;
+  /** The gateway has been down past {@link DISCORD_GATEWAY_GRACE_MS}. */
+  private gatewayUnreachable = false;
+  /** {@link DISCORD_GATEWAY_GRACE_MS}'s timer, while the gateway is down within it. */
+  private gatewayGraceTimer?: unknown;
+  /**
+   * Discord closed the gateway with a code discord.js does not reconnect
+   * after (see {@link DISCORD_UNRECOVERABLE_CLOSE_CODES}): the code, until a
+   * ready (none comes by itself) or the adapter stops.
+   */
+  private gatewayClosedCode?: number;
+  /**
+   * Channels that refused a post or panel write for want of permission or
+   * access, or are gone (10003 / 50001 / 50013, or not a text channel), with
+   * the code; until a write to the channel succeeds. Only the configured
+   * control and logging channels count toward the health. A panel write's
+   * first refusal per channel is logged at warn, later ones at debug.
+   */
+  private readonly refusedChannels = new Map<string, { code?: number }>();
+  /** A post or panel write failed for a passing reason, since the last success or ready. */
+  private lastSendFailed = false;
+  /** The health last reported to the host, as JSON, so it is reported only when it changes. */
+  private reportedHealth?: string;
+  /** Whether the health is reported: from `start()` until `stop()` (or a failed login). */
+  private healthLive = false;
+  /**
+   * Panel messages whose last edit failed (not `gone`, not capped), so the
+   * periodic refresh redraws the panels of a server that is not connected
+   * when one of them did not land.
+   */
+  private readonly failedPanelEdits = new Set<string>();
   /**
    * Notice posts run one at a time, in order: push notices (an opener before
    * its closer), and the alarm watch lines, so a server's ⚠️ line and its
@@ -909,13 +951,6 @@ export class DiscordAdapter {
   private readonly panelQueue = new PanelQueue();
 
   /**
-   * Channels a panel edit or delete found unreachable (10003 / 50001 / 50013).
-   * The first such failure is logged at warn and reported to the host; later
-   * ones only at debug, until a write to the channel succeeds again.
-   */
-  private readonly unreachableChannels = new Set<string>();
-
-  /**
    * Every in-place edit of a stored panel goes through here: per message,
    * identical payloads are skipped, automatic edits are coalesced, one edit is
    * in flight at a time, and a 30046 pauses the panel's edits. See
@@ -938,7 +973,7 @@ export class DiscordAdapter {
     this.panelStore = options.panelStore ?? new NoopPanelStore();
     this.clientFactory = options.clientFactory ?? ((opts) => new Client(opts));
     this.now = options.now ?? (() => new Date());
-    this.onPostError = options.onPostError ?? (() => {});
+    this.onHealthChanged = options.onHealthChanged;
     this.botAvatar = options.botAvatar;
     this.timers = options.timers ?? {
       setTimer: (cb, ms) => setTimeout(cb, ms),
@@ -959,8 +994,9 @@ export class DiscordAdapter {
           { messageId, code: DISCORD_EDIT_CAP, pauseMinutes: Math.round(backoffMs / 60_000) },
           "discord edit cap reached (30046): pausing this panel's edits, not retrying",
         );
-        this.reportEditCap({ panelsRebuilt: false });
       },
+      // Paused edits show in the health until every pause has ended.
+      onPauseChanged: () => this.updateHealth(),
     });
     this.stateLock = new StateLockMachine({
       timeoutMs: this.core.stateLockTimeoutMs,
@@ -984,6 +1020,11 @@ export class DiscordAdapter {
       intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers],
     });
     this.client = client;
+    // The gateway is connecting until its first ready.
+    this.healthLive = true;
+    this.gatewayEverReady = false;
+    this.gatewayDownSince = this.now().getTime();
+    this.updateHealth();
 
     // start() does not resolve until the gateway is ready and the first reconcile
     // (onReady → reconstructPanels) has run. The coordinator connects paired servers
@@ -1012,29 +1053,74 @@ export class DiscordAdapter {
       // `done` references `timer` only via its closure, invoked after assignment.
       const timer = this.timers.setTimer(() => {
         this.log.warn({ ms: this.readyTimeoutMs }, "discord ready timed out; continuing");
+        // Still not connected: from here it counts as a drop, red once its
+        // grace runs out.
+        if (!this.gatewayReady && this.gatewayClosedCode === undefined) this.armGatewayGrace();
         done();
       }, this.readyTimeoutMs);
     });
     client.on(Events.InteractionCreate, (interaction: Interaction) => {
       void this.onInteraction(interaction);
     });
-    // "Discord became ready" for the push notices: the first ready and every
-    // reconnect (a resumed session, or a fresh one after it could not resume).
-    // A notice that fell due while the gateway was down is posted then.
-    // A 💤 line waiting since a wake posts first, then the alarm lines held
-    // behind it.
+    // "Discord became ready": the first ready and every reconnect (a resumed
+    // session, or a fresh one after it could not resume). The health is
+    // connected again (a passing send failure is forgotten). A 💤 line
+    // waiting since a wake posts first, then the alarm lines held behind it,
+    // then every due notice: the ⚠️ lines still owed, then the push notices
+    // that fell due while the gateway was down. After a drop (not at the first
+    // ready, whose reconcile redraws every panel), the panels of servers that
+    // are not connected are redrawn, since their edits may have failed while
+    // Discord was out of reach.
     const onGatewayReady = (event: string) => () => {
+      const comeback = this.gatewayEverReady;
       this.gatewayReady = true;
-      this.log.info({ event }, "discord gateway ready; posting any due push notice");
+      this.gatewayEverReady = true;
+      this.gatewayDownSince = undefined;
+      this.gatewayUnreachable = false;
+      this.gatewayClosedCode = undefined;
+      this.clearGatewayGrace();
+      this.lastSendFailed = false;
+      this.updateHealth();
+      this.log.info({ event }, "discord gateway ready; posting any due notice");
       this.releaseAsleepLines(event);
-      void this.flushPushNotices();
+      void this.flushNotices();
+      if (comeback) void this.redrawUnconnectedPanels({ onlyFailed: false });
     };
     client.on(Events.ShardReady, onGatewayReady("shardReady"));
     client.on(Events.ShardResume, onGatewayReady("shardResume"));
     const onGatewayDown = () => {
       this.gatewayReady = false;
+      if (this.gatewayDownSince === undefined) {
+        this.gatewayDownSince = this.now().getTime();
+        this.log.info({}, "discord gateway dropped; reconnecting");
+      }
+      if (
+        this.gatewayGraceTimer === undefined &&
+        !this.gatewayUnreachable &&
+        this.gatewayClosedCode === undefined
+      ) {
+        this.armGatewayGrace();
+      }
+      this.updateHealth();
     };
-    client.on(Events.ShardDisconnect, onGatewayDown);
+    // discord.js emits ShardDisconnect when Discord closed the gateway with a
+    // code it does not reconnect after (the bot token reset in the Developer
+    // Portal, the Server Members intent turned off, …): nothing retries, so
+    // the health says what to do instead of "reconnecting". Any other
+    // disconnect counts as a drop.
+    client.on(Events.ShardDisconnect, (event: unknown) => {
+      const code = (event as { code?: unknown } | undefined)?.code;
+      if (typeof code === "number" && DISCORD_UNRECOVERABLE_CLOSE_CODES.has(code)) {
+        this.gatewayReady = false;
+        this.gatewayDownSince ??= this.now().getTime();
+        this.gatewayClosedCode = code;
+        this.clearGatewayGrace();
+        this.log.error({ code }, "discord closed the gateway for good; it will not reconnect");
+        this.updateHealth();
+        return;
+      }
+      onGatewayDown();
+    });
     client.on(Events.ShardReconnecting, onGatewayDown);
 
     this.wireDomainEvents();
@@ -1048,7 +1134,7 @@ export class DiscordAdapter {
       this.unwireDomainEvents();
       cancelReadyWait();
       this.client = undefined;
-      this.gatewayReady = false;
+      this.resetHealth();
       throw err;
     }
     await ready;
@@ -1081,7 +1167,8 @@ export class DiscordAdapter {
    */
   async stop(): Promise<void> {
     // Detach first: an event arriving while the client is being destroyed must
-    // not start new Discord IO.
+    // not start new Discord IO. The host renders a stopped adapter itself.
+    this.healthLive = false;
     this.unwireDomainEvents();
     this.stopStatusRefresh();
     for (const key of [...this.upkeepChecks.keys(), ...this.upkeepReads.keys()]) {
@@ -1091,7 +1178,8 @@ export class DiscordAdapter {
     this.cameraCooldowns.clear();
     this.edits.clear();
     this.panelIds.clear();
-    this.gatewayReady = false;
+    this.failedPanelEdits.clear();
+    this.resetHealth();
     this.steamNotice = undefined;
     this.clearAsleepLines();
     if (this.client) {
@@ -1796,7 +1884,6 @@ export class DiscordAdapter {
       { messageId, code: DISCORD_EDIT_CAP },
       "discord edit cap reached (30046): rebuilding every panel",
     );
-    this.reportEditCap({ panelsRebuilt: true });
     void this.rebuildPanelsAfterEditCap(messageId);
     return true;
   }
@@ -1818,18 +1905,6 @@ export class DiscordAdapter {
     } finally {
       this.capRebuildPending = false;
     }
-  }
-
-  /** Tell the host Discord refused a panel edit with 30046, and what the adapter did. */
-  private reportEditCap(outcome: { panelsRebuilt: boolean }): void {
-    this.onPostError({
-      channelId: this.core.getConfig().controlChannelId ?? "",
-      code: DISCORD_EDIT_CAP,
-      message: "Maximum number of edits to messages older than 1 hour reached",
-      permission: false,
-      editCap: true,
-      ...(outcome.panelsRebuilt ? { panelsRebuilt: true } : {}),
-    });
   }
 
   // ── interaction dispatch ─────────────────────────────────────────────────────
@@ -3184,10 +3259,52 @@ export class DiscordAdapter {
     const schedule = () => {
       if (!this.statusRefreshActive) return;
       this.statusRefreshTimer = this.timers.setTimer(() => {
-        void this.refreshConnectedServerMessages().finally(schedule);
+        // Each tick also tries the notices still due (not awaited: the chain
+        // runs them in turn) and re-reads the health (the configured channels
+        // may have changed).
+        void this.flushNotices();
+        this.updateHealth();
+        void this.refreshPanelsOnTick().finally(schedule);
       }, this.statusRefreshIntervalMs);
     };
     schedule();
+  }
+
+  /**
+   * One tick's panel work: the connected servers' Server messages, then the
+   * panels of servers that are not connected whose last edit did not land.
+   * Never rejects.
+   */
+  private async refreshPanelsOnTick(): Promise<void> {
+    await this.refreshConnectedServerMessages();
+    await this.redrawUnconnectedPanels({ onlyFailed: true });
+  }
+
+  /**
+   * Redraw every panel of each server that is not connected, so none keeps a
+   * connected look (green, live buttons, old alarm states) because the edits
+   * made when it dropped did not reach Discord. Run at a gateway ready after a
+   * drop, and on each tick for servers with an edit that failed
+   * (`onlyFailed`). The edit pipeline skips a payload the message already
+   * shows, so a panel that is up to date costs no edit. Connected servers are
+   * left to their own renders. Never rejects.
+   */
+  private async redrawUnconnectedPanels(opts: { onlyFailed: boolean }): Promise<void> {
+    for (const server of this.core.listServers()) {
+      try {
+        if (this.core.getServerStatus(server.id).status === "connected") continue;
+        const ids = panelIdList(this.idsFor(server));
+        if (ids.length === 0) continue;
+        if (opts.onlyFailed && !ids.some((id) => this.failedPanelEdits.has(id))) continue;
+        await this.fetchServerData(server.id, { clock: false });
+        await this.renderPanels(server.id, PANEL_KINDS);
+      } catch (err) {
+        this.log.warn(
+          { err, serverId: server.id },
+          "redrawing a disconnected server's panels failed",
+        );
+      }
+    }
   }
 
   /** Stop the periodic refresh (cancels the pending tick; see `statusRefreshActive`). */
@@ -4522,7 +4639,7 @@ export class DiscordAdapter {
       void this.onPushHealthChanged();
     });
     listen("pushNoticeDue", () => {
-      void this.flushPushNotices();
+      void this.flushNotices();
     });
   }
 
@@ -4767,13 +4884,25 @@ export class DiscordAdapter {
   }
 
   /**
-   * Post the push notices bot-core has due, one at a time and in order, and
-   * record each with bot-core once it is posted (never before, so a failed
-   * post stays due for the next ready hook). Run on `pushNoticeDue` and when
-   * the gateway becomes ready. Does nothing while the gateway is not connected.
+   * Post every notice bot-core has due, one at a time and in order, on the
+   * notice chain: first the ⚠️ lines still owed (an alarm server offline),
+   * then the push notices. Each is recorded with bot-core once it is posted
+   * (never before, so a failed post stays due for the next try), and the
+   * flush stops at the first post that fails, so a push notice never
+   * overtakes a ⚠️ line still owed. What is due is read inside the chain
+   * task, after every post queued before it was recorded, so two triggers in
+   * a row post a line once.
+   *
+   * Run on bot-core's ⚠️ `alarmWatch` and `pushNoticeDue`, when the gateway
+   * becomes ready, and on every periodic status refresh tick. A ⚠️ line needs
+   * only a client (Discord's REST API may work while the gateway is down);
+   * push notices wait for the gateway to be connected.
    */
-  private flushPushNotices(): Promise<void> {
-    return this.enqueueNotice("posting a push notice failed", () => this.postDuePushNotices());
+  private flushNotices(): Promise<void> {
+    return this.enqueueNotice("posting a due notice failed", async () => {
+      if (!(await this.postDueAlarmServerLines())) return;
+      await this.postDuePushNotices();
+    });
   }
 
   /** Run `task` on {@link noticeChain}, after every notice post queued before it. */
@@ -4905,6 +5034,7 @@ export class DiscordAdapter {
     time: Date,
   ): Promise<string | undefined> {
     const channel = await this.fetchTextChannel(steam.channelId);
+    let folded = false;
     try {
       if (channel) {
         const message = await channel.messages.fetch(steam.messageId);
@@ -4912,14 +5042,18 @@ export class DiscordAdapter {
         const roles = [...new Set(this.core.getConfig().roleCapabilities.admin)];
         await message.edit({ content, allowedMentions: { parse: [], roles } });
         this.steamNotice = { ...steam, content };
-        this.log.info(
-          { channelId: steam.channelId },
-          "push rejected notice folded into the steam notice",
-        );
-        return steam.channelId;
+        folded = true;
       }
     } catch (err) {
       this.log.warn({ err, channelId: steam.channelId }, "folding into the steam notice failed");
+    }
+    if (folded) {
+      this.log.info(
+        { channelId: steam.channelId },
+        "push rejected notice folded into the steam notice",
+      );
+      this.noteWriteOk(steam.channelId);
+      return steam.channelId;
     }
     const sent = await this.sendText(steam.channelId, auditPushRejectedFolded({ time }));
     return sent ? steam.channelId : undefined;
@@ -4975,17 +5109,25 @@ export class DiscordAdapter {
   }
 
   /**
-   * An alarm watch notice: format and post it. Each line is posted once and
-   * never edited; a failed post is dropped, not retried.
+   * An alarm watch notice: format and post it. Each line is never edited.
    *
-   * - `serverOffline` (⚠️): notifying, pinging the admin roles, in the logging
-   *   channel or the control channel when there is none (as the Steam sign-in
-   *   notice). Once posted, bot-core is told (`recordAlarmWatchPosted`): a line
-   *   that said push is down too sets the server's "already said" flag.
-   * - `serverBack` (✅): a silent line in the logging channel.
+   * - `serverOffline` (⚠️): the cue to post every ⚠️ line bot-core still owes
+   *   ({@link flushNotices}); this notice is one of them. Notifying, pinging
+   *   the admin roles, in the logging channel or the control channel when
+   *   there is none (as the Steam sign-in notice). Once posted, bot-core is
+   *   told (`recordAlarmWatchPosted`): the line is no longer owed, and one
+   *   that said push is down too sets the server's "already said" flag. A
+   *   failed post stays owed while the server is offline, and is posted at
+   *   the next gateway ready or periodic tick, worded from the state then
+   *   (stamped with the time it is posted; "offline since" keeps when the
+   *   outage began). A known gap: after a network outage Discord often comes
+   *   back a few seconds before the game server, so a late ⚠️ line can post,
+   *   and ping, just before that server's ✅ line.
+   * - `serverBack` (✅): a silent line in the logging channel; a failed post
+   *   is dropped, not retried.
    * - `asleep` (💤): waits until Discord is connected again after the wake
-   *   (the next gateway ready), then a silent line; the alarm lines the wake
-   *   brings follow it.
+   *   (the next gateway ready), then a silent line, posted once; the alarm
+   *   lines the wake brings follow it.
    *
    * The ⚠️ and ✅ lines run on the notice chain, so a push notice read after
    * them sees what they recorded.
@@ -4994,9 +5136,7 @@ export class DiscordAdapter {
     const at = this.now();
     switch (notice.kind) {
       case "serverOffline":
-        void this.enqueueNotice("posting an alarm watch line failed", () =>
-          this.postAlarmServerOffline(notice, at),
-        );
+        void this.flushNotices();
         return;
       case "serverBack":
         void this.enqueueNotice("posting an alarm watch line failed", () =>
@@ -5017,18 +5157,41 @@ export class DiscordAdapter {
     }
   }
 
-  private async postAlarmServerOffline(
-    notice: AlarmWatchNotice & { kind: "serverOffline" },
-    at: Date,
-  ): Promise<void> {
+  /**
+   * Post the ⚠️ lines bot-core owes, one at a time. What is due is asked
+   * again before each post, never kept from before the last one: a server
+   * that came back, or is being removed, while an earlier line was posting is
+   * no longer due, and each line is worded from the state at its post. Each
+   * server is tried once per flush. Returns false when one failed to post (it
+   * stays owed; the rest wait behind it), or when there is no client to post
+   * with.
+   */
+  private async postDueAlarmServerLines(): Promise<boolean> {
+    const tried = new Set<string>();
+    for (;;) {
+      if (!this.client) return false;
+      const notice = this.core.getDueAlarmWatchNotices().find((due) => !tried.has(due.serverId));
+      if (!notice) return true;
+      tried.add(notice.serverId);
+      if (!(await this.postAlarmServerOffline(notice))) return false;
+    }
+  }
+
+  /**
+   * Post one ⚠️ line, stamped with the time now, and record it with bot-core
+   * once posted. Returns whether the flush may go on: true when it was posted,
+   * or when there is no channel to post it to (it stays owed, and blocks
+   * nothing).
+   */
+  private async postAlarmServerOffline(notice: AlarmServerOfflineNotice): Promise<boolean> {
     const config = this.core.getConfig();
     const channelId = config.loggingChannelId ?? config.controlChannelId;
     if (!channelId) {
-      this.log.info({ serverId: notice.serverId }, "alarm watch line not posted: no channel");
-      return;
+      this.log.debug({ serverId: notice.serverId }, "alarm watch line not posted: no channel");
+      return true;
     }
     const roles = notice.ping ? [...new Set(config.roleCapabilities.admin)] : [];
-    const line = auditAlarmServerOffline({ time: at, ...notice });
+    const line = auditAlarmServerOffline({ time: this.now(), ...notice });
     const sent = await this.sendText(
       channelId,
       `${roleMentionPrefix(roles)}${line}`,
@@ -5036,9 +5199,11 @@ export class DiscordAdapter {
     );
     this.log.info(
       { serverId: notice.serverId, pushDown: notice.pushDown, posted: !!sent },
-      "alarm server offline line",
+      sent ? "alarm server offline line" : "alarm server offline line not posted; still owed",
     );
-    if (sent) this.core.recordAlarmWatchPosted(notice);
+    if (!sent) return false;
+    this.core.recordAlarmWatchPosted(notice);
+    return true;
   }
 
   /**
@@ -5366,12 +5531,13 @@ export class DiscordAdapter {
   ): Promise<PanelRef | undefined> {
     const channel = await this.fetchTextChannel(channelId);
     if (!channel) return undefined;
+    let message: { id: string };
     try {
       // Panels are status displays, never alerts: post them @silent, and never let
       // a device or server name ping anyone. Discord accepts the suppress
       // flag only when a message is created, so edits leave it out.
       const users = delivery.users ?? [];
-      const message = await channel.send({
+      message = await channel.send({
         ...payload,
         flags: payload.flags | MessageFlags.SuppressNotifications,
         allowedMentions:
@@ -5379,32 +5545,159 @@ export class DiscordAdapter {
             ? { ...PANEL_ALLOWED_MENTIONS, users: [...users] }
             : PANEL_ALLOWED_MENTIONS,
       } as never);
-      this.unreachableChannels.delete(channelId);
-      return { messageId: message.id };
     } catch (err) {
       this.log.error({ err, channelId }, "send panel failed");
-      this.reportPostError(channelId, err);
+      this.noteWriteFailed(channelId, err);
+      return undefined;
+    }
+    this.noteWriteOk(channelId);
+    return { messageId: message.id };
+  }
+
+  // ── Discord health (the host's Discord row) ─────────────────────────────────
+
+  /**
+   * The Discord connection's health now (see {@link DiscordHealth}). Only the
+   * configured control and logging channels count as refusing posts: a
+   * channel no longer configured is nobody's problem.
+   */
+  getHealth(): DiscordHealth {
+    const config = this.core.getConfig();
+    const refused: DiscordRefusedChannel[] = [];
+    const configured: [string | undefined, DiscordRefusedChannel["role"]][] = [
+      [config.controlChannelId, "control"],
+      [config.loggingChannelId, "logging"],
+    ];
+    for (const [channelId, role] of configured) {
+      if (!channelId || refused.some((r) => r.channelId === channelId)) continue;
+      const refusal = this.refusedChannels.get(channelId);
+      if (!refusal) continue;
+      const name = this.channelName(channelId);
+      refused.push({
+        channelId,
+        role,
+        ...(name !== undefined ? { name } : {}),
+        ...(refusal.code !== undefined ? { code: refusal.code } : {}),
+      });
+    }
+    const gateway: DiscordHealth["gateway"] = this.gatewayReady
+      ? "ready"
+      : this.gatewayClosedCode !== undefined
+        ? "closed"
+        : this.gatewayUnreachable
+          ? "unreachable"
+          : this.gatewayEverReady
+            ? "reconnecting"
+            : "connecting";
+    return describeDiscordHealth({
+      gateway,
+      ...(this.gatewayDownSince !== undefined && !this.gatewayReady
+        ? { gatewaySince: this.gatewayDownSince }
+        : {}),
+      ...(gateway === "closed" ? { closeCode: this.gatewayClosedCode } : {}),
+      refusedChannels: refused,
+      lastSendFailed: this.lastSendFailed,
+      editsPaused: this.edits.hasPaused(),
+    });
+  }
+
+  /** A channel's name from the client's cache, when it has one. */
+  private channelName(channelId: string): string | undefined {
+    try {
+      const name = (this.client?.channels.cache.get(channelId) as { name?: unknown } | undefined)
+        ?.name;
+      return typeof name === "string" && name.length > 0 ? name : undefined;
+    } catch {
       return undefined;
     }
   }
 
   /**
-   * Surface a failed send to the host (tray health) instead of only logging it.
-   * Pulls Discord's numeric error `code` off a `DiscordAPIError` when present so
-   * the host can distinguish a permission/access problem (50013 / 50001) — the
-   * "the bot can't post here" case — from a generic transient failure.
+   * Tell the host the health, if it changed since it was last told. Never
+   * throws: a failing hook is logged, so it can never make a line that was
+   * posted read as unposted (which would post, and ping, it again).
    */
-  private reportPostError(channelId: string, err: unknown): void {
-    const code = (err as { code?: unknown })?.code;
-    const numericCode = typeof code === "number" ? code : undefined;
-    const message = err instanceof Error ? err.message : String(err);
-    this.onPostError({
-      channelId,
-      code: numericCode,
-      message,
-      permission: numericCode === 50013 || numericCode === 50001,
-      ...(numericCode === DISCORD_EDIT_CAP ? { editCap: true } : {}),
-    });
+  private updateHealth(): void {
+    if (!this.healthLive) return;
+    try {
+      const health = this.getHealth();
+      const key = JSON.stringify(health);
+      if (key === this.reportedHealth) return;
+      this.reportedHealth = key;
+      this.log.info(
+        { level: health.level, caption: health.caption, gateway: health.gateway },
+        "discord health changed",
+      );
+      this.onHealthChanged(health);
+    } catch (err) {
+      this.log.warn({ err }, "reporting the discord health failed");
+    }
+  }
+
+  /** Arm the gateway's grace: past it, a gateway still not ready is unreachable (red). */
+  private armGatewayGrace(): void {
+    this.clearGatewayGrace();
+    this.gatewayGraceTimer = this.timers.setTimer(() => {
+      this.gatewayGraceTimer = undefined;
+      if (this.gatewayReady || this.gatewayClosedCode !== undefined) return;
+      this.gatewayUnreachable = true;
+      this.log.warn(
+        { since: this.gatewayDownSince, graceMs: DISCORD_GATEWAY_GRACE_MS },
+        "discord gateway not back in time",
+      );
+      this.updateHealth();
+    }, DISCORD_GATEWAY_GRACE_MS);
+  }
+
+  private clearGatewayGrace(): void {
+    if (this.gatewayGraceTimer === undefined) return;
+    this.timers.clearTimer(this.gatewayGraceTimer);
+    this.gatewayGraceTimer = undefined;
+  }
+
+  /** Forget everything the health holds (the adapter stopped, or its login failed). */
+  private resetHealth(): void {
+    this.healthLive = false;
+    this.clearGatewayGrace();
+    this.gatewayReady = false;
+    this.gatewayEverReady = false;
+    this.gatewayDownSince = undefined;
+    this.gatewayUnreachable = false;
+    this.gatewayClosedCode = undefined;
+    this.refusedChannels.clear();
+    this.lastSendFailed = false;
+    this.reportedHealth = undefined;
+  }
+
+  /**
+   * A post or panel write to `channelId` succeeded: the channel takes posts,
+   * and Discord is reachable. Call outside the write's try/catch; never throws.
+   */
+  private noteWriteOk(channelId: string): void {
+    this.refusedChannels.delete(channelId);
+    this.lastSendFailed = false;
+    this.updateHealth();
+  }
+
+  /**
+   * A post or panel write to `channelId` failed with `err` (a 30046 is the
+   * edit pipeline's to handle): a refusal marks the channel until a write to
+   * it succeeds; anything else is passing. Never throws.
+   */
+  private noteWriteFailed(channelId: string, err: unknown): void {
+    const code = discordErrorCode(err);
+    if (code === DISCORD_EDIT_CAP) return;
+    if (isChannelRefusal(err)) this.noteChannelRefused(channelId, code);
+    else {
+      this.lastSendFailed = true;
+      this.updateHealth();
+    }
+  }
+
+  /** `channelId` refuses posts, with Discord's `code` (none: it cannot hold messages). */
+  private noteChannelRefused(channelId: string, code: number | undefined): void {
+    this.refusedChannels.set(channelId, code !== undefined ? { code } : {});
+    this.updateHealth();
   }
 
   /**
@@ -5427,9 +5720,10 @@ export class DiscordAdapter {
    * `delivery.notify` sends it as an ordinary message; `delivery.mentions`
    * opts in to exactly the mentions the caller put in the line. Resolves with
    * the sent message (its id), or `undefined` when nothing was posted: the
-   * channel could not be resolved or the send failed (logged and reported to
-   * the host, never thrown), so a caller that must know (a push notice) can
-   * leave the line due.
+   * channel could not be resolved or the send failed (logged and counted in
+   * the health, never thrown), so a caller that must know (a push notice, a
+   * ⚠️ line) can leave the line due. The health is told outside the send's
+   * try/catch, so a line that went out always reads as posted.
    */
   private async sendText(
     channelId: string,
@@ -5443,17 +5737,20 @@ export class DiscordAdapter {
       parse: delivery.mentions?.everyone ? ["everyone"] : [],
       ...(roles && roles.length > 0 ? { roles: [...roles] } : {}),
     };
+    let sent: { id: string };
     try {
-      return await channel.send({
+      sent = await channel.send({
         content,
         allowedMentions,
         ...(delivery.notify ? {} : { flags: MessageFlags.SuppressNotifications }),
       } as never);
     } catch (err) {
       this.log.error({ err, channelId }, "send audit line failed");
-      this.reportPostError(channelId, err);
+      this.noteWriteFailed(channelId, err);
       return undefined;
     }
+    this.noteWriteOk(channelId);
+    return sent;
   }
 
   /**
@@ -5493,9 +5790,14 @@ export class DiscordAdapter {
     messageId: string,
     payload: PanelEditPayload,
   ): Promise<PanelWriteOutcome> {
-    return this.writePanel("edit", channelId, messageId, (m) =>
+    const outcome = await this.writePanel("edit", channelId, messageId, (m) =>
       m.edit({ ...payload, allowedMentions: PANEL_ALLOWED_MENTIONS } as never),
     );
+    // Remember an edit that did not land, so the periodic refresh redraws a
+    // panel that is not being redrawn by anything else (an offline server's).
+    if (outcome === "failed" || outcome === "unreachable") this.failedPanelEdits.add(messageId);
+    else if (outcome !== "capped") this.failedPanelEdits.delete(messageId);
+    return outcome;
   }
 
   /**
@@ -5520,9 +5822,19 @@ export class DiscordAdapter {
     if (!channelId) return "unreachable";
     if (!this.client) return "failed";
     try {
-      const channel = await this.lookupTextChannel(channelId);
+      const resolved = await this.resolveChannel(channelId);
+      const channel = asTextChannel(resolved);
       if (!channel) {
-        return this.panelChannelUnreachable(op, channelId, messageId, undefined);
+        if (resolved !== undefined) {
+          return this.panelChannelUnreachable(op, channelId, messageId, undefined);
+        }
+        // Nothing resolved: not a refusal (see resolveChannel). The ids are kept.
+        this.log.warn(
+          { op, channelId, messageId },
+          "panel channel not resolved yet; keeping its id",
+        );
+        this.noteWriteFailed(channelId, undefined);
+        return "unreachable";
       }
       await write(await channel.messages.fetch(messageId));
     } catch (err) {
@@ -5533,20 +5845,22 @@ export class DiscordAdapter {
         this.panelChannelUnreachable(op, channelId, messageId, err);
       } else if (outcome === "capped") {
         // The edit pipeline asks rebuildOnEditCap whether to rebuild or pause;
-        // that path logs it and tells the host.
+        // that path logs it, and a pause shows in the health.
       } else {
         this.log.warn({ op, err, channelId, messageId }, "panel write failed; keeping its id");
+        this.noteWriteFailed(channelId, err);
       }
       return outcome;
     }
-    this.unreachableChannels.delete(channelId);
+    this.noteWriteOk(channelId);
     return "ok";
   }
 
   /**
-   * Record that the control channel could not be reached for a panel write.
-   * Warn and tell the host the first time; after that only debug, until a write
-   * to the channel succeeds again, so a lost permission does not flood the log.
+   * Record that the control channel could not be reached for a panel write:
+   * it refuses posts (in the health) until a write to it succeeds. Warn the
+   * first time; after that only debug, so a lost permission does not flood
+   * the log.
    */
   private panelChannelUnreachable(
     op: "edit" | "delete",
@@ -5554,30 +5868,48 @@ export class DiscordAdapter {
     messageId: string,
     err: unknown,
   ): "unreachable" {
-    if (this.unreachableChannels.has(channelId)) {
+    if (this.refusedChannels.has(channelId)) {
       this.log.debug({ op, channelId, messageId }, "panel channel still unreachable");
-      return "unreachable";
+    } else {
+      this.log.warn(
+        { op, err, channelId, messageId },
+        "panel channel unreachable; keeping stored panel ids",
+      );
     }
-    this.unreachableChannels.add(channelId);
-    this.log.warn(
-      { op, err, channelId, messageId },
-      "panel channel unreachable; keeping stored panel ids",
-    );
-    if (err !== undefined) this.reportPostError(channelId, err);
+    this.noteChannelRefused(channelId, discordErrorCode(err));
     return "unreachable";
   }
 
-  /** Resolve a text-sendable channel by id, fetching when not cached; logs a failure. */
+  /**
+   * Resolve a text-sendable channel by id, fetching when not cached, for a
+   * post. A failure is logged and counted in the health: a channel that is
+   * gone or refused (10003 / 50001 / 50013), or that resolved but cannot hold
+   * messages, refuses posts; any other failure is passing, and so is a
+   * channel that did not resolve at all (see {@link resolveChannel}).
+   */
   private async fetchTextChannel(channelId: string): Promise<TextChannelLike | undefined> {
     if (!this.client) return undefined;
+    let resolved: unknown;
     try {
-      return asTextChannel(
-        this.client.channels.cache.get(channelId) ?? (await this.client.channels.fetch(channelId)),
-      );
+      // Not through resolveChannel: a cached channel resolves with no await.
+      resolved =
+        this.client.channels.cache.get(channelId) ?? (await this.client.channels.fetch(channelId));
     } catch (err) {
       this.log.warn({ err, channelId }, "channel fetch failed");
+      this.noteWriteFailed(channelId, err);
       return undefined;
     }
+    const channel = asTextChannel(resolved);
+    if (!channel) {
+      if (resolved === undefined || resolved === null) {
+        this.log.warn({ channelId }, "channel not resolved yet");
+        this.noteWriteFailed(channelId, undefined);
+      } else {
+        this.log.warn({ channelId }, "channel cannot hold messages");
+        this.noteChannelRefused(channelId, undefined);
+      }
+    }
+    return channel;
   }
 
   /**
@@ -5590,6 +5922,20 @@ export class DiscordAdapter {
     return asTextChannel(
       this.client.channels.cache.get(channelId) ?? (await this.client.channels.fetch(channelId)),
     );
+  }
+
+  /**
+   * Resolve a channel by id, from the cache or else fetched. Throws what the
+   * fetch throws; `undefined` when not logged in, or when discord.js resolves
+   * nothing without an error, which it does for a channel whose server it has
+   * not loaded yet (the gateway still connecting): that says nothing about the
+   * bot's permissions, so callers count it as a passing failure.
+   */
+  private async resolveChannel(channelId: string): Promise<unknown> {
+    if (!this.client) return undefined;
+    const resolved =
+      this.client.channels.cache.get(channelId) ?? (await this.client.channels.fetch(channelId));
+    return resolved ?? undefined;
   }
 
   // ── small helpers ────────────────────────────────────────────────────────────

@@ -287,6 +287,46 @@ describe("EditPipeline", () => {
       expect(await p.pipeline.submit("m2", "a", { immediate: true })).toBe("ok");
     });
 
+    it("tells the host when a pause starts, ends, or its message is forgotten", async () => {
+      let changes = 0;
+      const p = makePipeline({ onPauseChanged: () => (changes += 1) });
+      expect(p.pipeline.hasPaused()).toBe(false);
+
+      p.answer("capped");
+      await p.pipeline.submit("m1", "a", { immediate: true });
+      expect(changes).toBe(1);
+      expect(p.pipeline.hasPaused()).toBe(true);
+
+      // Other messages' edits going through change nothing.
+      await p.pipeline.submit("m2", "a", { immediate: true });
+      expect(changes).toBe(1);
+      expect(p.pipeline.hasPaused()).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(EDIT_CAP_BACKOFF_MS);
+      expect(changes).toBe(2);
+      expect(p.pipeline.hasPaused()).toBe(false);
+
+      p.answer("capped");
+      await p.pipeline.submit("m1", "b", { immediate: true });
+      expect(changes).toBe(3);
+      p.pipeline.forget("m1");
+      expect(changes).toBe(4);
+      expect(p.pipeline.hasPaused()).toBe(false);
+    });
+
+    it("a throwing pause hook does not break the pipeline", async () => {
+      const p = makePipeline({
+        onPauseChanged: () => {
+          throw new Error("host broke");
+        },
+      });
+      p.answer("capped");
+      expect(await p.pipeline.submit("m1", "a", { immediate: true })).toBe("capped");
+      await p.pipeline.submit("m1", "b");
+      await vi.advanceTimersByTimeAsync(EDIT_CAP_BACKOFF_MS);
+      expect(p.payloads()).toEqual(["a", "b"]);
+    });
+
     describe("when the host replaces the message", () => {
       it("asks first, then forgets the message instead of pausing it", async () => {
         const asked: string[] = [];

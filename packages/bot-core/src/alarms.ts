@@ -98,16 +98,22 @@ export interface AlarmPushShown {
 
 /**
  * A `#conduit-log` line about a server's alarms not being watched; see
- * `BotCoreEventMap.alarmWatch`. Each is true when emitted and is never edited;
- * a failed post is dropped, not retried (the push notices that name alarm
- * servers, rows "push drops" and "push back", travel as `PushNotice`s instead,
- * which are). The push connection's state is read at the moment of the event.
+ * `BotCoreEventMap.alarmWatch`. Each is true when posted and is never edited.
+ * The ⚠️ `serverOffline` line stays owed until it is posted (see
+ * `BotCore.getDueAlarmWatchNotices`); a failed ✅ `serverBack` or 💤 `asleep`
+ * line is dropped, not retried. The push notices that name alarm servers, rows
+ * "push drops" and "push back", travel as `PushNotice`s instead, which also
+ * stay due. The push connection's state is read when the notice is built.
  */
 export type AlarmWatchNotice =
   /**
    * ⚠️ An alarm server went `offline` (its grace period ran out): its alarms
    * are not watched since `since`. Pings the admin roles (in the logging
-   * channel, or the control channel when there is none).
+   * channel, or the control channel when there is none). One per outage: it
+   * is owed from the moment the server goes offline until a post is recorded
+   * (`BotCore.recordAlarmWatchPosted`), the server is back or removed, or a
+   * pinging push "offline" notice named it; one that failed to post is built
+   * again, from the state at that moment, by `BotCore.getDueAlarmWatchNotices`.
    *
    * - `firstConnect`: the server has not connected since Conduit began
    *   connecting it: `startUp` reads "since Conduit started at …" (the
@@ -152,6 +158,9 @@ export type AlarmWatchNotice =
    * brings. Silent.
    */
   | { kind: "asleep"; suspendedAt?: number; resumedAt: number; ping: false };
+
+/** The ⚠️ alarm watch notice: an alarm server went offline (see {@link AlarmWatchNotice}). */
+export type AlarmServerOfflineNotice = Extract<AlarmWatchNotice, { kind: "serverOffline" }>;
 
 /** Loudness of a level: silent < Normal (unset) < active (@here) < everyone. */
 function loudness(level: AlarmNotificationLevel | undefined): number {

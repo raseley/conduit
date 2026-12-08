@@ -18,8 +18,10 @@
  *  - it retries a Discord start that failed (offline at launch), with backoff;
  *  - it tracks per-source health so the tray can render a {@link StatusSnapshot}:
  *    game servers and push notifications as bot-core reports them
- *    (`serverStatusChanged`, `pushHealthChanged`), Discord and the Steam
- *    sign-in from its own wiring.
+ *    (`serverStatusChanged`, `pushHealthChanged`), Discord as the running
+ *    adapter reports it (`onHealthChanged`), adding only what the adapter
+ *    cannot know (its start failed and is retrying, the token was refused, it
+ *    is not running), and the Steam sign-in from its own wiring.
  *
  * This module imports NO `electron`/`discord.js`/`fcm` IO directly beyond the
  * already-electron-free workspace packages, so it unit-tests with fakes. The
@@ -35,7 +37,7 @@ import {
   type StateStore,
 } from "@conduit/bot-core";
 import type { FcmRegisterOptions } from "@conduit/fcm";
-import { DiscordAdapter, type PanelStore, type PostErrorInfo } from "@conduit/discord";
+import { DiscordAdapter, type DiscordHealth, type PanelStore } from "@conduit/discord";
 
 import type { StatusRow, StatusSnapshot } from "./ipc-contract.js";
 import { msUntilExpiry } from "./refresh-scheduler.js";
@@ -58,6 +60,16 @@ const noopLogger: Logger = {
 
 /** Health level shared with the tray (status tokens). */
 type Level = "online" | "idle" | "down";
+
+/**
+ * Where the discord adapter's start stands, the part of the Discord row only
+ * the coordinator knows: `starting` and `running` show the adapter's own
+ * health, `retrying` a start that failed for a reason waiting can fix (armed
+ * retry), `tokenRefused` a start Discord refused the token for (only the
+ * wizard fixes it), `notRunning` before setup is complete and after a stop or
+ * reset.
+ */
+export type DiscordStart = "notRunning" | "starting" | "running" | "retrying" | "tokenRefused";
 
 /** The timer seam (the workspace packages' `TimerProvider` shape). */
 export interface CoordinatorTimers {
@@ -178,8 +190,14 @@ export interface CoordinatorDeps {
   /**
    * Factory for the discord adapter. Injectable so tests don't construct a real
    * discord.js client; production passes a thunk over `new DiscordAdapter(...)`.
+   * It must hand `onHealthChanged` to the adapter as its own option of that
+   * name (required there, so a factory that drops it does not build): the
+   * Discord row is what the adapter reports through it.
    */
-  createDiscordAdapter: (token: string) => DiscordAdapter;
+  createDiscordAdapter: (
+    token: string,
+    onHealthChanged: (health: DiscordHealth) => void,
+  ) => DiscordAdapter;
   /**
    * Applies the start-on-login preference to the OS login item. Injected so this
    * module stays electron-free; production passes `applyStartOnLogin` from
@@ -205,7 +223,7 @@ export class Coordinator {
   private readonly store: StateStore;
   private readonly core: BotCore;
   private readonly panelStore: PanelStore;
-  private readonly createDiscordAdapter: (token: string) => DiscordAdapter;
+  private readonly createDiscordAdapter: CoordinatorDeps["createDiscordAdapter"];
   private readonly applyStartOnLogin: (enabled: boolean) => void;
   private readonly log: Logger;
   private readonly now: () => number;
@@ -215,7 +233,7 @@ export class Coordinator {
   private discord?: DiscordAdapter;
   private scheduler?: RefreshScheduler;
 
-  private discordHealth: Level = "down";
+  private discordStart: DiscordStart = "notRunning";
   /**
    * The pending Discord start retry, if any. Armed when a start fails for a
    * reason waiting can fix; cleared by a stop or reset, which also move the
@@ -223,14 +241,19 @@ export class Coordinator {
    */
   private discordRetry?: { handle: unknown; attempt: number };
   /**
-   * Set when the adapter reports a failed channel send (e.g. the bot lacks
-   * permission to post in the control channel). The gateway can be connected
-   * while posting fails, so this degrades the Discord row independently of
-   * {@link discordHealth}. Cleared when the adapter (re)starts cleanly.
+   * The Discord health the current adapter last reported (gateway, channels
+   * refusing posts, a failed send, paused panel edits). The adapter works it
+   * out and the Discord row renders it while the adapter is starting or
+   * running; the coordinator keeps no rule or copy of its own. Cleared before
+   * each adapter is created, so what an adapter reports during its own start
+   * (its first reconcile) survives it, and when an adapter is let go of.
    */
-  private discordPostError?: string;
-  /** Whether {@link discordPostError} degrades the row, or is only a note. */
-  private discordPostErrorDegrades = true;
+  private discordAdapterHealth?: DiscordHealth;
+  /**
+   * Moved each time an adapter is created or let go of: a health report from
+   * an adapter that is no longer the current one is dropped.
+   */
+  private discordGeneration = 0;
   /**
    * Set while the operator must sign in with Steam again (bot-core's
    * `authRenewalNeeded`); cleared when a refresh or renewal lands new
@@ -448,19 +471,27 @@ export class Coordinator {
     await this.stopDiscord("left by a failed start");
     if (epoch !== this.teardownEpoch) return;
     try {
-      this.discord = this.createDiscordAdapter(discordToken);
+      this.discordStart = "starting";
+      this.discordAdapterHealth = undefined;
+      const generation = ++this.discordGeneration;
+      this.discord = this.createDiscordAdapter(discordToken, (health) =>
+        this.onDiscordHealth(generation, health),
+      );
       await this.discord.start();
-      this.discordHealth = "online";
-      this.discordPostError = undefined;
+      this.discordStart = "running";
       this.online = true;
       if (attempt > 0)
         this.log.info({ attempt }, "coordinator: discord adapter started on a retry");
     } catch (err) {
-      this.discordHealth = "down";
+      // The failed adapter's health is no longer the row: the start's outcome is.
+      this.discordGeneration += 1;
+      this.discordAdapterHealth = undefined;
       if (!isRetryableDiscordStartError(err)) {
+        this.discordStart = "tokenRefused";
         this.log.error({ err }, "coordinator: discord adapter start failed; the token was refused");
         return;
       }
+      this.discordStart = "retrying";
       const delayMs = discordRetryDelayMs(attempt, this.random());
       this.log.error(
         { err, attempt: attempt + 1, retryInMs: delayMs },
@@ -507,12 +538,17 @@ export class Coordinator {
     await this.stopDiscord("coordinator stopping");
     // Cleared with the adapter it stands for, whatever bot-core's stop does.
     this.online = false;
+    this.discordStart = "notRunning";
     await this.core.stop();
     this.started = false;
   }
 
   /** Stop the discord adapter held, if any, and let go of it. Never throws. */
   private async stopDiscord(why: string): Promise<void> {
+    // What the adapter let go of reports is no longer the row, even a report
+    // made while it stops.
+    this.discordGeneration += 1;
+    this.discordAdapterHealth = undefined;
     const held = this.discord;
     if (!held) return;
     this.discord = undefined;
@@ -636,7 +672,6 @@ export class Coordinator {
     // 5. Reset in-memory health and notify the tray immediately. Servers and
     // push follow bot-core, which the reset has stopped.
     this.steamRenewal = undefined;
-    this.discordHealth = "down";
     this.emitStatus();
     this.log.info({}, "coordinator: reset to vanilla state");
   }
@@ -656,22 +691,13 @@ export class Coordinator {
   }
 
   /**
-   * Record a failed Discord send reported by the adapter and refresh the tray.
-   * A permission/access error gets an actionable caption pointing at the likely
-   * fix (the bot's channel permissions); anything else is reported generically.
-   * Discord's 30046 edit cap reads as a note, without degrading the row, when
-   * the adapter rebuilt the panels (nothing is left stale).
+   * The adapter of `generation` reported its Discord health (its
+   * `onHealthChanged`): keep it for the Discord row and refresh the tray,
+   * unless that adapter has been let go of since.
    */
-  reportDiscordPostError(info: PostErrorInfo): void {
-    this.discordPostErrorDegrades = !(info.editCap && info.panelsRebuilt);
-    this.discordPostError = info.permission
-      ? "connected, but can't post — check the bot's channel permissions"
-      : info.editCap
-        ? info.panelsRebuilt
-          ? "connected · Discord limited panel edits; panels were rebuilt"
-          : "connected, but Discord is limiting panel edits — panels update less often for now"
-        : "connected, but a message failed to send";
-    this.log.warn({ ...info }, "discord post failed");
+  private onDiscordHealth(generation: number, health: DiscordHealth): void {
+    if (generation !== this.discordGeneration) return;
+    this.discordAdapterHealth = health;
     this.emitStatus();
   }
 
@@ -688,24 +714,7 @@ export class Coordinator {
     const push = this.core.getPushHealth();
     rows.push(pushStatusRow(push));
 
-    // A post failure (e.g. missing channel permission) degrades the row even when
-    // the gateway is connected: the bot is online but can't do its job. A note
-    // (panels rebuilt after Discord's edit cap) only replaces the caption, and
-    // only while the gateway is connected.
-    const failure = this.discordPostErrorDegrades ? this.discordPostError : undefined;
-    const note =
-      !this.discordPostErrorDegrades && this.discordHealth === "online"
-        ? this.discordPostError
-        : undefined;
-    rows.push({
-      id: "discord",
-      level: failure ? "idle" : this.discordHealth,
-      label: "Discord gateway",
-      caption:
-        failure ??
-        note ??
-        captionFor(this.discordHealth, "connected", "reconnecting…", "disconnected"),
-    });
+    rows.push(discordStatusRow(this.discordStart, this.discordAdapterHealth));
 
     // Only while a renewal is needed: an expiring sign-in still works (idle),
     // an expired or refused one has cut Conduit off from its servers (down).
@@ -919,6 +928,47 @@ function serverStatusRow(server: { id: string; name: string }, status: ServerSta
     label: server.name || "Rust server",
     caption: captionFor(level, "connected", idle, "disconnected"),
   };
+}
+
+/**
+ * The tray's Discord row. While the adapter is starting or running it is the
+ * adapter's own health, level and caption as the adapter worked them out (a
+ * channel refusing posts is amber even with the gateway connected: the bot is
+ * online but cannot do its job). Otherwise it is what only the coordinator
+ * knows: the start failed and is retrying, the token was refused, or nothing
+ * is running.
+ */
+export function discordStatusRow(start: DiscordStart, health?: DiscordHealth): StatusRow {
+  const row = (level: Level, caption: string): StatusRow => ({
+    id: "discord",
+    level,
+    label: "Discord",
+    caption,
+  });
+  switch (start) {
+    case "starting":
+    case "running":
+      if (health) return row(discordLevel(health), health.caption);
+      return start === "starting" ? row("idle", "connecting…") : row("online", "connected");
+    case "retrying":
+      return row("down", "can't reach Discord · retrying");
+    case "tokenRefused":
+      return row("down", "Discord refused the bot token · set up the bot again");
+    case "notRunning":
+      return row("down", "not running");
+  }
+}
+
+/** The tray level for the adapter's Discord health. */
+function discordLevel(health: DiscordHealth): Level {
+  switch (health.level) {
+    case "ok":
+      return "online";
+    case "degraded":
+      return "idle";
+    case "down":
+      return "down";
+  }
 }
 
 /** Pick a caption for a level. */
