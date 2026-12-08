@@ -1,6 +1,6 @@
 {
   "name": "@conduit/rustplus-client",
-  "version": "2026.11.0",
+  "version": "2026.12.0",
   "license": "MIT",
   "description": "WebSocket protocol client for a single authenticated Rust+ connection.",
   "type": "module",

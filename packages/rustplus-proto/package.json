@@ -1,6 +1,6 @@
 {
   "name": "@conduit/rustplus-proto",
-  "version": "2026.11.0",
+  "version": "2026.12.0",
   "license": "MIT",
   "description": "Generated Rust+ protobuf types and a thin encode/decode codec.",
   "type": "module",

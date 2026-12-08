@@ -1,6 +1,6 @@
 {
   "name": "@conduit/desktop",
-  "version": "2026.11.0",
+  "version": "2026.12.0",
   "license": "MIT",
   "private": true,
   "description": "Electron shell (the shipped .exe): headless coordinator + bootstrap wizard.",

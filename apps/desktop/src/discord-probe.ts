@@ -96,7 +96,7 @@ const OVERWRITE_MEMBER = 1;
 const DEFAULT_TIMEOUT_MS = 15_000;
 
 /** Discord asks API clients to identify themselves as `DiscordBot (url, version)`. */
-const USER_AGENT = "DiscordBot (conduit-desktop, 2026.11.0)";
+const USER_AGENT = "DiscordBot (conduit-desktop, 2026.12.0)";
 
 /** A Discord snowflake id: a 17–20 digit number. */
 const SNOWFLAKE = /^\d{17,20}$/;
