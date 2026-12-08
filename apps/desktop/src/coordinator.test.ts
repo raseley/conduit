@@ -31,7 +31,7 @@ import {
   type Logger,
 } from "./coordinator.js";
 import type { StatusSnapshot } from "./ipc-contract.js";
-import { FakeSecretBox } from "./secret-box.js";
+import { FakeSecretBox, type DecryptedSecret } from "./secret-box.js";
 import { START_FAILED_MESSAGE, type StartFailureCause } from "./start-failure.js";
 import {
   CredentialsUnreadableError,
@@ -2433,10 +2433,10 @@ describe("Coordinator start with saved data that cannot be loaded (real store an
   /** A box that cannot decrypt while its key is lost, as `safeStorage` without its key. */
   class LosableKeyBox extends FakeSecretBox {
     keyLost = false;
-    override decrypt(ciphertext: Buffer): string {
+    override async decrypt(ciphertext: Buffer): Promise<DecryptedSecret> {
       if (this.keyLost) {
         throw new Error(
-          "Error while decrypting the ciphertext provided to safeStorage.decryptString.",
+          "Error while decrypting the ciphertext provided to safeStorage.decryptStringAsync.",
         );
       }
       return super.decrypt(ciphertext);

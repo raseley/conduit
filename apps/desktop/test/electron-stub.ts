@@ -15,11 +15,18 @@
 
 const noop = (): void => {};
 
-/** A do-nothing safeStorage so `SafeStorageSecretBox` can be imported (not used). */
+/**
+ * A do-nothing safeStorage so `SafeStorageSecretBox` can be imported. Only the
+ * async methods it calls are here: the synchronous ones are deprecated
+ * (Electron 45), and leaving them out means no test can come to depend on them.
+ */
 export const safeStorage = {
-  isEncryptionAvailable: () => false,
-  encryptString: (s: string) => Buffer.from(s),
-  decryptString: (b: Buffer) => b.toString("utf8"),
+  isAsyncEncryptionAvailable: async (): Promise<boolean> => false,
+  encryptStringAsync: async (s: string): Promise<Buffer> => Buffer.from(s),
+  decryptStringAsync: async (b: Buffer) => ({
+    result: b.toString("utf8"),
+    shouldReEncrypt: false,
+  }),
 };
 
 export const app = {

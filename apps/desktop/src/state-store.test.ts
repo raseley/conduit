@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -12,7 +12,7 @@ import {
   SecureStorageUnavailableError,
   StateFileUnreadableError,
 } from "./state-store.js";
-import { FakeSecretBox } from "./secret-box.js";
+import { FakeSecretBox, type DecryptedSecret } from "./secret-box.js";
 
 async function tmpDir(): Promise<string> {
   return fs.mkdtemp(path.join(os.tmpdir(), "conduit-store-"));
@@ -57,7 +57,7 @@ const PUSHOVER = {
 /** Decrypt `credentials.bin` in `dir` (written through a {@link FakeSecretBox}). */
 async function readSecrets(dir: string): Promise<Record<string, any>> {
   const cipher = await fs.readFile(path.join(dir, "credentials.bin"));
-  return JSON.parse(new FakeSecretBox().decrypt(cipher)) as Record<string, any>;
+  return JSON.parse((await new FakeSecretBox().decrypt(cipher)).plaintext) as Record<string, any>;
 }
 
 /**
@@ -65,16 +65,16 @@ async function readSecrets(dir: string): Promise<Record<string, any>> {
  * `safeStorage` cannot once the data folder's `Local State` key is lost.
  */
 class LostKeyBox extends FakeSecretBox {
-  override decrypt(): string {
-    throw new Error("Error while decrypting the ciphertext provided to safeStorage.decryptString.");
+  override async decrypt(): Promise<DecryptedSecret> {
+    throw new Error(
+      "Error while decrypting the ciphertext provided to safeStorage.decryptStringAsync.",
+    );
   }
 }
 
 /** A box with no OS secure storage behind it. */
 function unavailableBox(): FakeSecretBox {
-  const box = new FakeSecretBox();
-  Object.defineProperty(box, "isAvailable", { value: () => false });
-  return box;
+  return Object.assign(new FakeSecretBox(), { available: false });
 }
 
 /** Save credentials, a paired server, a device and a handled push id in `dir`. */
@@ -507,9 +507,7 @@ describe("PersistentStateStore", { timeout: REAL_FS_TIMEOUT_MS }, () => {
   });
 
   it("refuses a new player token or Pushover key when the SecretBox is unavailable, writing no plaintext", async () => {
-    const unavailable = new FakeSecretBox();
-    Object.defineProperty(unavailable, "isAvailable", { value: () => false });
-    const s = new PersistentStateStore({ dataDir: dir, secretBox: unavailable });
+    const s = new PersistentStateStore({ dataDir: dir, secretBox: unavailableBox() });
     await s.load();
 
     await expect(s.upsertServer(makeServer("srv-a"))).rejects.toThrow(
@@ -541,10 +539,7 @@ describe("PersistentStateStore", { timeout: REAL_FS_TIMEOUT_MS }, () => {
   });
 
   it("refuses to persist credentials when the SecretBox is unavailable", async () => {
-    const unavailable = new FakeSecretBox();
-    // Override availability.
-    Object.defineProperty(unavailable, "isAvailable", { value: () => false });
-    const s = new PersistentStateStore({ dataDir: dir, secretBox: unavailable });
+    const s = new PersistentStateStore({ dataDir: dir, secretBox: unavailableBox() });
     await s.load();
     await expect(s.setCredentials(makeCreds())).rejects.toThrow(/secure storage/i);
   });
@@ -780,7 +775,9 @@ describe(
 
       expect(failure).toBeInstanceOf(CredentialsUnreadableError);
       expect(failure).toMatchObject({ name: "CredentialsUnreadableError", reason: "decrypt" });
-      expect(((failure as Error).cause as Error).message).toContain("safeStorage.decryptString");
+      expect(((failure as Error).cause as Error).message).toContain(
+        "safeStorage.decryptStringAsync",
+      );
       expect(await filesIn(dir)).toEqual(before);
       // Nothing of the unread files is taken into memory either.
       expect(store.listServers()).toEqual([]);
@@ -802,7 +799,10 @@ describe(
     });
 
     it("fails the load when credentials.bin decrypts to JSON that is not the saved document", async () => {
-      await fs.writeFile(path.join(dir, "credentials.bin"), new FakeSecretBox().encrypt("[1,2,3]"));
+      await fs.writeFile(
+        path.join(dir, "credentials.bin"),
+        await new FakeSecretBox().encrypt("[1,2,3]"),
+      );
       const before = await filesIn(dir);
       const store = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
 
@@ -954,6 +954,430 @@ describe(
       expect(store.listServers()).toEqual([]);
       expect(await store.getCredentials()).toBeUndefined();
       expect(Object.keys(await filesIn(dir)).sort()).toEqual(["state.json"]);
+    });
+  },
+);
+
+/** A logger that keeps what it was told, to check what the store logged. */
+function recordingLogger() {
+  const lines: { level: string; msg?: string }[] = [];
+  const at =
+    (level: string) =>
+    (_obj: unknown, msg?: string): void => {
+      lines.push({ level, msg });
+    };
+  return {
+    lines,
+    logger: { debug: at("debug"), info: at("info"), warn: at("warn"), error: at("error") },
+  };
+}
+
+/** A rename seam that records each target's file name, then renames. */
+function recordingRename(inner: (from: string, to: string) => Promise<void> = fs.rename) {
+  const renamed: string[] = [];
+  return {
+    renamed,
+    rename: async (from: string, to: string): Promise<void> => {
+      renamed.push(path.basename(to));
+      await inner(from, to);
+    },
+  };
+}
+
+/** A box that counts its encryptions. */
+class CountingBox extends FakeSecretBox {
+  encryptions = 0;
+  override async encrypt(plaintext: string): Promise<Buffer> {
+    this.encryptions += 1;
+    return super.encrypt(plaintext);
+  }
+}
+
+/** A box whose availability answer waits until the test opens its gate. */
+class GatedBox extends FakeSecretBox {
+  private gate?: Promise<void>;
+  private release?: () => void;
+  close(): void {
+    this.gate = new Promise((resolve) => {
+      this.release = resolve;
+    });
+  }
+  open(): void {
+    this.release?.();
+    this.gate = undefined;
+  }
+  override async isAvailable(): Promise<boolean> {
+    if (this.gate) await this.gate;
+    return super.isAvailable();
+  }
+}
+
+// Electron's safeStorage answers asynchronously; a write must still show in
+// memory at once, as bot-core's read-change-write setters rely on.
+describe("PersistentStateStore: an asynchronous SecretBox", { timeout: REAL_FS_TIMEOUT_MS }, () => {
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await tmpDir();
+  });
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it("a write shows in reads before its save settles", async () => {
+    const s = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+    await s.load();
+
+    const saving = s.setConfig({ ...s.getConfig(), controlChannelId: "c" });
+    expect(s.getConfig().controlChannelId).toBe("c");
+    await saving;
+  });
+
+  it("never waits on the box before applying a write, so two read-change-writes both keep", async () => {
+    const box = new GatedBox();
+    const s = new PersistentStateStore({ dataDir: dir, secretBox: box });
+    await s.load();
+
+    box.close();
+    const first = s.setConfig({ ...s.getConfig(), controlChannelId: "chan-1" });
+    expect(s.getConfig().controlChannelId).toBe("chan-1");
+    const second = s.setConfig({ ...s.getConfig(), loggingChannelId: "log-1" });
+    expect(s.getConfig()).toMatchObject({ controlChannelId: "chan-1", loggingChannelId: "log-1" });
+    box.open();
+    await Promise.all([first, second]);
+
+    expect(s.getConfig()).toMatchObject({ controlChannelId: "chan-1", loggingChannelId: "log-1" });
+    const fresh = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+    await fresh.load();
+    expect(fresh.getConfig()).toMatchObject({
+      controlChannelId: "chan-1",
+      loggingChannelId: "log-1",
+    });
+  });
+
+  it("refuses every secret change when the box is unavailable at load, leaving memory as it was in the same turn", async () => {
+    const s = new PersistentStateStore({ dataDir: dir, secretBox: unavailableBox() });
+    await s.load();
+
+    const pairing = s.upsertServer(makeServer("srv-a"));
+    expect(s.getServer("srv-a")).toBeUndefined();
+    await expect(pairing).rejects.toBeInstanceOf(SecureStorageUnavailableError);
+
+    const pushover = s.setConfig({ ...s.getConfig(), pushover: PUSHOVER });
+    expect(s.getConfig().pushover).toBeUndefined();
+    await expect(pushover).rejects.toBeInstanceOf(SecureStorageUnavailableError);
+
+    const signIn = s.setCredentials(makeCreds());
+    expect(await s.getCredentials()).toBeUndefined();
+    await expect(signIn).rejects.toBeInstanceOf(SecureStorageUnavailableError);
+
+    // Non-secret changes still save, and nothing secret reaches the disk.
+    await s.addPersistentIds(["push-1"]);
+    const stateText = await fs.readFile(path.join(dir, "state.json"), "utf8");
+    expect(stateText).toContain("push-1");
+    expect(stateText).not.toMatch(/PLAYER_TOKEN_SECRET|PUSHOVER_|DISCORD_BOT_TOKEN_SECRET/);
+    expect(await fs.readdir(dir)).not.toContain("credentials.bin");
+  });
+
+  it("refuses a secret change when the box went away after load, changing no file", async () => {
+    await seedSavedData(dir);
+    const box = new FakeSecretBox();
+    const s = new PersistentStateStore({ dataDir: dir, secretBox: box });
+    await s.load();
+    const before = await readBack(s);
+    const filesBefore = await filesIn(dir);
+
+    box.available = false;
+    await expect(s.setCredentials(otherCreds())).rejects.toBeInstanceOf(
+      SecureStorageUnavailableError,
+    );
+
+    expect(await readBack(s)).toEqual(before);
+    expect(await filesIn(dir)).toEqual(filesBefore);
+
+    // A non-secret write still saves.
+    await s.addPersistentIds(["push-2"]);
+    expect(await s.getPersistentIds()).toEqual(["push-1", "push-2"]);
+
+    // The store now knows: the next secret change is refused before it shows.
+    const pairing = s.upsertServer(makeServer("srv-b"));
+    expect(s.getServer("srv-b")).toBeUndefined();
+    await expect(pairing).rejects.toBeInstanceOf(SecureStorageUnavailableError);
+    expect((await readSecrets(dir)).credentials).toEqual(makeCreds());
+  });
+
+  it("refuses a change that only removes a secret when the box went away after load, changing no file", async () => {
+    await seedSavedData(dir);
+    const box = new FakeSecretBox();
+    const s = new PersistentStateStore({ dataDir: dir, secretBox: box });
+    await s.load();
+    await s.setConfig({ ...s.getConfig(), pushover: PUSHOVER });
+    const before = await readBack(s);
+    const filesBefore = await filesIn(dir);
+
+    box.available = false;
+    await expect(s.removeServer("srv-a")).rejects.toBeInstanceOf(SecureStorageUnavailableError);
+    expect(await readBack(s)).toEqual(before);
+    expect(await filesIn(dir)).toEqual(filesBefore);
+
+    // The store knows now, so this one is refused before it shows.
+    const { pushover: _pushover, ...withoutPushover } = s.getConfig();
+    const clearing = s.setConfig(withoutPushover);
+    expect(s.getConfig().pushover).toEqual(PUSHOVER);
+    await expect(clearing).rejects.toBeInstanceOf(SecureStorageUnavailableError);
+    expect(await readBack(s)).toEqual(before);
+    expect(await filesIn(dir)).toEqual(filesBefore);
+
+    const fresh = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+    await fresh.load();
+    expect(fresh.getServer("srv-a")?.playerToken).toBe("PLAYER_TOKEN_SECRET");
+  });
+
+  // An accepted gap (module header): until a save has found the box gone, a
+  // non-secret write made beside a secret one is refused with it.
+  it("refuses a non-secret write made in the same turn as a secret one after the box went away, leaving memory and files as they were", async () => {
+    await seedSavedData(dir);
+    const box = new FakeSecretBox();
+    const s = new PersistentStateStore({ dataDir: dir, secretBox: box });
+    await s.load();
+    const before = await readBack(s);
+    const filesBefore = await filesIn(dir);
+
+    box.available = false;
+    const signIn = s.setCredentials(otherCreds());
+    const pushId = s.addPersistentIds(["push-2"]);
+    await expect(signIn).rejects.toBeInstanceOf(SecureStorageUnavailableError);
+    await expect(pushId).rejects.toBeInstanceOf(SecureStorageUnavailableError);
+
+    expect(await readBack(s)).toEqual(before);
+    expect(await filesIn(dir)).toEqual(filesBefore);
+
+    // Once the store knows, the same non-secret write saves.
+    await s.addPersistentIds(["push-2"]);
+    expect(await s.getPersistentIds()).toEqual(["push-1", "push-2"]);
+  });
+
+  it("saves a secret again once the box is back", async () => {
+    const box = unavailableBox();
+    const s = new PersistentStateStore({ dataDir: dir, secretBox: box });
+    await s.load();
+    await expect(s.setCredentials(makeCreds())).rejects.toBeInstanceOf(
+      SecureStorageUnavailableError,
+    );
+
+    box.available = true;
+    // Any save asks the box again.
+    await s.addPersistentIds(["push-1"]);
+    await s.setCredentials(makeCreds());
+
+    expect(await s.getCredentials()).toEqual(makeCreds());
+    expect((await readSecrets(dir)).credentials).toEqual(makeCreds());
+  });
+
+  it("a refused secret change asks the box again, so the next try saves once it is back", async () => {
+    const box = unavailableBox();
+    const s = new PersistentStateStore({ dataDir: dir, secretBox: box });
+    await s.load();
+
+    box.available = true;
+    // Decided from the answer the load had: refused, and the box is asked again.
+    await expect(s.setCredentials(makeCreds())).rejects.toBeInstanceOf(
+      SecureStorageUnavailableError,
+    );
+    await s.setCredentials(makeCreds());
+
+    expect((await readSecrets(dir)).credentials).toEqual(makeCreds());
+  });
+
+  it("fails the load, changing no file, when the box cannot say whether it is available", async () => {
+    await seedSavedData(dir);
+    const before = await filesIn(dir);
+    const box = new FakeSecretBox();
+    box.isAvailable = async () => {
+      throw new Error("the encryptor did not start");
+    };
+    const s = new PersistentStateStore({ dataDir: dir, secretBox: box });
+
+    await expect(s.load()).rejects.toBeInstanceOf(SecureStorageUnavailableError);
+    expect(await filesIn(dir)).toEqual(before);
+  });
+
+  it("refuses a secret written before load() on an unavailable box, and writes no credentials.bin", async () => {
+    const s = new PersistentStateStore({ dataDir: dir, secretBox: unavailableBox() });
+
+    await expect(s.setCredentials(makeCreds())).rejects.toBeInstanceOf(
+      SecureStorageUnavailableError,
+    );
+
+    expect(await s.getCredentials()).toBeUndefined();
+    expect(await fs.readdir(dir)).not.toContain("credentials.bin");
+  });
+
+  it("saves a secret written before load() on an available box, encrypted", async () => {
+    const s = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+
+    await s.setCredentials(makeCreds());
+
+    const bytes = (await fs.readFile(path.join(dir, "credentials.bin"))).toString("utf8");
+    expect(bytes).not.toContain("STEAM_AUTH_TOKEN_SUPER_SECRET");
+    expect((await readSecrets(dir)).credentials).toEqual(makeCreds());
+  });
+});
+
+// safeStorage may ask for data to be encrypted again (a rotated key); the old
+// bytes still decrypt, so the rewrite is best-effort and the next start retries.
+describe(
+  "PersistentStateStore: a key the box asks to encrypt again",
+  { timeout: REAL_FS_TIMEOUT_MS },
+  () => {
+    let dir: string;
+
+    beforeEach(async () => {
+      dir = await tmpDir();
+    });
+    afterEach(async () => {
+      await fs.rm(dir, { recursive: true, force: true });
+    });
+
+    /** {@link seedSavedData} plus Pushover keys. */
+    async function seedWithPushover(): Promise<void> {
+      await seedSavedData(dir);
+      const s = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+      await s.load();
+      await s.setConfig({ ...s.getConfig(), pushover: PUSHOVER });
+    }
+
+    it("encrypts credentials.bin again at load, touching nothing else", async () => {
+      await seedWithPushover();
+      const box = new CountingBox();
+      box.reEncrypt = true;
+      const { renamed, rename } = recordingRename();
+      const { lines, logger } = recordingLogger();
+      const s = new PersistentStateStore({ dataDir: dir, secretBox: box, rename, logger });
+
+      await s.load();
+
+      expect(renamed).toEqual(["credentials.bin"]);
+      expect(box.encryptions).toBe(1);
+      expect(lines).toContainEqual({
+        level: "info",
+        msg: "credentials.bin encrypted again under the current key",
+      });
+      const fresh = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+      await fresh.load();
+      expect(await fresh.getCredentials()).toEqual(makeCreds());
+      expect(fresh.getServer("srv-a")?.playerToken).toBe("PLAYER_TOKEN_SECRET");
+      expect(fresh.getConfig().pushover).toEqual(PUSHOVER);
+    });
+
+    it("writes nothing on an ordinary load", async () => {
+      await seedWithPushover();
+      const before = await filesIn(dir);
+      const box = new CountingBox();
+      const { renamed, rename } = recordingRename();
+      const s = new PersistentStateStore({ dataDir: dir, secretBox: box, rename });
+
+      await s.load();
+
+      expect(renamed).toEqual([]);
+      expect(box.encryptions).toBe(0);
+      expect(await filesIn(dir)).toEqual(before);
+    });
+
+    it("a rewrite that fails does not fail the load, and the next load tries again", async () => {
+      await seedWithPushover();
+      const before = await filesIn(dir);
+      const faulty = faultyRename();
+      const { renamed, rename } = recordingRename(faulty.rename);
+      const { lines, logger } = recordingLogger();
+      const box = new FakeSecretBox();
+      box.reEncrypt = true;
+      const s = new PersistentStateStore({ dataDir: dir, secretBox: box, rename, logger });
+
+      faulty.failNext();
+      await s.load();
+
+      expect(await s.getCredentials()).toEqual(makeCreds());
+      expect(s.getServer("srv-a")?.playerToken).toBe("PLAYER_TOKEN_SECRET");
+      expect(await filesIn(dir)).toEqual(before);
+      expect(lines.some((line) => line.level === "warn")).toBe(true);
+      // Later writes are accepted.
+      await s.addPersistentIds(["push-2"]);
+      expect(await s.getPersistentIds()).toEqual(["push-1", "push-2"]);
+
+      // Healed: the next load encrypts it again.
+      renamed.length = 0;
+      await s.load();
+      expect(renamed).toEqual(["credentials.bin"]);
+    });
+
+    it("skips the rewrite, writing nothing, when the box is gone by the time it runs", async () => {
+      await seedWithPushover();
+      const before = await filesIn(dir);
+      const box = new CountingBox();
+      box.reEncrypt = true;
+      let asked = 0;
+      // Available for the load's own question only.
+      box.isAvailable = async () => ++asked === 1;
+      const { renamed, rename } = recordingRename();
+      const s = new PersistentStateStore({ dataDir: dir, secretBox: box, rename });
+
+      await s.load();
+
+      expect(asked).toBe(2);
+      expect(box.encryptions).toBe(0);
+      expect(renamed).toEqual([]);
+      expect(await filesIn(dir)).toEqual(before);
+      expect(await s.getCredentials()).toEqual(makeCreds());
+    });
+
+    it("skips the rewrite when a write changed memory after the load asked for it", async () => {
+      await seedWithPushover();
+      const box = new CountingBox();
+      const { renamed, rename } = recordingRename();
+      const s = new PersistentStateStore({ dataDir: dir, secretBox: box, rename });
+      await s.load();
+
+      // Hold the next save at its question to the box, before it writes any
+      // file, so the rewrite the next load asks for queues behind it.
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let asked = 0;
+      box.isAvailable = async () => {
+        if (++asked === 1) await gate;
+        return true;
+      };
+      box.reEncrypt = true;
+      const held = s.addPersistentIds(["push-2"]);
+      const loading = s.load();
+      // The load replaced memory with the files (which lack push-2) and, in the
+      // same turn, queued its rewrite.
+      await vi.waitFor(async () => expect(await s.getPersistentIds()).toEqual(["push-1"]));
+      const later = s.addPersistentIds(["push-3"]);
+      release();
+      await Promise.all([held, loading, later]);
+
+      expect(box.encryptions).toBe(0);
+      expect(renamed).not.toContain("credentials.bin");
+      const fresh = new PersistentStateStore({ dataDir: dir, secretBox: new FakeSecretBox() });
+      await fresh.load();
+      expect(await fresh.getPersistentIds()).toEqual(["push-1", "push-3"]);
+      expect(await fresh.getCredentials()).toEqual(makeCreds());
+      expect(fresh.getConfig().pushover).toEqual(PUSHOVER);
+    });
+
+    it("does not encrypt again after a load that failed", async () => {
+      await seedWithPushover();
+      await fs.writeFile(path.join(dir, "state.json"), "{ not json");
+      const before = await filesIn(dir);
+      const box = new FakeSecretBox();
+      box.reEncrypt = true;
+      const s = new PersistentStateStore({ dataDir: dir, secretBox: box });
+
+      await expect(s.load()).rejects.toBeInstanceOf(StateFileUnreadableError);
+      expect(await filesIn(dir)).toEqual(before);
     });
   },
 );

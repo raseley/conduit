@@ -495,7 +495,9 @@ binary:
   until `clear()`, since a save from the empty document would overwrite them; every write
   shows in memory at once, and one whose save fails is rolled back in memory, as far as the
   files went, unless another write landed while it was pending, which then saves it: the
-  `StateStore` contract),
+  `StateStore` contract; the box's availability is asked at load and at each save, never
+  awaited before a write applies, so every write still shows in memory at once; a load
+  whose decrypt reports a rotated key encrypts `credentials.bin` again, best-effort),
   **`secret-box.ts`** (the `SecretBox` encryption seam +
   `FakeSecretBox`), **`panel-store-bridge.ts`** (`BotCorePanelStore`: persists Discord panel
   message ids through bot-core), **`diagnostics.ts`** (the secret-free "Copy diagnostics"
@@ -555,7 +557,9 @@ Besides `main.ts`, the modules that import `electron` are deliberately thin glue
   stay `.mts` (emitted as `.mjs`): Electron picks ESM vs CJS for a preload by extension
   alone.
 - **`safe-storage-box.ts`** — `SafeStorageSecretBox`, the only module that calls
-  `safeStorage` (DPAPI on Windows); the production `SecretBox`.
+  `safeStorage` (DPAPI on Windows), through the async API (`isAsyncEncryptionAvailable`/
+  `encryptStringAsync`/`decryptStringAsync`; lint refuses the deprecated synchronous
+  methods), used only after app ready; the production `SecretBox`.
 - **`start-on-login.ts`** — guarded wrapper around `app.setLoginItemSettings`; `main.ts`
   injects it into the `Coordinator` as its `applyStartOnLogin` seam. The pure
   `loginItemOptions()` builds the same `path`/`args` for setting and reading the item
