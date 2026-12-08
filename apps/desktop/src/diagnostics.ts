@@ -39,6 +39,11 @@ export interface DiagnosticsInput {
   };
   /** Steam token expiry (ISO) — a timestamp, not a secret. */
   steamTokenExpiresAt?: string;
+  /**
+   * Whether `CONDUIT_DATA_DIR` moved the data folder (a test instance run from
+   * source). A flag only: the folder's path would show the Windows account's name.
+   */
+  dataDirOverridden: boolean;
   /** The push listener: bot-core's health and the connection's last facts (no secrets). */
   push?: PushDiagnostics;
   /** The tail of the rotating log file, already line-split. */
@@ -81,6 +86,9 @@ export function assembleDiagnostics(input: DiagnosticsInput): string {
   lines.push(`credentials:    ${input.counts.hasCredentials ? "present" : "none"}`);
   lines.push(`discord token:  ${input.counts.hasDiscordToken ? "present" : "none"}`);
   lines.push(`steam token expires: ${input.steamTokenExpiresAt ?? "unknown"}`);
+  lines.push(
+    `data folder:    ${input.dataDirOverridden ? "overridden (CONDUIT_DATA_DIR)" : "default"}`,
+  );
   lines.push("");
 
   if (input.push) {

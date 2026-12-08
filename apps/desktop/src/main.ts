@@ -13,6 +13,9 @@
  * dependencies (`safeStorage`, `app.getPath`), open windows, manage the tray, and
  * register the typed IPC handlers that bridge the renderer to the coordinator.
  *
+ * Run from source, `CONDUIT_DATA_DIR` moves the data folder for a test instance
+ * (`data-dir.ts`); {@link runApp} applies it before anything else.
+ *
  * ## ESM/CJS decision
  * The package is `"type": "module"` and `tsc` emits ESM, so the main process is
  * ESM. Electron 28+ runs an ESM main entry directly. The preload is likewise ESM
@@ -27,7 +30,7 @@
 
 import * as os from "node:os";
 import * as path from "node:path";
-import { promises as fs } from "node:fs";
+import { mkdirSync, promises as fs } from "node:fs";
 
 import { app, BrowserWindow, clipboard, dialog, ipcMain, powerMonitor, shell } from "electron";
 
@@ -43,6 +46,13 @@ import { BotCorePanelStore } from "./panel-store-bridge.js";
 import { createLogger, type LogRing } from "./logger.js";
 import { assembleDiagnostics, PushStatusMemory } from "./diagnostics.js";
 import { BOT_AVATAR_PATH } from "./asset-paths.js";
+import {
+  DATA_DIR_ERROR_TITLE,
+  DATA_DIR_OVERRIDDEN_LOG,
+  instanceName,
+  leaveStartOnLoginAlone,
+  prepareDataDir,
+} from "./data-dir.js";
 import { applyStartOnLogin, isHiddenLaunch } from "./start-on-login.js";
 import {
   createStatusWindow,
@@ -113,6 +123,18 @@ import {
 const STALE_SERVER_CHOICE_MESSAGE =
   "That server isn't in the list any more. Click Search again to refresh it.";
 
+/** What {@link DesktopApp} takes besides its data folder. */
+export interface DesktopAppOptions {
+  /** Live Discord checks for the wizard; defaults to the real ones. */
+  discordProbe?: DiscordProbe;
+  /**
+   * The data folder was moved by `CONDUIT_DATA_DIR` (a test instance run from
+   * source): the Windows start-on-login entry is left alone, and the tray
+   * tooltip and the diagnostics say so.
+   */
+  dataDirOverridden?: boolean;
+}
+
 /**
  * The whole running app, assembled. Exported so a future Playwright/E2E harness
  * can drive it; in normal operation `runApp()` wires
@@ -152,10 +174,13 @@ export class DesktopApp {
   private readonly dataDir: string;
   /** Live Discord checks for the wizard (token → application, invite → servers). */
   private readonly discordProbe: DiscordProbe;
+  /** Whether `CONDUIT_DATA_DIR` moved the data folder (see {@link DesktopAppOptions}). */
+  private readonly dataDirOverridden: boolean;
 
-  constructor(dataDir: string, discordProbe: DiscordProbe = createDiscordProbe()) {
+  constructor(dataDir: string, options: DesktopAppOptions = {}) {
     this.dataDir = dataDir;
-    this.discordProbe = discordProbe;
+    this.discordProbe = options.discordProbe ?? createDiscordProbe();
+    this.dataDirOverridden = options.dataDirOverridden ?? false;
   }
 
   /** Build the coordinator + persistence (Electron-backed). */
@@ -165,6 +190,9 @@ export class DesktopApp {
     const { logger, ring } = await createLogger(this.dataDir);
     this.logRing = ring;
     this.log = logger as unknown as Console;
+    // The folder itself is not named: the log's recent lines go into "Copy
+    // diagnostics", and a path shows the Windows account's name.
+    if (this.dataDirOverridden) logger.info({}, DATA_DIR_OVERRIDDEN_LOG);
 
     const secretBox = new SafeStorageSecretBox();
     this.store = new PersistentStateStore({ dataDir: this.dataDir, secretBox });
@@ -196,7 +224,11 @@ export class DesktopApp {
         }),
       // The coordinator mirrors the start-on-login preference into the OS login
       // item: at startup, when it is toggled from the Setup hub, and on reset.
-      applyStartOnLogin,
+      // A test instance on its own data folder only logs it: the login item is
+      // one entry for the whole Windows account, the normal Conduit's.
+      applyStartOnLogin: this.dataDirOverridden
+        ? leaveStartOnLoginAlone(logger)
+        : applyStartOnLogin,
       logger,
     });
 
@@ -288,6 +320,8 @@ export class DesktopApp {
           this.log.info?.({ ok: result.ok, action }, "tray: steam sign-in again finished");
         });
       },
+      // "Conduit (test)" on an overridden data folder, to tell two trays apart.
+      instanceName(this.dataDirOverridden),
     );
     this.tray.create();
     // The "go online" status is emitted during coordinator.start(), before the
@@ -935,6 +969,7 @@ export class DesktopApp {
         hasDiscordToken: Boolean(creds?.discordBotToken),
       },
       steamTokenExpiresAt: creds?.steamTokenExpiresAt,
+      dataDirOverridden: this.dataDirOverridden,
       push: this.pushMemory.diagnostics(this.core.getPushHealth()),
       recentLogLines: this.logRing.lines(),
       generatedAt: Date.now(),
@@ -977,6 +1012,25 @@ function resolveDataDir(): string {
  * under Electron (guarded in the module footer).
  */
 export async function runApp(): Promise<void> {
+  // A test instance's own data folder (`CONDUIT_DATA_DIR`, from source only).
+  // First, and with no `await` before it: the single-instance lock below follows
+  // `userData`, and `userData` has to be set before Electron is ready. Hence
+  // `mkdirSync`.
+  const dataDir = prepareDataDir({
+    env: process.env,
+    isPackaged: app.isPackaged,
+    mkdir: (dir) => void mkdirSync(dir, { recursive: true }),
+    setUserData: (dir) => app.setPath("userData", dir),
+  });
+  if (dataDir.kind === "refused") {
+    // Fail closed: never start on the normal data folder instead. There is no
+    // log to write to yet (it lives in the data folder), so the box is the
+    // whole report; it works before the app is ready.
+    dialog.showErrorBox(DATA_DIR_ERROR_TITLE, dataDir.message);
+    app.quit();
+    return;
+  }
+
   // Single-instance: a second launch focuses the existing instance.
   if (!app.requestSingleInstanceLock()) {
     app.quit();
@@ -984,7 +1038,10 @@ export async function runApp(): Promise<void> {
   }
 
   await app.whenReady();
-  const desktop = new DesktopApp(resolveDataDir());
+  const overridden = dataDir.kind === "overridden";
+  const desktop = new DesktopApp(overridden ? dataDir.dir : resolveDataDir(), {
+    dataDirOverridden: overridden,
+  });
   await desktop.init();
   // Before the start, not after it: the start waits on the network, and a
   // sleep during it leaves sockets the wake has to restart (see watchSleep).

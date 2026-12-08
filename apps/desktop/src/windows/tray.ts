@@ -12,7 +12,9 @@
  * 16px and 32px (scale factors 1 and 2) so high-DPI trays stay crisp; no
  * per-state asset is shipped. Clicking the tray toggles the read-only status
  * window. The tooltip names the worst row ("Conduit — Push notifications:
- * can't reach Google"), from the coordinator's snapshot.
+ * can't reach Google"), from the coordinator's snapshot. A test instance on its
+ * own data folder reads "Conduit (test)" there instead (`instanceName` in
+ * `data-dir.ts`), so two tray icons can be told apart.
  */
 
 import { Tray, Menu, nativeImage, type NativeImage } from "electron";
@@ -62,12 +64,14 @@ export class ConduitTray {
      * notifications; main decides what each runs (`steamSlotRun`).
      */
     private readonly onSignInAgain: (action: SteamSlotAction) => void,
+    /** The name the tooltip starts with: the app's, or a test instance's marked one. */
+    private readonly tooltipName: string = APP_NAME,
   ) {}
 
   /** Create the tray (call once the app is ready). */
   create(): void {
     this.tray = new Tray(buildTrayIcon(this.level));
-    this.tray.setToolTip(APP_NAME);
+    this.tray.setToolTip(this.tooltipName);
     this.tray.on("click", () => this.onShowStatus());
     this.rebuildMenu();
   }
@@ -83,7 +87,7 @@ export class ConduitTray {
     this.offerRetry = offerRetry;
     if (!this.tray) return;
     this.tray.setImage(buildTrayIcon(level));
-    this.tray.setToolTip(`${APP_NAME} — ${caption}`);
+    this.tray.setToolTip(`${this.tooltipName} — ${caption}`);
     if (menuChanged) this.rebuildMenu();
   }
 
