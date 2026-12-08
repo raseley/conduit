@@ -120,5 +120,21 @@ export default tseslint.config(
     ["electron", "discord.js"],
   ),
   layerBoundary("packages/discord", ["@conduit/bot-core"], ["electron"]),
+  {
+    // Electron 45 deprecated safeStorage's synchronous methods. Lint has no type
+    // information here (so no @typescript-eslint/no-deprecated): name them instead.
+    files: ["apps/desktop/{src,test}/**/*.{ts,mts,cts}"],
+    rules: {
+      "no-restricted-properties": [
+        "error",
+        ...["encryptString", "decryptString", "isEncryptionAvailable"].map((property) => ({
+          object: "safeStorage",
+          property,
+          message:
+            "Deprecated in Electron 45; use the async method (isAsyncEncryptionAvailable / encryptStringAsync / decryptStringAsync, in safe-storage-box.ts).",
+        })),
+      ],
+    },
+  },
   prettier,
 );

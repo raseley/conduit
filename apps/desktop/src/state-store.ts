@@ -35,6 +35,19 @@
  * as it was) and never falls back to plaintext; changes to non-secret state
  * still save.
  *
+ * The box is asked whether it is available at load, at the start of every save
+ * and after a refused change. A write decides from that last answer, because it
+ * must change memory at once. If the box went away since, the save refuses
+ * before it writes anything (a secret added, changed or removed alike), and
+ * memory goes back as for any failed save. In that window a non-secret write
+ * made while the refused secret change's save is pending is refused with it
+ * (its save carries the secret) and goes back too; Electron does not take the
+ * box away on Windows once the app is ready, so that gap is accepted. When
+ * decrypting at load says the key rotated (`shouldReEncrypt`), `credentials.bin`
+ * is encrypted again once, at the end of that load. This is best-effort: the old
+ * file still decrypts, a failure is logged, and the next start tries again. Data
+ * the old synchronous `safeStorage` wrote needs no migration.
+ *
  * ## A write that fails to save is taken back.
  * A write changes memory at once (reads show it while its save is pending,
  * which bot-core's read-change-write setters rely on) and then saves. When the
@@ -70,6 +83,7 @@ import * as path from "node:path";
 
 import type {
   AppConfig,
+  Logger,
   PairedEntity,
   PairedServer,
   PushoverConfig,
@@ -78,7 +92,7 @@ import type {
 } from "@conduit/bot-core";
 import { capPersistentIds, defaultAppConfig } from "@conduit/bot-core";
 
-import type { SecretBox } from "./secret-box.js";
+import type { DecryptedSecret, SecretBox } from "./secret-box.js";
 
 /** The in-memory document: everything bot-core reads, secrets included. */
 interface StateDocument {
@@ -297,7 +311,16 @@ export interface PersistentStateStoreOptions {
   secretBox: SecretBox;
   /** Rename seam for the atomic write (tests inject failures). Defaults to `fs.rename`. */
   rename?: (from: string, to: string) => Promise<void>;
+  /** Where the store logs what it does on its own (a key-rotation rewrite). Defaults to silent. */
+  logger?: Logger;
 }
+
+const noopLogger: Logger = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+};
 
 /**
  * File-backed {@link StateStore}. Non-secret state in `state.json`; credentials,
@@ -338,10 +361,19 @@ export class PersistentStateStore implements StateStore {
    * puts memory back only if nothing changed it since its own write.
    */
   private revision = 0;
+  /**
+   * The box's last answer to `isAvailable()`: asked at load, at the start of
+   * every save and after a refused change; `undefined` until first asked.
+   * `commit()` reads it because a write must show in memory at once (the
+   * `StateStore` contract), so it cannot wait for the box.
+   */
+  private secureStorage?: boolean;
+  private readonly log: Logger;
 
   constructor(opts: PersistentStateStoreOptions) {
     this.dataDir = opts.dataDir;
     this.secretBox = opts.secretBox;
+    this.log = opts.logger ?? noopLogger;
     this.rename = opts.rename ?? ((from, to) => fs.rename(from, to));
     this.statePath = path.join(this.dataDir, STATE_FILE);
     this.credentialsPath = path.join(this.dataDir, CREDENTIALS_FILE);
@@ -356,17 +388,22 @@ export class PersistentStateStore implements StateStore {
    * when there are saved secrets and no secure storage to decrypt them with,
    * {@link SecureStorageUnavailableError}. Both files are read before anything
    * in memory changes, and a failed load writes and removes nothing, not even
-   * the temp files an earlier run left behind.
+   * the temp files an earlier run left behind. A load whose decrypt says the key
+   * rotated then encrypts `credentials.bin` again, best-effort (module header).
    */
   async load(): Promise<void> {
+    /** Set when the box asked for `credentials.bin` to be encrypted again: this load's revision. */
+    let reEncryptAt: number | undefined;
     try {
       await fs.mkdir(this.dataDir, { recursive: true });
-      const secrets = await this.readSecrets();
+      const available = await this.refreshAvailability();
+      const { secrets, shouldReEncrypt } = await this.readSecrets(available);
       const state = await this.readState();
       // Only once both files were read: a load that fails removes nothing.
       await this.removeStaleTempFiles();
       this.loadFailure = undefined;
       this.revision += 1;
+      if (shouldReEncrypt) reEncryptAt = this.revision;
       this.credentials = secrets.credentials;
       this.persistedSecrets = JSON.stringify(secrets);
       this.persistedState = undefined;
@@ -378,35 +415,52 @@ export class PersistentStateStore implements StateStore {
       throw err;
     }
     this.loaded = true;
+    if (reEncryptAt !== undefined) {
+      const loadRevision = reEncryptAt;
+      await this.enqueue(() => this.reEncryptSecrets(loadRevision)).catch((err: unknown) =>
+        this.log.warn(
+          { err: (err as Error | undefined)?.name },
+          "credentials.bin could not be encrypted again under the new key; the next start tries again",
+        ),
+      );
+    }
   }
 
-  /** The secrets in `credentials.bin`; none when there is no such file. */
-  private async readSecrets(): Promise<SecretsDocument> {
+  /**
+   * The secrets in `credentials.bin`, and whether the box asked for them to be
+   * encrypted again; none when there is no such file.
+   */
+  private async readSecrets(
+    available: boolean,
+  ): Promise<{ secrets: SecretsDocument; shouldReEncrypt: boolean }> {
     let cipher: Buffer;
     try {
       cipher = await fs.readFile(this.credentialsPath);
     } catch (err) {
-      if (isNotFound(err)) return emptySecrets();
+      if (isNotFound(err)) return { secrets: emptySecrets(), shouldReEncrypt: false };
       throw new CredentialsUnreadableError("read", { cause: err });
     }
     // Said apart from a failed decrypt: the file may be fine, and a reset
     // would not help (nothing could be saved afterwards either).
-    if (!this.secretBox.isAvailable()) throw new SecureStorageUnavailableError();
-    let plaintext: string;
+    if (!available) throw new SecureStorageUnavailableError();
+    let decrypted: DecryptedSecret;
     try {
-      plaintext = this.secretBox.decrypt(cipher);
+      decrypted = await this.secretBox.decrypt(cipher);
     } catch (err) {
       throw new CredentialsUnreadableError("decrypt", { cause: err });
     }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(plaintext);
+      parsed = JSON.parse(decrypted.plaintext);
     } catch {
       // No cause: the SyntaxError's message quotes the decrypted text.
       throw new CredentialsUnreadableError("format");
     }
     if (!isSecretsShape(parsed)) throw new CredentialsUnreadableError("format");
-    return secretsDocument(parsed.credentials, parsed.serverSecrets ?? {}, parsed.pushover);
+    return {
+      secrets: secretsDocument(parsed.credentials, parsed.serverSecrets ?? {}, parsed.pushover),
+      shouldReEncrypt: decrypted.shouldReEncrypt,
+    };
   }
 
   /** What `state.json` holds; `undefined` when there is no such file. */
@@ -564,26 +618,34 @@ export class PersistentStateStore implements StateStore {
 
   /**
    * Apply `change` to the in-memory state, then save: the one way every write
-   * takes. A change that touches a secret while the {@link SecretBox} is
-   * unavailable is undone and refused with {@link SecureStorageUnavailableError},
-   * leaving memory as it was: secrets are never written in plaintext. A save
-   * that fails puts memory back to what was last saved, unless another change
-   * (a write, `clear`, `load`) was made since this one; see the module header.
+   * takes. Nothing is awaited before the change is applied, so the write shows
+   * in reads at once (the `StateStore` contract). A change that touches a secret
+   * while the {@link SecretBox} was last found unavailable is undone, in the
+   * same turn, and refused with {@link SecureStorageUnavailableError}, leaving
+   * memory as it was: secrets are never written in plaintext. When the box has
+   * not been asked yet (a write before `load()`) or said yes, the save decides:
+   * it asks again and, if the box is gone and the secrets would change at all,
+   * refuses before writing anything. A save that fails puts
+   * memory back to what was last saved, unless another change (a write,
+   * `clear`, `load`) was made since this one; see the module header.
    */
   private async commit(change: () => void): Promise<void> {
     this.refuseAfterFailedLoad();
-    if (this.secretBox.isAvailable()) {
-      change();
-    } else {
-      // Only without the box can a change be refused, so only then is a copy kept.
+    if (this.secureStorage === false) {
+      // Only a known "no" can refuse a change here, so only then is a copy kept.
       const before = { doc: structuredClone(this.doc), credentials: this.credentials };
       const secretsBefore = JSON.stringify(secretsOf(this.doc, this.credentials));
       change();
       if (JSON.stringify(secretsOf(this.doc, this.credentials)) !== secretsBefore) {
+        // Memory goes back in the same turn: nothing reads the refused change.
         this.doc = before.doc;
         this.credentials = before.credentials;
+        // Ask again, so a try after the box came back can save.
+        await this.refreshAvailability();
         throw new SecureStorageUnavailableError();
       }
+    } else {
+      change();
     }
     const mine = ++this.revision;
     try {
@@ -608,13 +670,42 @@ export class PersistentStateStore implements StateStore {
    */
   private save(): Promise<void> {
     if (this.loadFailure !== undefined) return Promise.reject(this.loadFailure);
+    return this.enqueue(() => this.writeFiles());
+  }
+
+  /** Run `task` after every file write already queued; file writes run one at a time. */
+  private enqueue(task: () => Promise<void>): Promise<void> {
     const next = this.saving
       .catch(() => {
         // The earlier save's failure was reported to its own caller.
       })
-      .then(() => this.writeFiles());
+      .then(task);
     this.saving = next;
     return next;
+  }
+
+  /** Ask the box whether it is available, and keep the answer for `commit()`. Fails closed. */
+  private async refreshAvailability(): Promise<boolean> {
+    const available = await this.secretBox.isAvailable().catch(() => false);
+    this.secureStorage = available;
+    return available;
+  }
+
+  /**
+   * Encrypt again what `credentials.bin` already holds (the box asked for it at
+   * load). Touches no memory, no revision, no `saved` and not `state.json`.
+   * Skipped if anything changed memory since that load (a write, `clear()` or
+   * another load: what was read may no longer be what should be on disk); the
+   * next start tries again. Never writes plaintext: skipped while the box is
+   * unavailable.
+   */
+  private async reEncryptSecrets(loadRevision: number): Promise<void> {
+    if (this.revision !== loadRevision) return;
+    if (!(await this.refreshAvailability())) return;
+    // persistedSecrets changes only after a write succeeds: it is what the file holds.
+    const cipher = await this.secretBox.encrypt(this.persistedSecrets);
+    await atomicWrite(this.credentialsPath, cipher, this.rename);
+    this.log.info({}, "credentials.bin encrypted again under the current key");
   }
 
   /**
@@ -623,6 +714,9 @@ export class PersistentStateStore implements StateStore {
    * the current secrets. Adding a secret takes the first write, removing one the
    * last, so a crash in between never leaves `state.json` naming a server whose
    * player token is lost. A file whose content is unchanged is not rewritten.
+   * The box is asked first whether it is available; the answer is kept for the
+   * next `commit()`, and when it is no and the secrets would change at all
+   * (added, changed or removed), the save is refused before any file is written.
    */
   private async writeFiles(): Promise<void> {
     if (!this.loaded) {
@@ -630,12 +724,22 @@ export class PersistentStateStore implements StateStore {
       // but ensure the directory exists.
       await fs.mkdir(this.dataDir, { recursive: true });
     }
+    const available = await this.refreshAvailability();
+    // Read after the last await: the save carries every change made before it starts.
     const doc = structuredClone(this.doc);
     const credentials = this.credentials;
     const secrets = secretsOf(doc, credentials);
     const previous = JSON.parse(this.persistedSecrets) as SecretsDocument;
     const union = unionSecrets(previous, secrets);
-    await this.writeSecrets(union);
+    // Refuse before any file is written if either credentials.bin write below
+    // would need the box: a change that only removes a secret leaves the union
+    // as it was, and would otherwise reach state.json before the last write
+    // refuses it.
+    const secretsChange =
+      JSON.stringify(union) !== this.persistedSecrets ||
+      JSON.stringify(secrets) !== this.persistedSecrets;
+    if (!available && secretsChange) throw new SecureStorageUnavailableError();
+    await this.writeSecrets(union, available);
     const stateFile = stateFileOf(doc);
     const state = JSON.stringify(stateFile, null, 2);
     if (state !== this.persistedState) {
@@ -646,15 +750,16 @@ export class PersistentStateStore implements StateStore {
     // if the last write fails, memory goes back only as far as the files did
     // (a server removed stays removed; Pushover keys removed come back).
     this.saved = { doc: documentOf(stateFile, union), credentials: union.credentials };
-    await this.writeSecrets(secrets);
+    await this.writeSecrets(secrets, available);
     this.saved = { doc, credentials };
   }
 
-  private async writeSecrets(secrets: SecretsDocument): Promise<void> {
+  /** Write `secrets` to `credentials.bin` unless it already holds them. Never in plaintext. */
+  private async writeSecrets(secrets: SecretsDocument, available: boolean): Promise<void> {
     const json = JSON.stringify(secrets);
     if (json === this.persistedSecrets) return;
-    if (!this.secretBox.isAvailable()) throw new SecureStorageUnavailableError();
-    await atomicWrite(this.credentialsPath, this.secretBox.encrypt(json), this.rename);
+    if (!available) throw new SecureStorageUnavailableError();
+    await atomicWrite(this.credentialsPath, await this.secretBox.encrypt(json), this.rename);
     this.persistedSecrets = json;
   }
 

@@ -211,7 +211,7 @@ export class DesktopApp {
     if (this.dataDirOverridden) logger.info({}, DATA_DIR_OVERRIDDEN_LOG);
 
     const secretBox = new SafeStorageSecretBox();
-    this.store = new PersistentStateStore({ dataDir: this.dataDir, secretBox });
+    this.store = new PersistentStateStore({ dataDir: this.dataDir, secretBox, logger });
 
     this.fcm = new FcmService({ logger });
     // Diagnostics only (no secrets): the health itself is bot-core's.
