@@ -38,13 +38,13 @@ describe("PairingWait (the wizard's pair step)", () => {
     expect(h.events).toEqual([{ type: "pair.start", listening: false }]);
 
     h.core.emit("pushHealthChanged", { level: "listening" });
-    h.core.pair("Rusty");
+    h.core.pair("US East Facepunch Verified 1");
     h.core.waits[0]!.resolve({ paired: true });
     await flush();
 
     expect(h.events.slice(1)).toEqual([
       { type: "pair.push", listening: true },
-      { type: "pair.received", serverName: "Rusty" },
+      { type: "pair.received", serverName: "US East Facepunch Verified 1" },
     ]);
     expect(h.core.listenerCount("serverPaired")).toBe(0);
     expect(h.core.listenerCount("pushHealthChanged")).toBe(0);
@@ -53,11 +53,14 @@ describe("PairingWait (the wizard's pair step)", () => {
   it("moves on for a re-pair of a server already held, too", async () => {
     const h = harness();
     h.wait.arm();
-    h.core.pair("Rusty", true);
+    h.core.pair("US East Facepunch Verified 1", true);
     h.core.waits[0]!.resolve({ paired: true });
     await flush();
 
-    expect(h.events.at(-1)).toEqual({ type: "pair.received", serverName: "Rusty" });
+    expect(h.events.at(-1)).toEqual({
+      type: "pair.received",
+      serverName: "US East Facepunch Verified 1",
+    });
     expect(h.core.listenerCount("serverPaired")).toBe(0);
   });
 
@@ -80,9 +83,12 @@ describe("PairingWait (the wizard's pair step)", () => {
     expect(h.types()).toEqual(["pair.start", "pair.timeout"]);
 
     // Rust took six minutes to start and join: the pairing comes now.
-    h.core.pair("Rusty");
+    h.core.pair("US East Facepunch Verified 1");
 
-    expect(h.events.at(-1)).toEqual({ type: "pair.received", serverName: "Rusty" });
+    expect(h.events.at(-1)).toEqual({
+      type: "pair.received",
+      serverName: "US East Facepunch Verified 1",
+    });
     expect(h.core.listenerCount("serverPaired")).toBe(0);
   });
 
@@ -96,7 +102,7 @@ describe("PairingWait (the wizard's pair step)", () => {
 
     expect(h.core.waits).toHaveLength(2);
     expect(h.core.listenerCount("serverPaired")).toBe(1);
-    h.core.pair("Rusty");
+    h.core.pair("US East Facepunch Verified 1");
     expect(h.types().filter((t) => t === "pair.received")).toHaveLength(1);
   });
 
@@ -113,8 +119,11 @@ describe("PairingWait (the wizard's pair step)", () => {
     expect(h.types()).toEqual(["pair.start", "pair.start"]);
     expect(h.core.listenerCount("serverPaired")).toBe(1);
     expect(h.core.listenerCount("pushHealthChanged")).toBe(1);
-    h.core.pair("Rusty");
-    expect(h.events.at(-1)).toEqual({ type: "pair.received", serverName: "Rusty" });
+    h.core.pair("US East Facepunch Verified 1");
+    expect(h.events.at(-1)).toEqual({
+      type: "pair.received",
+      serverName: "US East Facepunch Verified 1",
+    });
   });
 
   it("a rejected wait sends the wizard back to the Steam step and detaches", async () => {

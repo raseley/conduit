@@ -168,7 +168,7 @@ function bigTeam(size: number, name: string): TeamInfo {
 function baseState(overrides: Partial<ServerLayoutState> = {}): ServerLayoutState {
   return {
     serverHandle: "srv",
-    name: "Rusty Fat Cat",
+    name: "US East Facepunch Verified 1",
     status: "connected",
     info: { players: 1, maxPlayers: 10, queuedPlayers: 0 } as ServerLayoutState["info"],
     switches: [],
@@ -247,7 +247,9 @@ describe("layoutServer: messages and order", () => {
   it("lays out only the Server message for a server without devices", () => {
     const messages = layoutServer(baseState());
     expect(messages.map((m) => m.kind)).toEqual(["server"]);
-    expect(texts(messages[0])[0]).toBe("### Rusty Fat Cat\n🟢 Online · 1/10 players · queue 0");
+    expect(texts(messages[0])[0]).toBe(
+      "### US East Facepunch Verified 1\n🟢 Online · 1/10 players",
+    );
     expect(buttons(messages[0]).map((b) => [b.label, b.disabled])).toEqual([
       ["Refresh", false],
       ["Settings", false],
@@ -402,14 +404,14 @@ describe("layoutServer: server, alarms, storage and cameras", () => {
       baseState({
         status: "offline",
         lastSeenAt: 1_700_000_000_000,
-        team: bigTeam(2, "dfx"),
+        team: bigTeam(2, "Alice"),
         switches: [switchRow(1)],
         monitors: [monitorRow(1)],
         cameras: [cameraRow(1)],
       }),
     );
     expect(texts(messages[0])).toEqual([
-      "### Rusty Fat Cat\n🔴 Offline · last seen <t:1700000000:R>",
+      "### US East Facepunch Verified 1\n🔴 Offline · last seen <t:1700000000:R>",
     ]);
     for (const m of messages) {
       expect(container(m).accent_color).toBe(0xf23f43);
@@ -422,10 +424,10 @@ describe("layoutServer: server, alarms, storage and cameras", () => {
   });
 
   it("reconnecting: yellow accent, the last known numbers and team, Refresh disabled", () => {
-    const [server] = layoutServer(baseState({ status: "reconnecting", team: bigTeam(1, "dfx") }));
+    const [server] = layoutServer(baseState({ status: "reconnecting", team: bigTeam(1, "Alice") }));
     expect(texts(server)).toEqual([
-      "### Rusty Fat Cat\n🟡 Reconnecting… · 1/10 players · queue 0",
-      "-# Team: 🟢 dfx 0 👑",
+      "### US East Facepunch Verified 1\n🟡 Reconnecting… · 1/10 players",
+      "**Team · 1 of 1 online**\n🟢 Alice 0 👑",
     ]);
     expect(container(server).accent_color).toBe(0xf0b232);
     expect(buttons(server)[0].disabled).toBe(true);
@@ -435,17 +437,146 @@ describe("layoutServer: server, alarms, storage and cameras", () => {
     const [busy] = layoutServer(baseState({ refreshing: true }));
     expect([buttons(busy)[0].label, buttons(busy)[0].disabled]).toEqual(["Refreshing…", true]);
     const [done] = layoutServer(baseState({ timeLabel: "12:30" }));
-    expect(texts(done)[0]).toContain("queue 0 · 🕑 12:30");
+    expect(texts(done)[0]).toContain("1/10 players · 🕑 12:30");
   });
 
   it("a failed status read says why", () => {
     const [server] = layoutServer(baseState({ info: undefined, statusNote: "⚠️ Couldn't" }));
-    expect(texts(server)[0]).toBe("### Rusty Fat Cat\n🟢 Online · ⚠️ Couldn't");
+    expect(texts(server)[0]).toBe("### US East Facepunch Verified 1\n🟢 Online · ⚠️ Couldn't");
   });
 
-  it("the team line marks the leader and the connected account", () => {
+  it("the team list marks the leader and the connected account", () => {
     const [server] = layoutServer(baseState({ team: bigTeam(2, "p"), connectedSteamId: "2" }));
-    expect(texts(server)[1]).toBe("-# Team: 🟢 p 0 👑 · ⚪ p 1 📶");
+    expect(texts(server)[1]).toBe("**Team · 1 of 2 online**\n🟢 p 0 👑\n-# ⚪ p 1 🔗");
+  });
+
+  it("shows the queue only while someone waits in it, in plain words", () => {
+    const line = (queuedPlayers: number) =>
+      texts(
+        layoutServer(
+          baseState({
+            info: { players: 350, maxPlayers: 350, queuedPlayers } as ServerLayoutState["info"],
+          }),
+        )[0],
+      )[0];
+    expect(line(0)).toBe("### US East Facepunch Verified 1\n🟢 Online · 350/350 players");
+    expect(line(12)).toBe(
+      "### US East Facepunch Verified 1\n🟢 Online · 350/350 players · 12 in queue",
+    );
+  });
+
+  it("says when the server wiped, live or last known, never while offline", () => {
+    const info = {
+      players: 93,
+      maxPlayers: 350,
+      queuedPlayers: 4,
+      wipeTime: 1_700_000_000,
+    } as ServerLayoutState["info"];
+    const line = (status: ServerLayoutState["status"]) =>
+      texts(layoutServer(baseState({ status, info, lastSeenAt: 1_700_000_500_000 }))[0])[0];
+    expect(line("connected")).toBe(
+      "### US East Facepunch Verified 1\n🟢 Online · 93/350 players · 4 in queue · wiped <t:1700000000:R>",
+    );
+    expect(line("reconnecting")).toBe(
+      "### US East Facepunch Verified 1\n🟡 Reconnecting… · 93/350 players · 4 in queue · wiped <t:1700000000:R>",
+    );
+    expect(line("offline")).toBe(
+      "### US East Facepunch Verified 1\n🔴 Offline · last seen <t:1700000500:R>",
+    );
+    // A server that reports no wipe time says nothing about it.
+    const unwiped = layoutServer(baseState({ info: { ...info!, wipeTime: 0 } }))[0];
+    expect(texts(unwiped)[0]).not.toContain("wiped");
+  });
+});
+
+describe("layoutServer: the Server message's team list", () => {
+  const member = (steamId: string, name: string, isOnline: boolean): TeamInfo["members"][0] => ({
+    steamId,
+    name,
+    x: 0,
+    y: 0,
+    isOnline,
+    spawnTime: 0,
+    isAlive: true,
+    deathTime: 0,
+  });
+  const teamText = (team: TeamInfo, connectedSteamId?: string): string =>
+    texts(layoutServer(baseState({ team, connectedSteamId }))[0])[1]!;
+
+  it("puts one member on each line, online first, offline in subtext, each in server order", () => {
+    const team: TeamInfo = {
+      leaderSteamId: "3",
+      members: [
+        member("1", "Sam", false),
+        member("2", "Alice", true),
+        member("3", "Max", false),
+        member("4", "Bob", true),
+      ],
+    };
+    expect(teamText(team, "1")).toBe(
+      ["**Team · 2 of 4 online**", "🟢 Alice", "🟢 Bob", "-# ⚪ Sam 🔗", "-# ⚪ Max 👑"].join("\n"),
+    );
+  });
+
+  it("marks a team of one, and a player with no team gets 🔗 but no crown", () => {
+    const solo = { leaderSteamId: "7", members: [member("7", "Alice", true)] };
+    expect(teamText(solo, "7")).toBe("**Team · 1 of 1 online**\n🟢 Alice 👑 🔗");
+    // With no team the server names no leader (id 0): nobody is crowned.
+    const none = { leaderSteamId: "0", members: [member("7", "Alice", true)] };
+    expect(teamText(none, "7")).toBe("**Team · 1 of 1 online**\n🟢 Alice 🔗");
+  });
+
+  it("caps the list at ten members, cutting offline members first", () => {
+    const team: TeamInfo = {
+      leaderSteamId: "0",
+      members: [
+        ...range(8).map((i) => member(`off${i}`, `off ${i}`, false)),
+        ...range(4).map((i) => member(`on${i}`, `on ${i}`, true)),
+      ],
+    };
+    const lines = teamText(team).split("\n");
+    expect(lines[0]).toBe("**Team · 4 of 12 online**");
+    expect(lines.slice(1, 5)).toEqual(["🟢 on 0", "🟢 on 1", "🟢 on 2", "🟢 on 3"]);
+    expect(lines.slice(1, -1)).toHaveLength(10);
+    expect(lines.at(-1)).toBe("-# +2 more offline");
+  });
+
+  it("says only how many more when online members had to be cut too", () => {
+    const team: TeamInfo = {
+      leaderSteamId: "0",
+      members: range(13).map((i) => member(String(i), `on ${i}`, i < 12)),
+    };
+    const lines = teamText(team).split("\n");
+    expect(lines[0]).toBe("**Team · 12 of 13 online**");
+    expect(lines.slice(1, -1).every((l) => l.startsWith("🟢 "))).toBe(true);
+    expect(lines.at(-1)).toBe("-# +3 more");
+  });
+
+  it("starts every line with its dot, so no name becomes a heading or a list item", () => {
+    const team: TeamInfo = {
+      leaderSteamId: "0",
+      members: [member("1", "# Big", true), member("2", "- x", false), member("3", "**b**", true)],
+    };
+    const lines = teamText(team).split("\n").slice(1);
+    expect(lines.every((l) => l.startsWith("🟢 ") || l.startsWith("-# ⚪ "))).toBe(true);
+    expect(lines).toContain("🟢 \\*\\*b\\*\\*");
+  });
+
+  it("divides the status from the team, and has no divider without a team", () => {
+    const types = (m: PanelMessage) => (container(m).components ?? []).map((n) => n.type);
+    // Text, separator, team, then the action row.
+    expect(types(layoutServer(baseState({ team: bigTeam(2, "p") }))[0])).toEqual([10, 14, 10, 1]);
+    expect(types(layoutServer(baseState())[0])).toEqual([10, 1]);
+    const offline = layoutServer(baseState({ status: "offline", team: bigTeam(2, "p") }))[0];
+    expect(types(offline)).toEqual([10, 1]);
+  });
+
+  it("puts Refresh and Settings together on one row at the bottom", () => {
+    const [server] = layoutServer(baseState({ team: bigTeam(2, "p") }));
+    const row = container(server).components!.at(-1)!;
+    expect(row.type).toBe(1);
+    expect(row.components!.map((b) => b.label)).toEqual(["Refresh", "Settings"]);
+    expectWithinBudget([server]);
   });
 
   it("a firing alarm turns its line and its message red", () => {
@@ -662,7 +793,7 @@ describe("layoutServer: server names on the headings, only when several servers 
 
   it("with one server, every heading reads as it always has", () => {
     expect(headings(layoutServer(baseState(everyType)))).toEqual([
-      "### Rusty Fat Cat\n🟢 Online · 1/10 players · queue 0",
+      "### US East Facepunch Verified 1\n🟢 Online · 1/10 players",
       "### 🔌 Switches",
       "### 🔔 Alarms",
       "### 📦 Storage",
@@ -673,18 +804,18 @@ describe("layoutServer: server names on the headings, only when several servers 
   it("with two or more, each device-type heading names its server, after the page", () => {
     expect(headings(layoutServer(baseState({ ...everyType, nameHeadings: true })))).toEqual([
       // The Server message names it already.
-      "### Rusty Fat Cat\n🟢 Online · 1/10 players · queue 0",
-      "### 🔌 Switches · Rusty Fat Cat",
-      "### 🔔 Alarms · Rusty Fat Cat",
-      "### 📦 Storage · Rusty Fat Cat",
-      "### 📷 Cameras · Rusty Fat Cat",
+      "### US East Facepunch Verified 1\n🟢 Online · 1/10 players",
+      "### 🔌 Switches · US East Facepunch Verified 1",
+      "### 🔔 Alarms · US East Facepunch Verified 1",
+      "### 📦 Storage · US East Facepunch Verified 1",
+      "### 📷 Cameras · US East Facepunch Verified 1",
     ]);
     const paged = layoutServer(
       baseState({ nameHeadings: true, switches: range(12).map((i) => switchRow(i)) }),
     );
     expect(paged.filter((m) => m.kind === "switches").map((m) => texts(m)[0])).toEqual([
-      "### 🔌 Switches 1/2 · Rusty Fat Cat",
-      "### 🔌 Switches 2/2 · Rusty Fat Cat",
+      "### 🔌 Switches 1/2 · US East Facepunch Verified 1",
+      "### 🔌 Switches 2/2 · US East Facepunch Verified 1",
     ]);
   });
 
@@ -784,17 +915,17 @@ describe("the Server message's push line", () => {
       layoutServer(
         baseState({
           status,
-          team: bigTeam(1, "dfx"),
+          team: bigTeam(1, "Alice"),
           push: { level: "unreachable", since: SINCE },
         }),
       )[0],
     );
 
-  it("sits between the Section and the team line, as -# subtext with ⚠️ and a relative time", () => {
+  it("sits between the status and the team list, as -# subtext with ⚠️ and a relative time", () => {
     expect(lost("connected")).toEqual([
-      "### Rusty Fat Cat\n🟢 Online · 1/10 players · queue 0",
+      "### US East Facepunch Verified 1\n🟢 Online · 1/10 players",
       "-# ⚠️ Push notifications lost <t:1700000000:R> · new pairings, death notices and the alarm backup are paused · switches and alarms still work",
-      "-# Team: 🟢 dfx 0 👑",
+      "**Team · 1 of 1 online**\n🟢 Alice 0 👑",
     ]);
   });
 
@@ -832,7 +963,7 @@ describe("the Server message's push line", () => {
     { level: "stopped" },
   ])("shows nothing while $level", (push) => {
     expect(pushPanelLine(push, "connected")).toBeUndefined();
-    const [server] = layoutServer(baseState({ push, team: bigTeam(1, "dfx") }));
+    const [server] = layoutServer(baseState({ push, team: bigTeam(1, "Alice") }));
     expect(texts(server)).toHaveLength(2);
   });
 

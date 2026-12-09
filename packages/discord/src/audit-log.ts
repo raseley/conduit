@@ -33,8 +33,9 @@ function actor(userId?: string, userName?: string): string {
 }
 
 /**
- * The server a line is about, leading it ("_Rusty_ · "), for a line about one
- * server's device or event that does not otherwise name it. Given only while
+ * The server a line is about, leading it ("_US East Facepunch Verified 1_ · "),
+ * for a line about one server's device or event that does not otherwise name
+ * it. Given only while
  * Conduit holds two or more servers: with one, lines read as they always have.
  * `@everyone`/`@here` in the name are broken, since some of these lines are
  * sent with `@here` allowed (a firing alarm's).
@@ -43,7 +44,7 @@ export interface AuditServer {
   serverName?: string;
 }
 
-/** "_Rusty_ · " for a named server, else nothing. */
+/** "_US East Facepunch Verified 1_ · " for a named server, else nothing. */
 function serverTag(serverName: string | undefined): string {
   return serverName !== undefined ? `${italicName(noMassMention(serverName))} · ` : "";
 }

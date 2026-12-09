@@ -1102,7 +1102,7 @@ describe("DiscordAdapter panel reconstruction", () => {
     const live = adapterWithFakeChannel(stateWith(true), present);
     await live.adapter.reconstructPanels();
     const liveJson = JSON.stringify(live.edits.get("status-msg"));
-    expect(liveJson).toContain("12/100 players · queue 3");
+    expect(liveJson).toContain("12/100 players · 3 in queue");
     expect(liveJson).not.toContain("fetching status");
     expect(liveJson).not.toContain("Offline");
     // No game clock: only a manual Refresh shows it, to spend fewer edits.
@@ -1258,9 +1258,11 @@ describe("DiscordAdapter panel reconstruction", () => {
     await adapter.reconstructPanels();
 
     const json = JSON.stringify(edits.get("status-msg"));
-    // 👑 the team lead (Alice), 📶 the Rust+-connected account (Bob); an online
-    // dot for the two online members, a hollow dot for the offline one.
-    expect(json).toContain("-# Team: 🟢 Alice 👑 · 🟢 Bob 📶 · ⚪ Carol");
+    // 👑 the team lead (Alice), 🔗 the Rust+-connected account (Bob); one member
+    // to a line, the online ones first with 🟢, the offline one in subtext with ⚪.
+    expect(json).toContain(
+      JSON.stringify("**Team · 2 of 3 online**\n🟢 Alice 👑\n🟢 Bob 🔗\n-# ⚪ Carol").slice(1, -1),
+    );
   });
 
   it("omits the team subsection when offline (no roster fetched)", async () => {

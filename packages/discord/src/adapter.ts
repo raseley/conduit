@@ -940,7 +940,7 @@ export class DiscordAdapter {
 
   /**
    * Last good `getTeam` roster per server, mirroring {@link lastServerInfo}: the
-   * Server message's team line. Cleared when a server goes offline.
+   * Server message's team list. Cleared when a server goes offline.
    */
   private readonly lastTeam = new Map<string, TeamInfo>();
 
@@ -5280,7 +5280,7 @@ export class DiscordAdapter {
       }),
     );
     // A team-chat message implies the roster may have shifted; re-fetch and
-    // edit the Server message, which carries the team line.
+    // edit the Server message, which carries the team list.
     await this.refreshServerMessage(serverId, { coalesce: true });
   }
 

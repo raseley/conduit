@@ -163,7 +163,7 @@ function countComponents(list) {
 const serverMessage = (statusLine = "🟢 Online · 1/10 players · queue 0") =>
   container([
     section(
-      `### Rusty Probe Server\n${statusLine}\n-# Team: 🟢 probe`,
+      `### US East Facepunch Verified 1\n${statusLine}\n-# Team: 🟢 probe`,
       button("Refresh", "srv", { emoji: "🔄" }),
     ),
   ]);
