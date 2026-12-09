@@ -96,6 +96,13 @@ exactly that.
 - **`wipeTime` changes at a map wipe, and not at a restart without one.** `AppInfo.wipeTime`
   is the time of the last wipe: it held steady across restarts, reconnects and removing the
   server and pairing it again, and moved to a new value when the map was wiped.
+- **A player with no team is still sent as a team of one, with no leader** (9 December 2026,
+  seen once, through the Server message's team list). With the account in no team,
+  `getTeamInfo` listed that player as the only member, and the leader it named was not the
+  player: no 👑 was shown. Creating a team alone made the player its leader (👑), and
+  disbanding it took the crown away again. The raw leader value was not logged; the panel
+  tests assume `0`. So the panel shows a player outside any team as a team of one, marked
+  🔗 only.
 
 ## Electron's safeStorage on Windows
 
