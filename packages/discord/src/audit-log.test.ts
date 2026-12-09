@@ -139,15 +139,17 @@ describe("audit-log formatters", () => {
   });
 
   it("formats server/device status + pairings", () => {
-    expect(auditServerStatus({ time: t, name: "Rusty", status: "online" })).toBe(
-      "[14:03:05] 🟢 Rusty online",
+    expect(
+      auditServerStatus({ time: t, name: "US East Facepunch Verified 1", status: "online" }),
+    ).toBe("[14:03:05] 🟢 US East Facepunch Verified 1 online");
+    expect(
+      auditServerStatus({ time: t, name: "US East Facepunch Verified 1", status: "offline" }),
+    ).toBe("[14:03:05] 🔴 US East Facepunch Verified 1 offline");
+    expect(auditServerPaired({ time: t, name: "US East Facepunch Verified 1" })).toBe(
+      "[14:03:05] 🛰 Server paired: US East Facepunch Verified 1",
     );
-    expect(auditServerStatus({ time: t, name: "Rusty", status: "offline" })).toBe(
-      "[14:03:05] 🔴 Rusty offline",
-    );
-    expect(auditServerPaired({ time: t, name: "Rusty" })).toBe("[14:03:05] 🛰 Server paired: Rusty");
-    expect(auditServerPaired({ time: t, name: "Rusty", others: [] })).toBe(
-      "[14:03:05] 🛰 Server paired: Rusty",
+    expect(auditServerPaired({ time: t, name: "US East Facepunch Verified 1", others: [] })).toBe(
+      "[14:03:05] 🛰 Server paired: US East Facepunch Verified 1",
     );
     expect(auditEntityPaired({ time: t, label: "Front Door", entityType: "switch" })).toBe(
       "[14:03:05] ➕ Device paired: Front Door (switch)",
@@ -169,24 +171,24 @@ describe("push notice formatting", () => {
     expect(
       auditServerStatus({
         time: t,
-        name: "Rusty",
+        name: "US East Facepunch Verified 1",
         status: "offline",
         connectingSince: new Date(2026, 5, 16, 9, 14, 59),
       }),
-    ).toBe("[14:03:05] 🔴 Rusty offline since Conduit started at 09:14");
+    ).toBe("[14:03:05] 🔴 US East Facepunch Verified 1 offline since Conduit started at 09:14");
     // Paired during the session: its first connect began at the pairing.
     expect(
       auditServerStatus({
         time: t,
-        name: "Rusty",
+        name: "US East Facepunch Verified 1",
         status: "offline",
         connectingSince: new Date(2026, 5, 16, 14, 32, 10),
         afterPairing: true,
       }),
-    ).toBe("[14:03:05] 🔴 Rusty offline since it was paired at 14:32");
-    expect(auditServerStatus({ time: t, name: "Rusty", status: "offline" })).toBe(
-      "[14:03:05] 🔴 Rusty offline",
-    );
+    ).toBe("[14:03:05] 🔴 US East Facepunch Verified 1 offline since it was paired at 14:32");
+    expect(
+      auditServerStatus({ time: t, name: "US East Facepunch Verified 1", status: "offline" }),
+    ).toBe("[14:03:05] 🔴 US East Facepunch Verified 1 offline");
   });
 });
 
@@ -196,7 +198,7 @@ describe("alarm push and alarm watch formatting", () => {
   const push = {
     time: t,
     serverId: "srv-1",
-    serverName: "Rusty",
+    serverName: "US East Facepunch Verified 1",
     title: "Alarm",
     message: "Your base is under attack!",
     sentAt: SENT,
@@ -206,21 +208,21 @@ describe("alarm push and alarm watch formatting", () => {
 
   it("a fresh push names the server, its sent time, and that Rust+ doesn't say which alarm", () => {
     expect(auditAlarmPush(push)).toBe(
-      `[14:03:05] 🚨 Rust+ alarm notification while Conduit wasn't connected to _Rusty_, sent ${ts(SENT)}: "Alarm — Your base is under attack!" (Rust+ doesn't say which alarm)`,
+      `[14:03:05] 🚨 Rust+ alarm notification while Conduit wasn't connected to _US East Facepunch Verified 1_, sent ${ts(SENT)}: "Alarm — Your base is under attack!" (Rust+ doesn't say which alarm)`,
     );
   });
 
   it("leaves out the sent time when the push carried none", () => {
     const { sentAt: _sentAt, ...noSent } = push;
     expect(auditAlarmPush(noSent)).toBe(
-      `[14:03:05] 🚨 Rust+ alarm notification while Conduit wasn't connected to _Rusty_: "Alarm — Your base is under attack!" (Rust+ doesn't say which alarm)`,
+      `[14:03:05] 🚨 Rust+ alarm notification while Conduit wasn't connected to _US East Facepunch Verified 1_: "Alarm — Your base is under attack!" (Rust+ doesn't say which alarm)`,
     );
   });
 
   it("a late push says how late it was delivered", () => {
     const sentAt = SENT - (5 * 60 + 31) * 60_000;
     expect(auditAlarmPush({ ...push, sentAt, receivedAt: SENT, late: true })).toBe(
-      `[14:03:05] 🚨 Rust+ alarm notification while Conduit wasn't connected to _Rusty_, sent ${ts(sentAt)}, delivered 5 h 31 min late: "Alarm — Your base is under attack!"`,
+      `[14:03:05] 🚨 Rust+ alarm notification while Conduit wasn't connected to _US East Facepunch Verified 1_, sent ${ts(sentAt)}, delivered 5 h 31 min late: "Alarm — Your base is under attack!"`,
     );
   });
 
@@ -255,34 +257,56 @@ describe("alarm push and alarm watch formatting", () => {
 
   it("a server offline with push healthy says its alarm notifications will be posted here", () => {
     expect(
-      auditAlarmServerOffline({ time: t, serverName: "Rusty", since: SENT, pushDown: false }),
+      auditAlarmServerOffline({
+        time: t,
+        serverName: "US East Facepunch Verified 1",
+        since: SENT,
+        pushDown: false,
+      }),
     ).toBe(
-      `[14:03:05] ⚠️ _Rusty_ offline since ${ts(SENT)}: its alarms aren't being watched. Any Rust+ alarm notification for it will be posted here, without the alarm's name. Keep Rust+ notifications on your phone.`,
+      `[14:03:05] ⚠️ _US East Facepunch Verified 1_ offline since ${ts(SENT)}: its alarms aren't being watched. Any Rust+ alarm notification for it will be posted here, without the alarm's name. Keep Rust+ notifications on your phone.`,
     );
   });
 
   it("a server offline with push down says no alarm alert for it can reach Discord", () => {
     expect(
-      auditAlarmServerOffline({ time: t, serverName: "Rusty", since: SENT, pushDown: true }),
+      auditAlarmServerOffline({
+        time: t,
+        serverName: "US East Facepunch Verified 1",
+        since: SENT,
+        pushDown: true,
+      }),
     ).toBe(
-      `[14:03:05] ⚠️ _Rusty_ offline since ${ts(SENT)}: its alarms aren't being watched, and push notifications are down too, so no alarm alert for it can reach Discord. Keep Rust+ notifications on your phone.`,
+      `[14:03:05] ⚠️ _US East Facepunch Verified 1_ offline since ${ts(SENT)}: its alarms aren't being watched, and push notifications are down too, so no alarm alert for it can reach Discord. Keep Rust+ notifications on your phone.`,
     );
   });
 
   it("a server down since start-up or pairing says since when", () => {
-    const base = { time: t, serverName: "Rusty", since: SENT, pushDown: false };
+    const base = {
+      time: t,
+      serverName: "US East Facepunch Verified 1",
+      since: SENT,
+      pushDown: false,
+    };
     expect(auditAlarmServerOffline({ ...base, firstConnect: "startUp" })).toContain(
-      `_Rusty_ offline since Conduit started at ${ts(SENT)}: its alarms`,
+      `_US East Facepunch Verified 1_ offline since Conduit started at ${ts(SENT)}: its alarms`,
     );
     expect(auditAlarmServerOffline({ ...base, firstConnect: "pairing" })).toContain(
-      `_Rusty_ offline since it was paired at ${ts(SENT)}: its alarms`,
+      `_US East Facepunch Verified 1_ offline since it was paired at ${ts(SENT)}: its alarms`,
     );
   });
 
   it("a server back says when its alarms weren't watched, and for how long", () => {
     const backAt = SENT + 6 * 60_000 + 20_000;
-    expect(auditAlarmServerBack({ time: t, serverName: "Rusty", since: SENT, backAt })).toBe(
-      `[14:03:05] ✅ _Rusty_ back online. Its alarms weren't watched ${ts(SENT)}–${ts(backAt)} (6 min).`,
+    expect(
+      auditAlarmServerBack({
+        time: t,
+        serverName: "US East Facepunch Verified 1",
+        since: SENT,
+        backAt,
+      }),
+    ).toBe(
+      `[14:03:05] ✅ _US East Facepunch Verified 1_ back online. Its alarms weren't watched ${ts(SENT)}–${ts(backAt)} (6 min).`,
     );
   });
 
@@ -298,8 +322,10 @@ describe("alarm push and alarm watch formatting", () => {
 
   it("a push offline line naming alarm servers says no alarm alert for them can reach Discord", () => {
     const base = { time: t, since: SENT, cause: "unreachable" as const };
-    expect(auditPushOffline({ ...base, alarmServers: [{ serverName: "Rusty" }] })).toBe(
-      `[14:03:05] 🔴 Push notifications offline since ${ts(SENT)}: can't reach Google. _Rusty_ is also offline, so no alarm alert for it can reach Discord until one is back. Conduit keeps retrying.`,
+    expect(
+      auditPushOffline({ ...base, alarmServers: [{ serverName: "US East Facepunch Verified 1" }] }),
+    ).toBe(
+      `[14:03:05] 🔴 Push notifications offline since ${ts(SENT)}: can't reach Google. _US East Facepunch Verified 1_ is also offline, so no alarm alert for it can reach Discord until one is back. Conduit keeps retrying.`,
     );
     expect(
       auditPushOffline({
@@ -362,12 +388,12 @@ describe("auditDevicesCleared", () => {
     expect(
       auditDevicesCleared({
         time: t,
-        serverName: "Rusty",
+        serverName: "US East Facepunch Verified 1",
         cause: "wiped",
         devices: [device(1), device(2)],
       }),
     ).toEqual([
-      "[14:03:05] 🧹 **Rusty** was wiped: Main \\*TC\\* upkeep box \\_1\\_ by the north gate and the airlock (storage monitor) and " +
+      "[14:03:05] 🧹 **US East Facepunch Verified 1** was wiped: Main \\*TC\\* upkeep box \\_1\\_ by the north gate and the airlock (storage monitor) and " +
         "Main \\*TC\\* upkeep box \\_2\\_ by the north gate and the airlock (storage monitor) no longer exist there and were removed.",
     ]);
   });
@@ -375,12 +401,19 @@ describe("auditDevicesCleared", () => {
   it("splits a wipe of many devices into lines Discord accepts, naming each device once, in order", () => {
     const devices = Array.from({ length: 40 }, (_, i) => device(i + 1));
 
-    const lines = auditDevicesCleared({ time: t, serverName: "Rusty", cause: "wiped", devices });
+    const lines = auditDevicesCleared({
+      time: t,
+      serverName: "US East Facepunch Verified 1",
+      cause: "wiped",
+      devices,
+    });
 
     expect(lines.length).toBeGreaterThan(1);
     for (const line of lines) {
       expect(line.length).toBeLessThanOrEqual(AUDIT_LINE_MAX);
-      expect(line).toMatch(/^\[14:03:05\] 🧹 \*\*Rusty\*\* was wiped: .* removed\.$/);
+      expect(line).toMatch(
+        /^\[14:03:05\] 🧹 \*\*US East Facepunch Verified 1\*\* was wiped: .* removed\.$/,
+      );
     }
     const named = lines.join("\n").match(/upkeep box \\_\d+\\_/g) ?? [];
     expect(named).toEqual(devices.map((_, i) => `upkeep box \\_${i + 1}\\_`));

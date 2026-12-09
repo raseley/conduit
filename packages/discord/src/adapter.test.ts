@@ -1047,6 +1047,27 @@ function rowButton(payload: unknown, text: string): { label?: string; disabled?:
   throw new Error(`no row containing ${text}`);
 }
 
+/** The button with this label anywhere in a panel payload (the Server message's bottom row). */
+function buttonLabelled(payload: unknown, label: string): { label?: string; disabled?: boolean } {
+  const parsed = typeof payload === "string" ? JSON.parse(payload) : payload;
+  const found: { type?: number; label?: string; disabled?: boolean }[] = [];
+  const visit = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    const n = node as {
+      type?: number;
+      label?: string;
+      components?: unknown[];
+      accessory?: unknown;
+    };
+    if (n.type === 2 && n.label === label) found.push(n);
+    n.components?.forEach(visit);
+    visit(n.accessory);
+  };
+  (parsed as { components: unknown[] }).components.forEach(visit);
+  if (found.length !== 1) throw new Error(`${found.length} buttons labelled ${label}`);
+  return found[0]!;
+}
+
 // ── customId parsing: fail closed ────────────────────────────────────────────
 
 describe("dispatcher: customId parsing fails closed", () => {
@@ -3328,7 +3349,7 @@ describe("adapter: bot-core domain events fan into panel updates", () => {
     expect(h.core.callsTo("getServerInfo")).toEqual([[SERVER_ID]]);
     const last = h.chan.editsTo("server-1").at(-1);
     expect(last).toContain("🟢 Online");
-    expect(last).toContain("12/100 players · queue 3");
+    expect(last).toContain("12/100 players · 3 in queue");
   });
 
   it("serverStatusChanged → offline paints every message offline without querying the server", async () => {
@@ -3754,9 +3775,9 @@ describe("adapter: bot-core domain events fan into panel updates", () => {
     );
     expect(lines).toContain("[14:03:05] 💀 ShadowCat died: by Bob");
     expect(lines).toContain("[14:03:05] 💬 [TEAM] Bob: omw");
-    // Team chat also refreshes the team line of the Server message.
+    // Team chat also refreshes the team list of the Server message.
     expect(h.core.callsTo("getTeam")).toEqual([[SERVER_ID]]);
-    expect(h.chan.editsTo("server-1")).toEqual([expect.stringContaining("Team: 🟢 Bob 👑")]);
+    expect(h.chan.editsTo("server-1")).toEqual([expect.stringContaining("🟢 Bob 👑")]);
   });
 
   it("a lock that is never confirmed times out and repaints the panel at the prior state", async () => {
@@ -4388,7 +4409,7 @@ describe("adapter: reconnecting before offline", () => {
     const status = h.chan.editsTo("server-1").at(-1);
     expect(status).toContain("🟡 Reconnecting…");
     expect(status).toContain("12/100 players"); // from before the drop
-    expect(rowButton(status, "Reconnecting").disabled).toBe(true); // Refresh
+    expect(buttonLabelled(status, "Refresh").disabled).toBe(true);
     expect(h.core.callsTo("getServerInfo")).toEqual([]);
     const sw = h.chan.editsTo("sw-1").at(-1);
     expect(sw).toContain("Front Door** · 🟢 On");

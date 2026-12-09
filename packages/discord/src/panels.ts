@@ -1310,8 +1310,9 @@ export interface ServerLayoutState {
   name: string;
   /**
    * Conduit holds two or more servers: each device-type heading names this
-   * one ("Switches · Rusty"), so groups side by side in the channel can be
-   * told apart. With one server the headings read as they always have.
+   * one ("Switches · US East Facepunch Verified 1"), so groups side by side
+   * in the channel can be told apart. With one server the headings read as
+   * they always have.
    */
   nameHeadings?: boolean;
   /** The connection, as bot-core reports it. */
@@ -1327,7 +1328,7 @@ export interface ServerLayoutState {
   info?: ServerInfo;
   /** Team roster: live when connected, the last known while reconnecting. */
   team?: TeamInfo;
-  /** SteamID of the account Rust+ is connected through (📶 in the team line). */
+  /** SteamID of the account Rust+ is connected through (🔗 in the team list). */
   connectedSteamId?: string;
   /** The in-game clock; only a manual Refresh shows it, to spend fewer edits. */
   timeLabel?: string;
@@ -1368,7 +1369,10 @@ export interface PanelMessage {
 
 /**
  * How much detail a message keeps; {@link layoutServer} steps down these until
- * a message fits. Name lengths in characters; item and member counts.
+ * a message fits. Name lengths in characters; item and member counts. The
+ * team list puts one member on each line, so its first cap is about height
+ * (a big team would push the device messages off the screen), not about
+ * Discord's limits, which a Server message never comes near.
  */
 interface FitLevel {
   name: number;
@@ -1376,15 +1380,15 @@ interface FitLevel {
   team: number;
 }
 const FIT_LEVELS: readonly FitLevel[] = [
-  { name: 48, items: 3, team: 24 },
-  { name: 32, items: 2, team: 12 },
-  { name: 20, items: 1, team: 6 },
+  { name: 48, items: 3, team: 10 },
+  { name: 32, items: 2, team: 6 },
+  { name: 20, items: 1, team: 4 },
   { name: 12, items: 0, team: 3 },
 ];
 
 /** The longest server name the Server message shows. */
 const SERVER_NAME_MAX = 100;
-/** The longest team member name the team line shows. */
+/** The longest team member name the team list shows. */
 const MEMBER_NAME_MAX = 32;
 /** Discord's cap on a select option's label. */
 const OPTION_LABEL_MAX = 100;
@@ -1412,8 +1416,8 @@ export function layoutServer(
   const live = state.status === "connected";
   const accent = groupAccent(state.status);
   const { serverHandle } = state;
-  // After the page label ("Switches 1/2 · Rusty"); counted with the rest of
-  // the heading in the message's text budget.
+  // After the page label ("Switches 1/2 · US East Facepunch Verified 1");
+  // counted with the rest of the heading in the message's text budget.
   const where = state.nameHeadings
     ? ` · ${escapeMarkdown(trimText(state.name, SERVER_NAME_MAX))}`
     : "";
@@ -1731,7 +1735,10 @@ function selectOption(o: ManageOption): StringSelectMenuOptionBuilder {
   return option;
 }
 
-/** The Server message: name, connection, players/queue, team, 🔄 Refresh. */
+/**
+ * The Server message: name and connection, a divider, the team, and one row
+ * of buttons (🔄 Refresh, ⚙ Settings).
+ */
 function serverMessage(
   state: ServerLayoutState,
   level: FitLevel,
@@ -1740,39 +1747,37 @@ function serverMessage(
   const container = new ContainerBuilder().setAccentColor(groupAccent(state.status));
   addBanner(container, banner);
   const refreshing = Boolean(state.refreshing);
-  container.addSectionComponents(
-    new SectionBuilder()
-      .addTextDisplayComponents(
-        new TextDisplayBuilder().setContent(
-          `### ${escapeMarkdown(trimText(state.name, SERVER_NAME_MAX))}\n${serverStatusLine(state)}`,
-        ),
-      )
-      .setButtonAccessory(
-        rowButton({
-          id: buildCustomId({ domain: "server", action: "refresh", server: state.serverHandle }),
-          label: refreshing ? "Refreshing…" : "Refresh",
-          emoji: refreshing ? "⏳" : "🔄",
-          // Nothing to fetch unless connected; while reconnecting the client is on it.
-          disabled: refreshing || state.status !== "connected",
-        }),
-      ),
+  container.addTextDisplayComponents(
+    new TextDisplayBuilder().setContent(
+      `### ${escapeMarkdown(trimText(state.name, SERVER_NAME_MAX))}\n${serverStatusLine(state)}`,
+    ),
   );
-  // Push notifications are red: one subtext line, at every fit level.
+  // Push notifications are red: one subtext line, at every fit level, with
+  // the status it qualifies, above the divider.
   const push = state.push ? pushPanelLine(state.push, state.status) : undefined;
   if (push) container.addTextDisplayComponents(new TextDisplayBuilder().setContent(push));
   // Offline: the last known roster is stale, so the message stays clean.
   const team = state.status === "offline" ? undefined : state.team;
   if (team && team.members.length > 0) {
-    container.addTextDisplayComponents(
-      new TextDisplayBuilder().setContent(teamLine(team, state.connectedSteamId, level.team)),
-    );
+    container
+      .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
+      .addTextDisplayComponents(
+        new TextDisplayBuilder().setContent(teamList(team, state.connectedSteamId, level.team)),
+      );
   }
-  // The server's own settings (Remove this server), for an admin: a button
-  // rather than a select, since it costs two components (its row and itself)
-  // and the Server message has no rows to page, so it always fits. Never
-  // disabled: removing a server works whatever its connection.
+  // Both buttons on one row at the bottom, Refresh first since anyone may use
+  // it (Settings is for admins). Settings (Remove this server) is a button
+  // rather than a select, and never disabled: removing a server works
+  // whatever its connection.
   return container.addActionRowComponents(
     new ActionRowBuilder<ButtonBuilder>().addComponents(
+      rowButton({
+        id: buildCustomId({ domain: "server", action: "refresh", server: state.serverHandle }),
+        label: refreshing ? "Refreshing…" : "Refresh",
+        emoji: refreshing ? "⏳" : "🔄",
+        // Nothing to fetch unless connected; while reconnecting the client is on it.
+        disabled: refreshing || state.status !== "connected",
+      }),
       rowButton({
         id: buildCustomId({ domain: "server", action: "settings", server: state.serverHandle }),
         label: "Settings",
@@ -1783,13 +1788,22 @@ function serverMessage(
   );
 }
 
-/** The Server message's status line, by connection. */
+/**
+ * The Server message's status line, by connection: "🟢 Online · 93/350
+ * players · 12 in queue · wiped <t:…:R>". The queue only while someone waits
+ * in it (the player count already says there is room otherwise), and the wipe
+ * only when the server reports one.
+ */
 function serverStatusLine(state: ServerLayoutState): string {
   const { status, statusNote, timeLabel } = state;
   // Offline: the last known numbers are stale, so only when it was last seen.
   const info = status === "offline" ? undefined : state.info;
   const stats = info
-    ? `${info.players}/${info.maxPlayers} players · queue ${info.queuedPlayers}`
+    ? [
+        `${info.players}/${info.maxPlayers} players`,
+        ...(info.queuedPlayers > 0 ? [`${info.queuedPlayers} in queue`] : []),
+        ...(info.wipeTime > 0 ? [`wiped <t:${Math.floor(info.wipeTime)}:R>`] : []),
+      ].join(" · ")
     : undefined;
   switch (status) {
     case "connected":
@@ -1807,18 +1821,41 @@ function serverStatusLine(state: ServerLayoutState): string {
   }
 }
 
-/** "-# Team: 🟢 dfx 👑 · ⚪ bob": at most `max` members, then "+N more". */
-function teamLine(team: TeamInfo, connectedSteamId: string | undefined, max: number): string {
-  const shown = team.members.slice(0, max).map((m) => {
+/**
+ * The team, one member to a line, as Discord's own member list shows people:
+ *
+ *     **Team · 1 of 2 online**
+ *     🟢 Alice 👑
+ *     -# ⚪ Bob 🔗
+ *
+ * Online members first, then offline ones in subtext, each group in the
+ * server's order. 👑 marks the leader the server names (none when the player
+ * has no team) and 🔗 the account Conduit is connected through. At most `max`
+ * lines of members; the cut falls on offline members first, then "+N more
+ * offline" (or "+N more" when online members were cut too). Each line starts
+ * with its dot, so a name such as "# x" or "- x" cannot become a heading or a
+ * list item.
+ */
+function teamList(team: TeamInfo, connectedSteamId: string | undefined, max: number): string {
+  const online = team.members.filter((m) => m.isOnline);
+  const ordered = [...online, ...team.members.filter((m) => !m.isOnline)];
+  const shown = ordered.slice(0, max).map((m) => {
     const marks = [
       m.steamId === team.leaderSteamId ? "👑" : "",
-      m.steamId === connectedSteamId ? "📶" : "",
+      m.steamId === connectedSteamId ? "🔗" : "",
     ].filter(Boolean);
     const name = escapeMarkdown(trimText(m.name, MEMBER_NAME_MAX));
-    return `${memberDot(m.isOnline)} ${name}${marks.length ? ` ${marks.join(" ")}` : ""}`;
+    const line = `${memberDot(m.isOnline)} ${name}${marks.length ? ` ${marks.join(" ")}` : ""}`;
+    return m.isOnline ? line : `-# ${line}`;
   });
-  const more = team.members.length - shown.length;
-  return `-# Team: ${shown.join(" · ")}${more > 0 ? ` · +${more} more` : ""}`;
+  const more = ordered.length - shown.length;
+  const onlineCut = online.length > max;
+  const lines = [
+    `**Team · ${online.length} of ${team.members.length} online**`,
+    ...shown,
+    ...(more > 0 ? [`-# +${more} more${onlineCut ? "" : " offline"}`] : []),
+  ];
+  return lines.join("\n");
 }
 
 /**
