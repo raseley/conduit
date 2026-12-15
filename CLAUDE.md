@@ -572,9 +572,12 @@ Besides `main.ts`, the modules that import `electron` are deliberately thin glue
   `approve`; `startOnLoginDisabledInWindows()` reads it for the tray's tick (pure helpers
   `isDisabledInWindows`, `approvalToWrite`).
 
-**`renderer/`** holds the plain ESM JS/HTML/CSS for both windows (not TypeScript; copied
-verbatim into the build). It has no Node or Electron access and talks only to
-`window.conduit`.
+**`renderer/`** holds both windows' HTML, CSS and `app.js` (plain ESM JS, copied verbatim into
+the build), plus `view.ts`, which `tsc` compiles to the `view.js` that `app.js` imports. What
+changes with a snapshot (every caption, label and "is this shown" rule) is decided in `view.ts`,
+typed, DOM-free and tested in `view.test.ts` (which also runs `app.js` on a small fake page);
+`app.js` only looks elements up, wires events and applies the result. The renderer has no Node
+or Electron access and talks only to `window.conduit`, so `view.ts` imports types only.
 
 ESM throughout: package is `"type": "module"`, `tsc` emits ESM, Electron 28+ runs the ESM
 main entry directly. Note `.js` extensions on relative imports (NodeNext resolution).
