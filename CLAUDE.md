@@ -59,9 +59,12 @@ The rest are not ranked.
 
 ## Commands
 
-pnpm workspace (pnpm 9, Node ≥22.12). Run from repo root unless noted. Node 25+ no longer
-bundles Corepack; if `pnpm` is missing or broken, every command below also works as
-`npx pnpm@9.15.9 <command>` (the setup script falls back to that by itself).
+pnpm workspace (pnpm 11, Node ≥22.13). Run from repo root unless noted. Node 25+ no longer
+bundles Corepack; if `pnpm` is missing, broken or too old, every command below also works as
+`npx pnpm@11.29.0 <command>` (the setup script falls back to that by itself). pnpm's settings
+are in `pnpm-workspace.yaml`. pnpm 9 reads none of them but the package list, so
+`engines.pnpm` makes it refuse to run; pnpm 10 and 11 switch to the version in
+`packageManager` by themselves.
 
 ```bash
 pnpm install              # install all workspaces
@@ -97,7 +100,7 @@ a program-scoped firewall rule to take the game server connection down. Never te
 operator's real bot, Discord server or data folder. What the live checks saw Google,
 Facepunch and the game server do is recorded, with dates, in `docs/protocol-notes.md`.
 
-The root `package.json`'s `pnpm.overrides` lifts `minimatch` under `app-builder-lib` and
+`overrides` in `pnpm-workspace.yaml` lifts `minimatch` under `app-builder-lib` and
 `@electron/universal` (electron-builder's packaging code, a dev dependency that is not in
 the shipped app) to 11.0.8 or later, because the 10.x and 9.x ranges those two declare hold
 only versions with open security advisories; remove both entries once electron-builder
@@ -667,19 +670,23 @@ main entry directly. Note `.js` extensions on relative imports (NodeNext resolut
 - **Take a dependency version only once it has been published for at least seven days.**
   This holds whether Dependabot or a person brings it in: a hijacked or mistaken release is
   usually caught within days, and a poisoned build dependency would reach the shipped `.exe`.
+  For npm packages pnpm enforces it (`minimumReleaseAge` in `pnpm-workspace.yaml`): an install
+  refuses a younger release, direct or transitive, both when it resolves a version and when
+  the version is already in `pnpm-lock.yaml`, so CI's frozen install fails on one too.
   Dependabot's `cooldown` in `.github/dependabot.yml` holds its version updates (npm and
-  GitHub Actions) for seven days. That does not cover packages that a direct bump moves in
-  the lockfile as transitive dependencies (Dependabot's documentation does not say the
-  cooldown reaches them, so treat them as not covered), updates made by hand, or Dependabot's
-  security updates (the cooldown holds version updates only). For those, check the publish
-  date by hand: `pnpm view <package> time` for an npm package; for an action, which that
-  command prints nothing for, its release's date on GitHub
-  (`gh api repos/<owner>/<repo>/releases/tags/<tag> --jq .published_at`). pnpm's own
-  release-age setting would cover transitive packages, but it needs a newer pnpm than the one
-  this repo pins. The exception: a security fix may be taken younger when its change has been
-  read, and the pull request that takes it says so and says what was read. That goes for a
-  security update Dependabot opens too: when its release is younger than seven days, whoever
-  merges it reads the change first and writes that in the pull request.
+  GitHub Actions) for the same seven days. pnpm does not check GitHub Actions, or its own
+  version in `packageManager`. For those, check the publish date by hand: for an action, its
+  release's date on GitHub
+  (`gh api repos/<owner>/<repo>/releases/tags/<tag> --jq .published_at`); for pnpm,
+  `pnpm view pnpm time`. The exception: a security fix may be taken younger when its change has
+  been read, and the pull request that takes it says so and says what was read. pnpm refuses
+  it until its exact version (`<package>@<version>`; the bare name would exempt every later
+  release too) is listed under `minimumReleaseAgeExclude` in `pnpm-workspace.yaml`; remove the
+  entry once the release is seven days old. At a terminal pnpm offers to add the entry itself:
+  say no unless this exception applies. That goes for a security update Dependabot opens too.
+  Going by Dependabot's source code (no such run has been seen here), it applies no waiting
+  period to those, so when the release is younger than seven days CI's install fails until
+  whoever merges it has read the change, added the entry and written that in the pull request.
 - **Judge a dependency update by what it does here, not by its label or its age alone.** How
   urgent a security alert is depends on whether the flaw can be reached in Conduit (is the
   package in the shipped app or only in the build, and does the vulnerable call ever get

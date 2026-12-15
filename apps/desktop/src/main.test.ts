@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 
 import { describe, it, expect } from "vitest";
 
@@ -18,6 +19,20 @@ describe("@conduit/desktop main (composition root)", () => {
     expect(typeof runApp).toBe("function");
     // No Electron runtime here → the module-footer guard did not call runApp.
     expect(process.versions.electron).toBeUndefined();
+  });
+});
+
+// With rustplus-client listed here as well as in bot-core, electron-builder reads
+// pnpm 11's dependency list wrongly and leaves `long` and `protobufjs` out of the
+// packaged app without an error, and that app cannot start.
+describe("package.json", () => {
+  it("gets rustplus-client at runtime only through bot-core", () => {
+    const manifest = JSON.parse(
+      readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+    ) as { dependencies: Record<string, string> };
+
+    expect(manifest.dependencies).toHaveProperty(["@conduit/bot-core"]);
+    expect(manifest.dependencies).not.toHaveProperty(["@conduit/rustplus-client"]);
   });
 });
 
