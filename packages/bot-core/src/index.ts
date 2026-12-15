@@ -64,6 +64,8 @@ export {
   type PushRecoveryFailure,
 } from "./errors.js";
 
+export { errorForLog, failureCode, failureForLog, type LoggedFailure } from "./log-error.js";
+
 export {
   PUSH_AUTO_RECOVERY_INTERVAL_MS,
   PUSH_HELD_MS,

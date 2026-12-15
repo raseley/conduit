@@ -39,6 +39,7 @@ import {
   SWITCH_AUTO_DELAY_MAX,
   SWITCH_GROUP_MAX_MEMBERS,
   SWITCH_GROUP_NAME_MAX,
+  errorForLog,
 } from "@conduit/bot-core";
 import type {
   AlarmPushShown,
@@ -81,6 +82,7 @@ import {
 } from "./state-lock.js";
 import { NoopPanelStore, type PanelStore } from "./panel-store.js";
 import { PanelQueue } from "./panel-queue.js";
+import { discordErrorCode, discordErrorForLog, isChannelRefusal } from "./failures.js";
 import {
   DISCORD_GATEWAY_GRACE_MS,
   DISCORD_UNRECOVERABLE_CLOSE_CODES,
@@ -354,11 +356,8 @@ function groupNameModal(customId: string, title: string, current?: string): Moda
     .addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(input));
 }
 
-/** Discord error codes that decide what a failed panel edit or delete means. */
-const DISCORD_UNKNOWN_CHANNEL = 10003;
+/** Discord's code for a message that no longer exists: the only one that means a panel is gone. */
 const DISCORD_UNKNOWN_MESSAGE = 10008;
-const DISCORD_MISSING_ACCESS = 50001;
-const DISCORD_MISSING_PERMISSIONS = 50013;
 /**
  * "Maximum number of edits to messages older than 1 hour reached": Discord's
  * undocumented cap on edits to old messages. Panels are old messages, so every
@@ -398,34 +397,8 @@ function panelErrorOutcome(err: unknown): Exclude<PanelWriteOutcome, "ok"> {
   const code = (err as { code?: unknown } | undefined)?.code;
   if (code === DISCORD_UNKNOWN_MESSAGE) return "gone";
   if (code === DISCORD_EDIT_CAP) return "capped";
-  if (
-    code === DISCORD_UNKNOWN_CHANNEL ||
-    code === DISCORD_MISSING_ACCESS ||
-    code === DISCORD_MISSING_PERMISSIONS
-  ) {
-    return "unreachable";
-  }
+  if (isChannelRefusal(err)) return "unreachable";
   return "failed";
-}
-
-/** Discord's numeric error code on a failure, when it has one. */
-function discordErrorCode(err: unknown): number | undefined {
-  const code = (err as { code?: unknown } | undefined)?.code;
-  return typeof code === "number" ? code : undefined;
-}
-
-/**
- * Whether a failure means Discord refuses the bot's posts in a channel until
- * someone acts: no permission (50013) or access (50001), or the channel is
- * gone (10003). Anything else is passing.
- */
-function isChannelRefusal(err: unknown): boolean {
-  const code = discordErrorCode(err);
-  return (
-    code === DISCORD_UNKNOWN_CHANNEL ||
-    code === DISCORD_MISSING_ACCESS ||
-    code === DISCORD_MISSING_PERMISSIONS
-  );
 }
 
 /**
@@ -3403,7 +3376,10 @@ export class DiscordAdapter {
       this.lastServerInfo.set(serverId, await this.core.getServerInfo(serverId));
       this.statusNotes.delete(serverId);
     } catch (err) {
-      this.log.warn({ err, serverId }, "getServerInfo for the Server message failed");
+      this.log.warn(
+        { err: errorForLog(err), serverId },
+        "getServerInfo for the Server message failed",
+      );
       // Say why, rather than leaving "fetching status…" up for good.
       this.lastServerInfo.delete(serverId);
       this.statusNotes.set(serverId, `⚠️ Couldn't fetch status: ${shortFailureReason(err)}`);
@@ -3411,13 +3387,16 @@ export class DiscordAdapter {
     try {
       this.lastTeam.set(serverId, await this.core.getTeam(serverId));
     } catch (err) {
-      this.log.warn({ err, serverId }, "getTeam for the Server message failed");
+      this.log.warn({ err: errorForLog(err), serverId }, "getTeam for the Server message failed");
     }
     if (!opts.clock) return undefined;
     try {
       return formatGameTime(await this.core.getServerTime(serverId));
     } catch (err) {
-      this.log.warn({ err, serverId }, "getServerTime for the Server message failed");
+      this.log.warn(
+        { err: errorForLog(err), serverId },
+        "getServerTime for the Server message failed",
+      );
       return undefined;
     }
   }
@@ -5739,7 +5718,7 @@ export class DiscordAdapter {
         ...(delivery.notify ? {} : { flags: MessageFlags.SuppressNotifications }),
       } as never);
     } catch (err) {
-      this.log.error({ err, channelId }, "send audit line failed");
+      this.log.error({ err: discordErrorForLog(err), channelId }, "send audit line failed");
       this.noteWriteFailed(channelId, err);
       return undefined;
     }
@@ -5841,7 +5820,10 @@ export class DiscordAdapter {
         // The edit pipeline asks rebuildOnEditCap whether to rebuild or pause;
         // that path logs it, and a pause shows in the health.
       } else {
-        this.log.warn({ op, err, channelId, messageId }, "panel write failed; keeping its id");
+        this.log.warn(
+          { op, err: discordErrorForLog(err), channelId, messageId },
+          "panel write failed; keeping its id",
+        );
         this.noteWriteFailed(channelId, err);
       }
       return outcome;
@@ -5889,7 +5871,7 @@ export class DiscordAdapter {
       resolved =
         this.client.channels.cache.get(channelId) ?? (await this.client.channels.fetch(channelId));
     } catch (err) {
-      this.log.warn({ err, channelId }, "channel fetch failed");
+      this.log.warn({ err: discordErrorForLog(err), channelId }, "channel fetch failed");
       this.noteWriteFailed(channelId, err);
       return undefined;
     }

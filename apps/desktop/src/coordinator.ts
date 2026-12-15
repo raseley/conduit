@@ -36,6 +36,7 @@
 
 import {
   BotCore,
+  errorForLog,
   type AuthRenewalNotice,
   type PushHealth,
   type PushRecoveryOptions,
@@ -1004,7 +1005,7 @@ export class Coordinator {
       await this.core.connectServer(serverId);
     } catch (err) {
       this.log.warn(
-        { err, serverId },
+        { err: errorForLog(err), serverId },
         "coordinator: connectServer failed; the client keeps trying",
       );
     }

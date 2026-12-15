@@ -629,6 +629,17 @@ main entry directly. Note `.js` extensions on relative imports (NodeNext resolut
   disconnect, reconnect attempt, re-subscription count, pairings, handled interactions and
   their outcome) at `info`, per-broadcast detail at `debug`, with ids, never values a user
   typed.
+- **A line that repeats on every retry is logged once per outage for each distinct cause**,
+  at its normal level, and its repeats at `debug` (which the app does not write), so one
+  unreachable server cannot push everything else out of the log. bot-core's `logInOutage`
+  does this; a new line on the retry path goes through it. An outage ends at bot-core's
+  `markConnected`, never when the socket opens, or a server that accepts the connection and
+  never answers would start a new one on every cycle. Two failures are logged every time: a
+  device not found on a re-subscribe (`EntityNotFoundError`) and a refused auth token. An
+  expected connection failure is logged by name, message and code, without its stack: pass a
+  caught error that may be one as `err: errorForLog(err)` (bot-core's `log-error.ts`), which
+  returns anything unexpected unchanged, stack and all. Where the caller itself knows a
+  failure is expected, `failureForLog` gives the same format.
 - Persisted shapes (`bot-core/types.ts`) must stay JSON-serializable — no class instances,
   no `Long`, no protobuf — so any `StateStore` backend round-trips them losslessly. Entity
   ids are 64-bit on the server but stored as JS numbers (exact up to 2^53); the boundaries
