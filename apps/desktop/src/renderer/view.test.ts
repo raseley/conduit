@@ -583,7 +583,11 @@ describe("status window", () => {
 });
 
 const read = (file: string) => readFileSync(new URL(file, import.meta.url), "utf8");
-const html = read("./index.html").replace(/<!--[\s\S]*?-->/g, "");
+/** The page without its comments, so a commented-out element counts as missing. */
+const html = read("./index.html")
+  .split("<!--")
+  .map((part, i) => (i === 0 ? part : part.split("-->").slice(1).join("-->")))
+  .join("");
 
 describe("app.js against index.html and view.ts", () => {
   const app = read("./app.js");
