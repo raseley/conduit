@@ -1212,21 +1212,31 @@ export class RustPlusClient extends EventEmitter {
     return new Promise<rustplus.AppResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(seq);
-        reject(new ConnectionError(`request ${seq} timed out`));
+        // The same words every time: a host tells repeated failures by them.
+        reject(new ConnectionError("request timed out"));
       }, this.requestTimeoutMs);
       if (typeof timer === "object" && timer.unref) timer.unref();
 
       this.pending.set(seq, { resolve, reject, timer });
 
+      const ws = this.ws!;
+      // A socket whose close has begun still counts as connected here until its
+      // 'close' event; `ws` fails a write on it with an error that has no code.
+      const closing = ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED;
       try {
-        this.ws!.send(bytes, (err) => {
+        ws.send(bytes, (err) => {
           if (err) {
             const p = this.pending.get(seq);
             if (p) {
               this.pending.delete(seq);
               clearTimeout(p.timer);
             }
-            reject(new ConnectionError("send failed", { cause: err }));
+            // That is an ordinary drop, reported as any request after it is.
+            reject(
+              closing
+                ? new ConnectionError("not connected")
+                : new ConnectionError("send failed", { cause: err }),
+            );
           }
         });
         this.noteWrite();

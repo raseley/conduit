@@ -56,6 +56,7 @@ import {
   ValidationError,
   type PushRecoveryFailure,
 } from "./errors.js";
+import { errorForLog, failureKey } from "./log-error.js";
 import {
   duePushNotice,
   PUSH_AUTO_RECOVERY_INTERVAL_MS,
@@ -735,11 +736,14 @@ export class BotCore extends EventEmitter {
 
   /**
    * Each server's connection status, and while reconnecting its grace timer
-   * and when that was armed (bot-core's clock).
+   * and when that was armed (bot-core's clock). While it is not connected,
+   * `logged` holds what this outage has logged already (see
+   * {@link logInOutage}); it goes when the server is connected, or with the
+   * entry.
    */
   private readonly connection = new Map<
     string,
-    ServerStatus & { graceTimer?: unknown; graceArmedAt?: number }
+    ServerStatus & { graceTimer?: unknown; graceArmedAt?: number; logged?: Set<string> }
   >();
   private readonly offlineGraceMs: number;
   private readonly now: () => number;
@@ -2731,6 +2735,33 @@ export class BotCore extends EventEmitter {
   }
 
   /**
+   * Log a line that can come back on every retry while a server is down. An
+   * outage is the time its status is not `connected` (so a server that accepts
+   * the socket and never answers does not start a new one at each redial):
+   * during it the line is logged once for each `cause`, and repeats go to
+   * debug, or one unreachable server would push everything else out of the log.
+   * Outside an outage it is always logged.
+   */
+  private logInOutage(
+    level: "info" | "warn",
+    cause: string,
+    fields: { serverId: string; [key: string]: unknown },
+    msg: string,
+  ): void {
+    const entry = this.connection.get(fields.serverId);
+    if (entry && entry.status !== "connected") {
+      entry.logged ??= new Set();
+      const key = `${msg}: ${cause}`;
+      if (entry.logged.has(key)) {
+        this.log.debug(fields, msg);
+        return;
+      }
+      entry.logged.add(key);
+    }
+    this.log[level](fields, msg);
+  }
+
+  /**
    * bot-core begins connecting a server it has no status for yet (at start-up,
    * or a new pairing): that counts as a fresh drop. The server is reported
    * `reconnecting` with the usual grace period, so one that connects within it
@@ -2866,9 +2897,16 @@ export class BotCore extends EventEmitter {
   private markOffline(serverId: string): void {
     const entry = this.connection.get(serverId);
     if (entry?.status !== "reconnecting") return;
-    const { lastSeenAt, connectingSince, connectingAfterPairing } = entry;
+    const { lastSeenAt, connectingSince, connectingAfterPairing, logged } = entry;
     const pairing = connectingAfterPairing ? { connectingAfterPairing: true } : {};
-    this.connection.set(serverId, { status: "offline", lastSeenAt, connectingSince, ...pairing });
+    this.connection.set(serverId, {
+      status: "offline",
+      lastSeenAt,
+      connectingSince,
+      ...pairing,
+      // The same outage goes on.
+      logged,
+    });
     const firstConnect =
       connectingSince === undefined
         ? {}
@@ -3090,7 +3128,13 @@ export class BotCore extends EventEmitter {
         } catch (err) {
           failed += 1;
           this.dropInterestIfGone(managed, entityId, err);
-          this.log.warn({ err, serverId, entityId }, "re-subscribe getEntityInfo failed");
+          const line = "re-subscribe getEntityInfo failed";
+          const fields = { err: errorForLog(err), serverId, entityId };
+          // Not found is about this one device, and the only trace that it
+          // could not be watched: always logged. Anything else is the server's
+          // failure, the same for every device, so once for all of them.
+          if (err instanceof EntityNotFoundError) this.log.warn(fields, line);
+          else this.logInOutage("warn", failureKey(err), fields, line);
           continue;
         }
         // Nothing more is reported for a server removed meanwhile.
@@ -3109,7 +3153,9 @@ export class BotCore extends EventEmitter {
         return false;
       }
       if (overtaken()) {
-        this.log.info(
+        this.logInOutage(
+          "info",
+          "",
           { serverId, requested, done },
           "rust+ re-subscription overtaken by a new connection: starting over",
         );
@@ -3120,7 +3166,9 @@ export class BotCore extends EventEmitter {
       this.changeAlarmWatch(serverId, () => {
         managed.resubscribedOpens = opens;
       });
-      this.log.info(
+      this.logInOutage(
+        "info",
+        "",
         { serverId, requested, refreshed: requested - failed, failed },
         "rust+ entities re-subscribed",
       );
@@ -4149,7 +4197,7 @@ export class BotCore extends EventEmitter {
       try {
         await this.connectServer(serverId);
       } catch (err) {
-        this.log.warn({ err, serverId }, "reconnect after refresh failed");
+        this.log.warn({ err: errorForLog(err), serverId }, "reconnect after refresh failed");
       }
     }
   }
@@ -4237,7 +4285,12 @@ export class BotCore extends EventEmitter {
     try {
       info = await managed.client.getInfo();
     } catch (err) {
-      this.log.warn({ err, serverId }, "device check: getInfo failed; left for the next connect");
+      this.logInOutage(
+        "warn",
+        failureKey(err),
+        { err: errorForLog(err), serverId },
+        "device check: getInfo failed; left for the next connect",
+      );
       return;
     }
     let why = abandonedBy();
@@ -4299,8 +4352,10 @@ export class BotCore extends EventEmitter {
           removed.push(device);
         } else {
           failed += 1;
-          this.log.warn(
-            { err, serverId, entityId: device.entityId },
+          this.logInOutage(
+            "warn",
+            failureKey(err),
+            { err: errorForLog(err), serverId, entityId: device.entityId },
             "device check: getEntityInfo failed; device kept",
           );
         }
@@ -4454,7 +4509,10 @@ export class BotCore extends EventEmitter {
       const info = await managed.client.getEntityInfo(entityId);
       this.evaluateAutoTimer(serverId, entityId, info.value ?? false);
     } catch (err) {
-      this.log.warn({ err, serverId, entityId }, "auto-revert re-arm getEntityInfo failed");
+      this.log.warn(
+        { err: errorForLog(err), serverId, entityId },
+        "auto-revert re-arm getEntityInfo failed",
+      );
     }
   }
 
@@ -4465,7 +4523,7 @@ export class BotCore extends EventEmitter {
     try {
       await this.toggleEntity(serverId, entityId, target);
     } catch (err) {
-      this.log.warn({ err, serverId, entityId }, "auto-revert toggle failed");
+      this.log.warn({ err: errorForLog(err), serverId, entityId }, "auto-revert toggle failed");
     }
   }
 
@@ -4701,10 +4759,17 @@ export class BotCore extends EventEmitter {
       // grace still running, until the server sends a frame. The re-requests
       // below give it something to answer, or else the request for the time.
       const awaitingFrame = client.killsSinceLastFrame > 0;
-      this.log.info(
-        { serverId: server.id, route: client.route, ...(awaitingFrame ? { awaitingFrame } : {}) },
-        "rust+ connected",
-      );
+      const opened = { serverId: server.id, route: client.route };
+      if (awaitingFrame) {
+        this.logInOutage(
+          "info",
+          String(client.route),
+          { ...opened, awaitingFrame },
+          "rust+ connected",
+        );
+      } else {
+        this.log.info(opened, "rust+ connected");
+      }
       managed.awaitingFrame = awaitingFrame;
       // Before any pass is started or joined below: one still running from the
       // socket before this one must start over.
@@ -4740,7 +4805,9 @@ export class BotCore extends EventEmitter {
       this.markConnected(server.id);
     });
     client.on("reconnecting", (info: { attempt: number; delayMs: number }) => {
-      this.log.info(
+      this.logInOutage(
+        "info",
+        "",
         { serverId: server.id, attempt: info.attempt, delayMs: info.delayMs },
         "rust+ reconnect scheduled",
       );
@@ -4748,7 +4815,9 @@ export class BotCore extends EventEmitter {
     client.on("disconnected", (info: { code: number; reason: string }) => {
       // With the route: a handshake the client gave up (reason "handshake
       // timeout") never connected, so no other line says which route hung.
-      this.log.info(
+      this.logInOutage(
+        "info",
+        `${client.route} ${info?.code} ${info?.reason}`,
         { serverId: server.id, route: client.route, code: info?.code, reason: info?.reason },
         "rust+ disconnected",
       );
@@ -4765,7 +4834,10 @@ export class BotCore extends EventEmitter {
     client.on("error", (err: Error) => {
       // One refused handshake is not yet a refused token: the client retries it
       // and reports `authRejected` if the retries are refused too.
-      this.log.warn({ err, serverId: server.id }, "rustplus client error");
+      // The client stops after a few refusals, so each is logged.
+      const fields = { err: errorForLog(err), serverId: server.id };
+      if (err instanceof AuthError) this.log.warn(fields, "rustplus client error");
+      else this.logInOutage("warn", failureKey(err), fields, "rustplus client error");
     });
     client.on("authRejected", (err: Error) => {
       // The companion socket refused the auth token on every retry, and the
@@ -4775,7 +4847,10 @@ export class BotCore extends EventEmitter {
       this.noteAuthTokenRejected(err);
       if (server.ip && server.port !== undefined) {
         this.connectServer(server.id).catch((directErr: unknown) => {
-          this.log.warn({ err: directErr, serverId: server.id }, "direct fallback failed");
+          this.log.warn(
+            { err: errorForLog(directErr), serverId: server.id },
+            "direct fallback failed",
+          );
         });
       }
     });

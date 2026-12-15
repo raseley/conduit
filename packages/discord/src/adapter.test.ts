@@ -15,7 +15,7 @@
 import { EventEmitter } from "node:events";
 
 import { describe, it, expect, vi } from "vitest";
-import { Events, MessageFlags } from "discord.js";
+import { Events, HTTPError, MessageFlags } from "discord.js";
 
 import {
   BotCore,
@@ -5746,6 +5746,115 @@ describe("adapter: alarm pushes and alarm watching", () => {
       expect(payloads(h)[1]?.flags).toBe(MessageFlags.SuppressNotifications);
       expect(h.core.pushNoticesRecorded.map((r) => r.notice)).toEqual([plain]);
     });
+  });
+});
+
+describe("adapter: how a failed call is logged", () => {
+  const brokenLine = () => Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+  const brokenLineLogged = { type: "Error", message: "read ECONNRESET", code: "ECONNRESET" };
+  const bug = () => new TypeError("boom is not a function");
+
+  /** Started, with the control and the logging channel served by the one fake channel. */
+  async function loggingHarness() {
+    const state = postedState({ config: makeConfig({ loggingChannelId: "log-chan" }) });
+    const h = makeHarness(state, { existingMessages: POSTED_MESSAGES });
+    await h.start();
+    return h;
+  }
+
+  /** bot-core's own ConnectionError: a request to a server whose socket is not open. */
+  async function notConnected(): Promise<unknown> {
+    const core = new BotCore(
+      new InMemoryStateStore({ servers: [makeServer(SERVER_ID)] }),
+      new EventEmitter() as never,
+    );
+    // No sign-in is stored, so the client has nothing to open a socket with: it
+    // only waits to try again, until the stop ends the connect.
+    const connecting = core.connectServer(SERVER_ID).catch(() => undefined);
+    await flush();
+    const err = await core.getServerInfo(SERVER_ID).catch((e: unknown) => e);
+    await core.stop();
+    await connecting;
+    return err;
+  }
+
+  it.each(["getServerInfo", "getTeam", "getServerTime"])(
+    "%s for the Server message: a lost server without a stack, anything else with it",
+    async (method) => {
+      const h = await loggingHarness();
+      const line = `${method} for the Server message failed`;
+      const refresh = () =>
+        h.adapter.dispatch(
+          makeClick(h.id("server", "refresh", SERVER_ID), { roles: ["USER"] }).interaction,
+        );
+
+      h.core.failWith(method, await notConnected());
+      await refresh();
+      expect(h.log.fields("warn", line)).toEqual([
+        { err: { type: "ConnectionError", message: "not connected" }, serverId: SERVER_ID },
+      ]);
+
+      const unexpected = bug();
+      h.core.failWith(method, unexpected);
+      await refresh();
+      expect((h.log.fields("warn", line)[1] as { err: unknown }).err).toBe(unexpected);
+    },
+  );
+
+  it("a line that could not be sent", async () => {
+    const h = await loggingHarness();
+    const post = async (err: unknown): Promise<unknown> => {
+      h.chan.failSends(err);
+      h.core.emit("playerDeath", { name: "Bob" });
+      await h.settle();
+      return h.log.fields("error", "send audit line failed").at(-1);
+    };
+
+    expect(await post(brokenLine())).toEqual({ err: brokenLineLogged, channelId: "log-chan" });
+    expect(await post(discordError(50013, "Missing Permissions"))).toEqual({
+      err: { type: "DiscordAPIError", message: "Missing Permissions", code: 50013 },
+      channelId: "log-chan",
+    });
+    const unexpected = discordError(50035, "Invalid Form Body");
+    expect(((await post(unexpected)) as { err: unknown }).err).toBe(unexpected);
+  });
+
+  it("a channel that could not be fetched", async () => {
+    const h = await loggingHarness();
+    h.client.channels.cache.get = () => undefined;
+    const post = async (err: unknown): Promise<unknown> => {
+      h.client.channels.fetch = async () => {
+        throw err;
+      };
+      h.core.emit("playerDeath", { name: "Bob" });
+      await h.settle();
+      return h.log.fields("warn", "channel fetch failed").at(-1);
+    };
+
+    expect(await post(brokenLine())).toEqual({ err: brokenLineLogged, channelId: "log-chan" });
+    const unexpected = bug();
+    expect(((await post(unexpected)) as { err: unknown }).err).toBe(unexpected);
+  });
+
+  it("a panel that could not be written", async () => {
+    const h = await loggingHarness();
+    const write = async (err: unknown): Promise<unknown> => {
+      h.chan.failFetch("server-1", err);
+      await h.adapter.reconstructPanels();
+      return h.log.fields("warn", "panel write failed; keeping its id").at(-1);
+    };
+    const ids = { op: "edit", channelId: "control-chan", messageId: "server-1" };
+
+    const unavailable = new HTTPError(503, "Service Unavailable", "GET", "https://discord.test", {
+      files: undefined,
+      body: undefined,
+    });
+    expect(await write(unavailable)).toEqual({
+      ...ids,
+      err: { type: "HTTPError", message: "Service Unavailable", code: 503 },
+    });
+    const unexpected = bug();
+    expect(((await write(unexpected)) as { err: unknown }).err).toBe(unexpected);
   });
 });
 

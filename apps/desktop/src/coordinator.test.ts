@@ -13,7 +13,7 @@ import {
   type ServerStatus,
   type StoredCredentials,
 } from "@conduit/bot-core";
-import { RustPlusClient } from "@conduit/rustplus-client";
+import { ConnectionError, RustPlusClient } from "@conduit/rustplus-client";
 import {
   describeDiscordHealth,
   type DiscordHealth,
@@ -1383,6 +1383,43 @@ describe("Coordinator", () => {
     await vi.waitFor(() => expect(core.connectServer).toHaveBeenCalledTimes(1));
     // The rejection is caught and logged; nothing escapes as an unhandled rejection.
     await new Promise((r) => setTimeout(r, 0));
+  });
+
+  it("logs a server unreachable at start-up without a stack, and an unexpected failure as it is", async () => {
+    const core = new FakeCore();
+    core.servers = [
+      { id: "srv-1", name: "Server One" },
+      { id: "srv-2", name: "Server Two" },
+    ];
+    const refused = Object.assign(new Error("connect ECONNREFUSED 10.0.0.1:28082"), {
+      code: "ECONNREFUSED",
+    });
+    const unexpected = new Error("boom");
+    core.connectServer
+      .mockRejectedValueOnce(new ConnectionError(refused.message, { cause: refused }))
+      .mockRejectedValueOnce(unexpected);
+    const warnings: { obj: unknown; msg?: string }[] = [];
+    const logger: Logger = {
+      debug: () => {},
+      info: () => {},
+      warn: (obj, msg) => warnings.push({ obj, msg }),
+      error: () => {},
+    };
+    const store = bootstrappedStore("2099-01-01T00:00:00.000Z");
+    const { coordinator } = makeCoordinator({ store, core, logger });
+    await coordinator.start();
+
+    const logged = warnings
+      .filter((w) => w.msg === "coordinator: connectServer failed; the client keeps trying")
+      .map((w) => w.obj as { err: object; serverId: string });
+    expect(logged.map((l) => l.serverId)).toEqual(["srv-1", "srv-2"]);
+    expect({ ...logged[0]!.err }).toEqual({
+      type: "ConnectionError",
+      message: "connect ECONNREFUSED 10.0.0.1:28082",
+      code: "ECONNREFUSED",
+    });
+    expect(logged[0]!.err).not.toHaveProperty("stack");
+    expect(logged[1]!.err).toBe(unexpected);
   });
 
   it("a failed push-listener start still brings the rest online; the push row is bot-core's", async () => {

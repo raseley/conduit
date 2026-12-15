@@ -63,6 +63,8 @@ class FakeSocket extends EventEmitter {
   readonly sent: SentRequest[] = [];
   /** When set, `send` reports this error through its callback. */
   sendCallbackError: Error | null = null;
+  /** As on `ws`: 1 open, 2 closing, 3 closed. */
+  readyState = 1;
   /** When set, `send` throws synchronously. */
   sendThrows: Error | null = null;
   /** When set, `close` throws synchronously. */
@@ -1003,7 +1005,7 @@ describe("RustPlusClient — request/response correlation", () => {
     await vi.advanceTimersByTimeAsync(1);
     const err = await outcome;
     expect(err).toBeInstanceOf(ConnectionError);
-    expect((err as Error).message).toMatch(/request 1 timed out/);
+    expect((err as Error).message).toBe("request timed out");
     // A slow server is not a dropped socket.
     expect(h.client.connected).toBe(true);
   });
@@ -1046,6 +1048,22 @@ describe("RustPlusClient — request/response correlation", () => {
     expect(err).toBeInstanceOf(ConnectionError);
     expect((err as Error).message).toMatch(/send failed/);
     expect((err as Error & { cause?: unknown }).cause).toBe(cause);
+  });
+
+  it.each([
+    ["closing", 2],
+    ["closed", 3],
+  ])("a request on a socket already %s fails as not connected", async (_state, readyState) => {
+    const h = await makeConnected();
+    // The close has begun, but its 'close' event has not come yet.
+    h.socket().readyState = readyState;
+    h.socket().sendCallbackError = new Error("WebSocket is not open");
+    expect(h.client.connected).toBe(true);
+
+    const err = await rejection(h.client.getInfo());
+    expect(err).toBeInstanceOf(ConnectionError);
+    expect((err as Error).message).toBe("not connected");
+    expect((err as Error & { cause?: unknown }).cause).toBeUndefined();
   });
 
   it("rejects with the cause when the socket throws on send", async () => {
