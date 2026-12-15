@@ -6,10 +6,11 @@
 .DESCRIPTION
     Walks a fresh checkout all the way to a running Electron app:
 
-        1. Verifies prerequisites (Node >= 22.12) and finds a pnpm that actually
-           runs: the one on PATH (activated through Corepack when Corepack is
-           present), else the pinned version through npx. Node 25+ no longer
-           bundles Corepack, and an upgrade can leave dead pnpm shims behind.
+        1. Verifies prerequisites (Node >= 22.13) and finds a pnpm that actually
+           runs, at the version this repo pins: the one on PATH (activated
+           through Corepack when Corepack is present), else through npx. Node 25+
+           no longer bundles Corepack, and an upgrade can leave dead pnpm shims
+           behind.
         2. Installs workspace dependencies (pnpm).
         3. Ensures the Electron runtime binary is actually downloaded
            (pnpm install no longer downloads it, so a fresh
@@ -34,7 +35,9 @@
     .exe) and follow the wizard.
 
 .PARAMETER SkipInstall
-    Skip 'pnpm install' (use when dependencies are already installed).
+    Skip 'pnpm install' (use when dependencies are already installed). This also
+    turns off the install pnpm would otherwise start by itself before a script
+    when node_modules does not match the lockfile.
 
 .PARAMETER SkipBuild
     Skip proto generation and 'pnpm -r build' (use for a fast re-launch when
@@ -89,7 +92,8 @@ function Invoke-Checked {
 }
 
 # How pnpm is invoked for this run: plain 'pnpm', or 'npx --yes pnpm@<pinned>'
-# when no working pnpm is on PATH. Set once in the prerequisites step.
+# when the pnpm on PATH does not run or is another version. Set once in the
+# prerequisites step.
 $script:PnpmExe = "pnpm"
 $script:PnpmPrefix = @()
 
@@ -167,18 +171,18 @@ try {
 
     $node = Get-Command node -ErrorAction SilentlyContinue
     if (-not $node) {
-        throw "Node.js is not on PATH. Install Node 22.12+ from https://nodejs.org and re-run."
+        throw "Node.js is not on PATH. Install Node 22.13+ from https://nodejs.org and re-run."
     }
     $nodeVersion = (& node --version).TrimStart('v')
     $nodeMajor = [int]($nodeVersion.Split('.')[0])
     $nodeMinor = [int]($nodeVersion.Split('.')[1])
-    if ($nodeMajor -lt 22 -or ($nodeMajor -eq 22 -and $nodeMinor -lt 12)) {
-        throw "Node 22.12+ required (found v$nodeVersion). Upgrade from https://nodejs.org."
+    if ($nodeMajor -lt 22 -or ($nodeMajor -eq 22 -and $nodeMinor -lt 13)) {
+        throw "Node 22.13+ required (found v$nodeVersion). Upgrade from https://nodejs.org."
     }
     Write-Ok "Node v$nodeVersion"
 
     # The pnpm version this repo pins (package.json "packageManager").
-    $pinnedPnpm = "pnpm@9.15.9"
+    $pinnedPnpm = "pnpm@11.29.0"
     try {
         $pm = (Get-Content (Join-Path $RepoRoot "package.json") -Raw | ConvertFrom-Json).packageManager
         if ($pm -match '^pnpm@[0-9A-Za-z.\-]+') { $pinnedPnpm = $Matches[0] }
@@ -197,18 +201,25 @@ try {
         }
     }
 
-    # Use the pnpm on PATH only if it really runs; otherwise run the pinned
-    # version through npx, which needs nothing installed globally.
+    # Use the pnpm on PATH only if it really runs, at the pinned version (pnpm 10
+    # and 11 switch to it by themselves; pnpm 9 does not, and refuses to install
+    # here). Otherwise run the pinned version through npx, which needs nothing
+    # installed globally.
+    $pinnedVersion = $pinnedPnpm -replace '^pnpm@', ''
     $pnpmVersion = Get-ToolVersion -Exe "pnpm"
-    if ($pnpmVersion) {
+    if ($pnpmVersion -eq $pinnedVersion) {
         Write-Ok "pnpm v$pnpmVersion"
     } else {
         $stale = Get-Command pnpm -ErrorAction SilentlyContinue
-        if ($stale) {
+        if ($pnpmVersion) {
+            Write-Warn "The pnpm on PATH is v$pnpmVersion; this repo needs v$pinnedVersion."
+        } elseif ($stale) {
             Write-Warn "'pnpm' is on PATH ($($stale.Source)) but does not run."
-            Write-Warn "This is usually a Corepack shim left behind by an upgrade to Node 25+,"
-            Write-Warn "which no longer bundles Corepack. To repair it for good, delete the"
-            Write-Warn "pnpm*/pnpx*/yarn* files in that folder from an elevated prompt, then run:"
+            Write-Warn "On Node older than 22.14 the bundled Corepack is too old to download"
+            Write-Warn "pnpm: update Node. Otherwise this is usually a Corepack shim left behind"
+            Write-Warn "by an upgrade to Node 25+, which no longer bundles Corepack. To repair"
+            Write-Warn "that for good, delete the pnpm*/pnpx*/yarn* files in that folder from an"
+            Write-Warn "elevated prompt, then run:"
             Write-Warn "    npm install -g corepack; corepack enable; corepack prepare $pinnedPnpm --activate"
         } else {
             Write-Warn "pnpm is not installed (Node 25+ no longer bundles Corepack)."
@@ -216,11 +227,18 @@ try {
         $npxArgs = @("--yes", $pinnedPnpm)
         $pnpmVersion = Get-ToolVersion -Exe "npx" -Arguments $npxArgs
         if (-not $pnpmVersion) {
-            throw "No working pnpm found, and 'npx --yes $pinnedPnpm' did not run either. Install pnpm 9.x (https://pnpm.io/installation) and re-run."
+            throw "No working pnpm found, and 'npx --yes $pinnedPnpm' did not run either. Install $pinnedPnpm (https://pnpm.io/installation) and re-run."
         }
         $script:PnpmExe = "npx"
         $script:PnpmPrefix = $npxArgs
         Write-Ok "pnpm v$pnpmVersion (via 'npx --yes $pinnedPnpm' for this run)"
+    }
+
+    if ($SkipInstall) {
+        # pnpm installs by itself before a script when node_modules does not match
+        # the lockfile. Besides ignoring -SkipInstall, that could replace Electron
+        # after the step below has made sure its binary is there.
+        $script:PnpmPrefix = @($script:PnpmPrefix) + @("--config.verify-deps-before-run=false")
     }
 
     # --- 2. install dependencies ---------------------------------------------
@@ -245,10 +263,15 @@ try {
     # pnpm symlinks node_modules/electron into the content-addressable store; the
     # real install.js / dist / path.txt live in the link target. Resolve it so we
     # download + extract into the actual files (writing through the link also works
-    # on Windows, but resolving keeps paths unambiguous in messages).
+    # on Windows, but resolving keeps paths unambiguous in messages). The target is
+    # a full path for a junction, but relative to the link's own folder for the
+    # symbolic link pnpm 11 makes where Windows allows one; Combine takes both.
     $electronDir = $electronPkg
     $linkTarget = (Get-Item $electronPkg).Target
-    if ($linkTarget) { $electronDir = @($linkTarget)[0] }
+    if ($linkTarget) {
+        $linkParent = Split-Path -Parent $electronPkg
+        $electronDir = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($linkParent, @($linkTarget)[0]))
+    }
 
     $electronExe = Resolve-ElectronExe -Dir $electronDir
 

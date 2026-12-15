@@ -70,14 +70,19 @@ The boundaries are enforced: `pnpm lint` fails on a cross-tier import.
 
 ## Prerequisites
 
-- **Node.js** ≥ 22.12 (Electron 45's installer requires it)
-- **pnpm** 9 (the repo pins `pnpm@9.15.9` via `packageManager`). Node 22–24 bundle
+- **Node.js** ≥ 22.13 (pnpm 11 requires it)
+- **pnpm** 11 (the repo pins `pnpm@11.29.0` via `packageManager`). Node 22–24 bundle
   Corepack, so `corepack enable` is enough. Node 25+ does not: run
-  `npm install -g corepack` first, or install pnpm directly. If `pnpm` fails with
+  `npm install -g corepack` first, or install pnpm directly (pnpm 9 refuses to run here;
+  10 and 11 switch to the pinned version by themselves). If `pnpm` fails with
+  `Cannot find matching keyid`, Corepack is older than 0.31 and cannot download any current
+  pnpm: update Node (22.13 bundles 0.30, 22.14 bundles 0.31). A newer Corepack installed
+  through npm does not help on Windows, where the Node folder usually comes first on PATH.
+  If `pnpm` fails with
   `Cannot find module ...\corepack\dist\pnpm.js` after a Node upgrade, the Node folder
   still holds the old Corepack shims — delete its `pnpm*`/`pnpx*`/`yarn*` files (elevated
   prompt), then set Corepack up again. Any command here also works as
-  `npx pnpm@9.15.9 <command>` in the meantime.
+  `npx pnpm@11.29.0 <command>` in the meantime.
 - **Windows** for running/packaging the desktop app (Electron + electron-builder)
 
 ## Getting started
@@ -104,8 +109,9 @@ scripts/setup-and-launch.ps1
 
 This script handles the whole fresh-checkout → running-Electron path: prerequisites,
 dependencies, the Electron binary, `gen:proto`, build, and launch. It checks that `pnpm`
-really runs and otherwise uses the pinned version through `npx`. Secrets (Steam, Discord
-bot token, server pairing) are entered in the in-app wizard — never on the command line.
+really runs, at the version the repo pins, and otherwise uses that version through `npx`.
+Secrets (Steam, Discord bot token, server pairing) are entered in the in-app wizard — never
+on the command line.
 
 ### Packaging a distributable `.exe`
 

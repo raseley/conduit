@@ -1,3 +1,31 @@
+# pnpm's settings for this repo. pnpm 9 reads only the package list from this file, so
+# `engines.pnpm` in package.json makes it refuse to run instead of skipping the
+# release-age rule and rewriting the lockfile without the overrides.
+
 packages:
   - "packages/*"
   - "apps/*"
+
+# Refuse any release published less than seven days ago (in minutes), whether it is a
+# direct dependency or one that another package brings in, and whether it is being
+# resolved or is already in pnpm-lock.yaml. A hijacked or mistaken release is usually
+# caught within days. A security fix that must be taken sooner is listed by its exact
+# version under `minimumReleaseAgeExclude`; CLAUDE.md says when that is allowed.
+minimumReleaseAge: 10080
+
+autoInstallPeers: true
+strictPeerDependencies: false
+
+overrides:
+  "@types/node": ^24.19.4
+  # electron-builder's packages declare minimatch ranges that hold only versions with
+  # open security advisories. Remove both once it declares a patched range itself.
+  app-builder-lib>minimatch: ^11.0.8
+  "@electron/universal>minimatch": ^11.0.8
+
+# Which dependencies may run their install scripts. pnpm fails the install on a package
+# with such a script that is not listed here, so a new one is a decision, not a surprise.
+allowBuilds:
+  electron: true
+  # Prepares the Squirrel.Windows installer, which Conduit does not build.
+  electron-winstaller: false

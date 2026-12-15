@@ -13,6 +13,8 @@ updates:
     # Propose a release only once it has been published for seven days: a
     # hijacked or mistaken release is usually caught within days. Without this
     # key Dependabot waits three days. Security updates are not held back by it.
+    # pnpm refuses the same releases at install (`minimumReleaseAge` in
+    # pnpm-workspace.yaml), so keep the two periods equal.
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5

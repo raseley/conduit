@@ -16,10 +16,10 @@
     "@conduit/bot-core": "workspace:*",
     "@conduit/discord": "workspace:*",
     "@conduit/fcm": "workspace:*",
-    "@conduit/rustplus-client": "workspace:*",
     "pino": "^10.4.0"
   },
   "devDependencies": {
+    "@conduit/rustplus-client": "workspace:*",
     "electron": "^45.6.1",
     "electron-builder": "^26.18.0"
   }

@@ -22,8 +22,9 @@ rustplus-proto ← rustplus-client ← bot-core ← discord
                                   all ← apps/desktop  (this package)
 ```
 
-It depends on `@conduit/bot-core`, `@conduit/discord`, `@conduit/fcm`, and
-`@conduit/rustplus-client`, plus `pino` for logging. It has no native dependencies (see
+It depends on `@conduit/bot-core`, `@conduit/discord` and `@conduit/fcm`, plus `pino` for
+logging. `@conduit/rustplus-client` is a dev dependency, for the tests only, and must stay
+one (see [Packaging](#packaging)). It has no native dependencies (see
 [State persistence](#state-persistence)).
 
 ## Architecture: thin Electron glue over electron-free logic
@@ -105,6 +106,13 @@ against `electron-builder.yml`, producing both an **NSIS installer** and a
 product name `Conduit`). Output lands in `release/`. Auto-update against GitHub
 Releases is stubbed in the config until the repo owner and code-signing cert are
 set. Packaging requires Electron's binary to be downloaded locally.
+
+Keep `@conduit/rustplus-client` out of `dependencies` in `package.json`; the app gets it
+through `@conduit/bot-core`. `pnpm list` in pnpm 11 shows a repeated package's
+dependencies only once, and with `rustplus-client` listed here as well, electron-builder
+(seen with 26.18.0) misreads that and leaves `long` and `protobufjs` out of the packaged
+app. The packaging run still succeeds, but the app it builds cannot start. A test in
+`src/main.test.ts` checks this.
 
 ## Configuration & secrets
 
