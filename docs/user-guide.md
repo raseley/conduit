@@ -7,6 +7,10 @@ Everything about setting up and running Conduit, in more detail than the
 - [Running it for your group](#running-it-for-your-group)
 - [Day to day](#day-to-day)
 - [Troubleshooting](#troubleshooting)
+- What a line in the logging channel means: 🚨 ⚠️ ✅ [alarms](#alarm-alerts),
+  🔴 🟢 🔑 [push notifications](#when-push-notifications-are-down),
+  🔑 [Steam sign-in](#when-the-steam-sign-in-expires), 💤 [sleep](#when-the-pc-sleeps),
+  🧹 [wipes](#when-the-server-wipes)
 
 ## First-time setup
 
@@ -48,15 +52,14 @@ From there you can:
 - add cameras, post the panels afresh with **Rebuild panels**, and set up **Pushover**.
   Other devices need nothing here: pair them in-game.
 
-Anyone with a Conduit role can run **`/conduit status`** for a quick status with links to
-the panels.
+Anyone with a Conduit role can run **`/conduit status`** to see which Rust servers are paired.
 
 ### Who can do what
 
 - **User roles** can use the devices: turn switches on and off, refresh, look at and watch
   storage contents, and capture cameras.
 - **Admin roles** can do all of that, plus open the Setup hub, add, rename and remove
-  devices, and change switch and alarm settings.
+  devices, change switch and alarm settings, and remove a server.
 - **Everyone else** can see the panels (if they can see the channel) but can't press
   anything. Conduit checks every click and tells them they need a role.
 
@@ -66,9 +69,9 @@ Admin role and the one called **Conduit** as the User role (capital letters don'
 It looks when it starts and whenever the Setup hub opens, and never replaces roles you chose
 yourself.
 
-Your Discord server's owner and administrators can always use the Setup hub, even before
-any roles are chosen, so you can't lock yourself out. They still need a Conduit role to use
-the devices.
+Your Discord server's owner and administrators can always use the Setup hub and remove a Rust
+server, even before any roles are chosen, so you can't lock yourself out. They still need a
+Conduit role to use the devices.
 
 ### The panels
 
@@ -85,36 +88,99 @@ and mentions you (with no logging channel set, only you see it), and that camera
 switch / alarm / monitor / camera…** menu for everything else: renaming, auto-off timers,
 alarm loudness and paging, watching a storage monitor, and removing a device.
 
+To turn several switches on or off with one button, put them in a switch group: open **Manage a
+switch…** and choose **New group…**.
+
 Panels only ever show what the server last reported. A switch Conduit hasn't heard from
 yet shows as **Unknown** with a **Refresh** button rather than a guess, and after a click
 the button shows **Waiting…** until the server confirms it. If the server connection drops,
-the Server message shows 🟡 Reconnecting, then 🔴 Offline if it's still down after a minute,
-and the buttons are disabled until it's back.
+the Server message shows 🟡 Reconnecting, then 🔴 Offline if it's still down after a minute.
+Until it's back, the device buttons are disabled and alarms read "state unknown".
 
 ### The activity log
 
 The logging channel gets a timestamped line for every button press and command (with who
-did it), every device change, and in-game events such as deaths and team chat. These lines
-are **silent**: the channel shows as unread but nobody gets a notification. Two things do
-notify:
+did it), every device change, and your in-game team chat. These lines are **silent**: the
+channel shows as unread but nobody gets a notification. These do notify:
 
 - **Alarms**, at the level you choose per alarm: **Silent** (no notification),
   **Normal** (the default: a notification, no ping), **Active** (pings @here) or
   **Everyone** (pings @everyone).
-- **Steam sign-in reminders** (see [Day to day](#day-to-day)), which ping your Admin
-  roles.
+- **Warnings that a server's alarms aren't being watched**, which ping your Admin roles (see
+  [Alarm alerts](#alarm-alerts)).
+- **Steam sign-in reminders** and **push notifications stopped**, both marked 🔑, which ping
+  your Admin roles because someone has to act (see
+  [When the Steam sign-in expires](#when-the-steam-sign-in-expires) and
+  [When push notifications are down](#when-push-notifications-are-down)).
 
-Alarm alerts are posted in the logging channel, so choose one if you want them.
+Choose a logging channel if you want alarm alerts: without one, the normal alert that names
+the alarm isn't posted anywhere. The warnings, the 🔑 lines and the 🚨 backup alerts described
+below go to the control channel instead.
+
+### Alarm alerts
+
+Conduit watches your alarms over its own connection to each Rust server. Every time an alarm
+goes off, the logging channel gets a line with its name, such as **🔀 "Front door" → ON**. The
+silent **→ OFF** line that follows only means the alarm has reset. Give each alarm a name in
+**Manage an alarm…**; until you do, its line just says "alarm".
+
+Two kinds of alarm can go off without a word in Discord:
+
+- **One that isn't in the server's Alarms message**, for example because you paired it before
+  you had Conduit or while Conduit was closed. Pair it again in-game.
+- **One under a tool cupboard you have lost access to**, even if its line still says "quiet".
+  Once you have access again, click **Rebuild panels** in the Setup hub.
+
+Rust+ also sends a notification for each alarm, the same one your phone gets. Conduit uses it
+as a backup for when its own connection to the server is down. These lines tell you about
+that:
+
+- **🚨 Rust+ alarm notification …** An alarm went off while Conduit wasn't watching. Treat it
+  like any other alarm. Rust+ doesn't say which alarm it was, so the line shows the title and
+  message set on the alarm in-game. It notifies at the loudest level among that server's
+  alarms, but pings @here at most. If it says **delivered … late**, the alarm went off a while
+  ago, so the line is silent. If it ends **(from a server Conduit hasn't paired)**, the alarm is
+  on a server you removed from Conduit or never paired with it; Rust+ still sends those.
+- **⚠️ … offline since …: its alarms aren't being watched.** Conduit hasn't been able to reach
+  the server for a minute. It keeps trying by itself, unless a 🔑 line says the Steam sign-in has
+  expired or is no longer accepted: then someone has to
+  [sign in again](#when-the-steam-sign-in-expires) first. Alarms can still arrive as 🚨 lines,
+  unless the line says push notifications are down too: then no alarm alert for that server
+  can reach Discord. Keep Rust+ notifications on your phone for times like these.
+- **✅ … back online.** The server's alarms are watched again. The line says how long they
+  weren't, but not whether any went off.
+- **💤 Conduit's PC was asleep …** See [When the PC sleeps](#when-the-pc-sleeps).
+
+Just after a reconnect, one alarm can show up both by name and as a 🚨 line. Conduit would
+rather tell you twice than not at all.
+
+A server with no alarms paired gets a plain, silent 🔴 offline and 🟢 online line instead of
+⚠️ and ✅.
 
 ### Pairing more devices and servers
 
 - **A device** (smart switch, smart alarm or storage monitor): in Rust, open the device and
   choose **Pair**. Conduit adds it to the panels by itself; rename it from the **Manage a …**
   menu under its panel.
-- **A camera:** click **Add camera** in the Setup hub and enter the camera's identifier,
-  as set on it in-game.
+- **A camera:** click **Add camera** in the Setup hub, choose the server if you have more than
+  one, and enter the camera's identifier, as set on it in-game.
 - **Another server:** join it in Rust and use **Pair with Server** in the Rust+ menu, as in
-  setup. Conduit adds its panels by itself.
+  setup. Conduit adds its panels by itself and keeps the servers it already has.
+
+Keep Conduit running while you pair: a pairing made while it is closed can be lost (see
+[Troubleshooting](#troubleshooting)).
+
+### More than one server
+
+Conduit watches every server you pair until an admin removes it. While two or more are paired,
+the heading of each **Switches**, **Alarms**, **Storage** and **Cameras** message ends with
+the server's name, such as **🔔 Alarms · My Server**, and the activity log names the server when
+a device changes or is paired, and in team chat.
+
+To remove a server you've left, press **⚙ Settings** on its **Server** message, then
+**🗑 Remove this server**, and confirm with **🗑 Remove**. This works while the server is
+offline too. Conduit stops watching its alarms, deletes its panels and forgets its devices and
+their settings. If you pair the server again later, pair its devices again as well.
 
 ### Phone alerts with Pushover (optional)
 
@@ -122,6 +188,9 @@ Alarm alerts are posted in the logging channel, so choose one if you want them.
 **Pushover…** in the Setup hub and enter your Pushover application token and user (or
 group) key. Then pick an alarm in **Manage an alarm…** and set its **Paging priority**
 (Low, Medium or High) for each alarm that should page you.
+
+A 🚨 backup alert (see [Alarm alerts](#alarm-alerts)) pages too, at the highest priority among
+that server's alarms, but can't say which alarm it was. One that arrives late doesn't page.
 
 ## Day to day
 
@@ -131,18 +200,20 @@ Conduit runs in the Windows system tray. The ring on its icon shows how things a
 
 - **Green:** everything is connected.
 - **Amber:** something is reconnecting, or needs attention soon.
-- **Red:** a connection is down, or the Steam sign-in has expired.
+- **Red:** a connection is down, or something needs fixing, such as an expired Steam sign-in.
 
 Click the icon to open the **Status** window. Right-click it for **Status…**,
-**Sign in with Steam again…**, **Start on login** and **Quit Conduit**. Closing a window
+**Sign in with Steam again…**, **Start on login** and **Quit Conduit**. **Retry push
+notifications now** is there too while it can help (see
+[When push notifications are down](#when-push-notifications-are-down)). Closing a window
 doesn't stop Conduit; use **Quit Conduit** for that.
 
 ### The Status window
 
-It has a row for each Rust server, one for the push listener that receives pairings and
-alarms, and one for Discord, each saying whether it is connected. When the Steam sign-in
-needs attention there is a **Steam sign-in** row and a **Sign in with Steam again** button.
-At the bottom:
+It has a row for each Rust server, one for **Push notifications** (new pairings and the backup
+for alarms, see [When push notifications are down](#when-push-notifications-are-down)), and
+one for Discord, each saying whether it is connected. When the Steam sign-in needs attention
+there is a **Steam sign-in** row and a **Sign in with Steam again** button. At the bottom:
 
 - **Copy diagnostics** copies a report for bug reports (see
   [Troubleshooting](#troubleshooting)).
@@ -169,17 +240,73 @@ channel (or the control channel if there is none), more often as the deadline ge
 and pings your Admin roles. To fix it, on the PC running Conduit, right-click the tray icon
 and choose **Sign in with Steam again…**. Until it expires, everything keeps working.
 
+### When push notifications are down
+
+New pairings, and the backup for alarms, reach Conduit as push notifications through Google,
+as they reach the phone app. While those are down, switches, panels and alarms keep working
+for every server Conduit is connected to. Only new pairings and the 🚨 backup alerts stop.
+
+The **Push notifications** row in the Status window says what is going on and whether you need
+to do anything. The Setup hub shows it too.
+
+- **listening:** all is well.
+- **connecting…** or **rejected by Google · re-registering:** Conduit is sorting it out by
+  itself. There is nothing to do, so no warning is posted.
+- **can't reach Google · retrying** or **Google not responding · retrying:** Conduit keeps
+  trying. If it lasts, check the PC's internet connection.
+- **rejected by Google · sign in with Steam again:** right-click the tray icon and choose
+  **Sign in with Steam again…**. Signing in fixes push notifications too.
+- **rejected by Google · retrying daily, or retry now:** Google no longer accepts Conduit,
+  which should be rare. Conduit tries again once a day. To try at once, click **Retry push
+  notifications now** in the Status window, which then tells you how it went, or choose it from
+  the tray menu. If a Steam sign-in opens, use the account your servers are paired with. If it
+  keeps failing, check for a Conduit update.
+
+In the last three cases, each **Server** message carries a small ⚠️ line saying so. The activity
+log gets these lines:
+
+- **🔴 Push notifications offline since …** There has been no connection for a minute. Conduit
+  keeps retrying, so there is nothing to do. The line is silent, unless it names a server that
+  is offline as well: then no alarm alert for that server can reach Discord, and the line pings
+  your Admin roles (at most once every 15 minutes).
+- **🔑 Push notifications stopped …** Google rejected Conduit and someone has to act. The line
+  says what to do on the PC running Conduit.
+- **🟢 Push notifications back …** They work again. If you tried to pair something meanwhile and
+  it hasn't appeared, pair it again in-game.
+
 ### When the PC sleeps
 
 While the PC is asleep or off, Conduit is too: the bot goes offline in Discord, buttons
-don't respond, and alarms during that time can be missed. When the PC wakes, Conduit
-reconnects by itself.
+don't respond, and alarms aren't watched. Keep Rust+ notifications on your phone for those
+times.
+
+When the PC wakes, Conduit reconnects to Discord, your Rust servers and push notifications by
+itself. If you have alarms paired, it posts a silent line in the logging channel,
+**💤 Conduit's PC was asleep …; alarms weren't watched**, with the times. An alarm that went off
+during the sleep may still follow as a late 🚨 line, but at most one, and only from the last
+hour. So a quiet log after a sleep doesn't mean nothing happened.
+
+The 💤 line is only for sleep. After the PC was off or Conduit was closed, nothing says that
+alarms weren't watched meanwhile, though one late 🚨 line may follow in the same way.
 
 ### When the server wipes
 
-After a map wipe your old devices are gone. Remove each one with its **Manage** menu and
-pair the new ones. If the server itself stops connecting, pair it again with **Pair with Server** in the
-in-game Rust+ menu; Conduit recognizes it and keeps its settings.
+After a map wipe, Conduit removes the old switches, alarms and storage monitors by itself the
+next time it connects to the server. A silent 🧹 line in the logging channel names each one.
+What is left for you:
+
+- Pair your new devices in-game, and set up their names, alarm levels, paging, timers and
+  switch groups again.
+- Remove old cameras yourself, with **Manage a camera…**.
+
+The server itself normally doesn't need pairing again. If it stops connecting, or old devices
+are still listed, pair it again with **Pair with Server** in the in-game Rust+ menu. Conduit
+recognizes it, keeps its panels, and removes only the devices the server can no longer find,
+again naming each one in a 🧹 line. That includes devices under a tool cupboard you have lost
+access to; pair those again once you have access.
+
+A device destroyed in a raid stays on the panel until you remove it with its **Manage** menu,
+or one of these clean-ups does.
 
 ## Troubleshooting
 
@@ -202,8 +329,12 @@ Make sure the bot's role can see and send messages in the control and logging ch
 (channel settings, **Permissions**).
 
 **The pairing never arrives.** Make sure you are playing on the server you are pairing,
-that the server has Rust+ turned on, and that Conduit is running with its push listener
-connected (Status window). Then try **Pair with Server** (or the device's **Pair**) again.
+that the server has Rust+ turned on, and that Conduit is running with its **Push
+notifications** row on "listening" (Status window). Then try **Pair with Server** (or the
+device's **Pair**) again. If you paired while Conduit was closed or the PC was asleep, the
+pairing may be lost: Google holds a missed notification for at most an hour and keeps
+only the newest one, so any later Rust+ notification, such as an alarm or another pairing,
+replaces it.
 
 **A switch shows "Unknown".** Conduit hasn't heard that switch's state from the server, for
 example just after a restart or a reconnect. It never guesses; press the switch's
